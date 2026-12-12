@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 
 	"filegate.local/filegate/internal/buildtools"
+	"filegate.local/filegate/internal/update"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 // main runs a development command and reports unrecovered failures.
@@ -49,11 +51,24 @@ func run(args []string) int {
 	}
 	args = flags.Args()
 	if len(args) == 0 {
-		return fail(fmt.Errorf("expected workspace, gate, build-scan, build-host, build-guest, build-inspector, build-update, build-update-host, build-freshclam or verify-adapter"))
+		return fail(fmt.Errorf("expected workspace, gate, recover-preparation, build-scan, build-host, build-guest, build-inspector, build-update, build-update-host, build-freshclam or verify-adapter"))
 	}
 	switch args[0] {
 	case "workspace":
 		return workspace(*repo, args[1:])
+	case "recover-preparation":
+		check := flag.NewFlagSet("recover-preparation", flag.ContinueOnError)
+		data := check.String("data-dir", "", "stopped installation data directory")
+		id := check.String("update-id", "", "failed initial update")
+		reviewed := check.String("reviewed-sha256", "", "apply only after reviewing the evidence and provider wait conditions")
+		if check.Parse(args[1:]) != nil || check.NArg() != 0 || *data == "" || *id == "" {
+			return 2
+		}
+		result, err := update.RecoverPreparation(*data, *id, *reviewed)
+		if err != nil {
+			return fail(err)
+		}
+		return emit(result)
 	case "gate":
 		if len(args) != 1 {
 			return 2
@@ -118,8 +133,9 @@ func workspace(repo string, args []string) int {
 		fmt.Println(path)
 		return 0
 	}
-	if args[0] == "sync" {
-		if len(args) != 1 {
+	if args[0] == "sync" || args[0] == "from-build" {
+		options.FromBuild = args[0] == "from-build"
+		if len(args) != 1 || options.FromBuild && (repo == "" || *root == "") {
 			return 2
 		}
 		result, _, err := buildtools.Workspace(context.Background(), options, nil, ".", os.Stdout, os.Stderr)

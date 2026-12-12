@@ -117,7 +117,7 @@ func (b *Broker) holdRelease(ctx context.Context, r *releaseRecord, code string)
 // recoverReleases reconciles releases left incomplete at broker startup.
 func (b *Broker) recoverReleases() error {
 	ctx := context.Background()
-	ids, err := b.releaseIDs(ctx, false)
+	ids, err := b.releaseIDs(ctx)
 	if err != nil {
 		return err
 	}

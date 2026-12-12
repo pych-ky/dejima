@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"filegate.local/filegate/internal/acceptance"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,12 +30,12 @@ func GatesClosed(health Object) bool {
 
 // gatesMatch checks each product gate against the expected operating state.
 func gatesMatch(health Object, enabled bool) bool {
-	for _, key := range []string{"stage0_passed", "customer_operation_enabled", "pass_enabled", "release_enabled"} {
+	for _, key := range []string{"stage0_passed", "pass_enabled", "release_enabled"} {
 		if health[key] != enabled {
 			return false
 		}
 	}
-	return true
+	return health["customer_operation_enabled"] == (enabled && acceptance.Stage3Completed)
 }
 
 // StalledWait measures how the CLI wait command finishes while the test broker is stalled.

@@ -144,11 +144,6 @@ func (s *Store) ScanDefinition(now Clock) (ScanDefinition, error) {
 	return s.scanDefinition(now, true, nil)
 }
 
-// CurrentScanDefinition validates the adopted version; scan-start freshness is checked separately.
-func (s *Store) CurrentScanDefinition(now Clock) (ScanDefinition, error) {
-	return s.scanDefinition(now, false, nil)
-}
-
 // CurrentScanDefinitionAdmitted runs a non-nil admit first in the same transaction, as ReadAdmitted does.
 func (s *Store) CurrentScanDefinitionAdmitted(now Clock, admit func(*sql.Tx) error) (ScanDefinition, error) {
 	return s.scanDefinition(now, false, admit)

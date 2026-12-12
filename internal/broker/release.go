@@ -13,7 +13,6 @@ import (
 
 // readRelease loads a release record and validates its persisted identity and receipt.
 func readRelease(ctx context.Context, q queryer, id string) (releaseRecord, error) {
-	var r releaseRecord
 	var body []byte
 	var state string
 	var finalized int64
@@ -21,11 +20,20 @@ func readRelease(ctx context.Context, q queryer, id string) (releaseRecord, erro
 	if errors.Is(err, sql.ErrNoRows) {
 		var old string
 		if q.QueryRowContext(ctx, "SELECT state FROM release_tombstones WHERE release_id=?", id).Scan(&old) == nil {
-			return r, failure("KEY_EXPIRED", 409)
+			return releaseRecord{}, failure("KEY_EXPIRED", 409)
 		}
-		return r, failure("NOT_FOUND", 404)
+		return releaseRecord{}, failure("NOT_FOUND", 404)
 	}
-	if err != nil || strictJSON(body, &r) != nil || r.Receipt.SchemaVersion != "4" || r.Receipt.ReleaseID != id || r.Receipt.State != state || !identifier(id) || !strings.HasPrefix(id, "release_") || !identifier(r.ObjectID) || !validDigest(r.SHA256) || r.ByteSize < 0 || r.ByteSize > MaxInputBytes || r.Generation < 1 || r.TempName != releaseTempName(id, r.Generation) || r.Receipt.DestinationID != r.Destination.ID || !identifier(r.Destination.ID) || !filepath.IsAbs(r.Destination.Path) || filepath.Clean(r.Destination.Path) != r.Destination.Path || r.Receipt.OutputName != id+"."+r.Authorization.Format || !releaseFormat(r.Authorization.Format) || r.Destination.Identity == nil || r.Destination.Staging == nil {
+	if err != nil {
+		return releaseRecord{}, storageError()
+	}
+	return decodeRelease(id, body, state, finalized)
+}
+
+// decodeRelease checks a stored receipt against the indexed release fields.
+func decodeRelease(id string, body []byte, state string, finalized int64) (releaseRecord, error) {
+	var r releaseRecord
+	if strictJSON(body, &r) != nil || r.Receipt.SchemaVersion != "4" || r.Receipt.ReleaseID != id || r.Receipt.State != state || !identifier(id) || !strings.HasPrefix(id, "release_") || !identifier(r.ObjectID) || !validDigest(r.SHA256) || r.ByteSize < 0 || r.ByteSize > MaxInputBytes || r.Generation < 1 || r.TempName != releaseTempName(id, r.Generation) || r.Receipt.DestinationID != r.Destination.ID || !identifier(r.Destination.ID) || !filepath.IsAbs(r.Destination.Path) || filepath.Clean(r.Destination.Path) != r.Destination.Path || r.Receipt.OutputName != id+"."+r.Authorization.Format || !releaseFormat(r.Authorization.Format) || r.Destination.Identity == nil || r.Destination.Staging == nil {
 		return r, storageError()
 	}
 	if r.terminal() != (finalized != 0) || r.Receipt.ResourcesFinalized != r.terminal() || r.Receipt.AbortRequested != (r.AbortRequestedAt != "") {

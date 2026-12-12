@@ -28,7 +28,7 @@ func ValidListState(state string) bool {
 }
 
 // matchesListState tests a job against its requested phase, verdict or staleness filter.
-func matchesListState(job Job, state string) bool {
+func matchesListState(job *Job, state string) bool {
 	switch state {
 	case "all":
 		return true
@@ -59,9 +59,8 @@ func (b *Broker) ListStatePage(ctx context.Context, state, cursor string, limit 
 	if len(cursor) > 256 {
 		return out, failure("INVALID_CURSOR", 400)
 	}
-	point := listCursor{Version: 2, State: state}
+	var point listCursor
 	if cursor != "" {
-		point = listCursor{}
 		body, err := base64.RawURLEncoding.Strict().DecodeString(cursor)
 		if err != nil || base64.RawURLEncoding.EncodeToString(body) != cursor || strictJSON(body, &point) != nil || point.Created <= 0 || !validGeneratedID(point.JobID, "job_") {
 			return out, failure("INVALID_CURSOR", 400)
@@ -80,23 +79,20 @@ func (b *Broker) ListStatePage(ctx context.Context, state, cursor string, limit 
 	view := newReleaseView()
 	batchLimit := 100
 	if state == "all" {
-		batchLimit = min(limit+1, 100)
+		batchLimit = limit + 1
 	}
 	for {
 		batch, err := b.listBatch(ctx, point, batchLimit)
 		if err != nil {
 			return out, err
 		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, row := range batch {
-			point = row.point
-			job := row.job
+		for i := range batch {
+			point = batch[i].point
+			job := &batch[i].job
 			if state != "stale" && !matchesListState(job, state) {
 				continue
 			}
-			if err = b.projectReleaseEligibility(ctx, &job, view); err != nil {
+			if err = b.projectReleaseEligibility(ctx, job, view); err != nil {
 				return out, err
 			}
 			if state == "stale" && !matchesListState(job, state) {
@@ -106,11 +102,11 @@ func (b *Broker) ListStatePage(ctx context.Context, state, cursor string, limit 
 				out.NextCursor = base64.RawURLEncoding.EncodeToString(encode(last))
 				break
 			}
-			out.Jobs = append(out.Jobs, job)
-			last.Created, last.JobID = row.point.Created, row.point.JobID
+			out.Jobs = append(out.Jobs, *job)
+			last.Created, last.JobID = point.Created, point.JobID
 			cursors = append(cursors, last)
 		}
-		if out.NextCursor != "" {
+		if out.NextCursor != "" || len(batch) < batchLimit {
 			break
 		}
 	}
@@ -172,8 +168,8 @@ func (b *Broker) listBatch(ctx context.Context, point listCursor, limit int) ([]
 	query := "SELECT created,id,data FROM jobs"
 	var args []any
 	if point.Created != 0 {
-		query += " WHERE created<? OR (created=? AND id<?)"
-		args = []any{point.Created, point.Created, point.JobID}
+		query += " WHERE (created,id)<(?,?)"
+		args = []any{point.Created, point.JobID}
 	}
 	query += " ORDER BY created DESC,id DESC LIMIT ?"
 	args = append(args, limit)

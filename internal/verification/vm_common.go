@@ -354,7 +354,7 @@ func vmRunnerObserver(h *Harness) {
 	Must(os.Mkdir(exits, 0700))
 	insert := "\tif writePrivate(filepath.Join(" + string(Encoded(exits)) + ", run.job.AttemptID+\".json\"), map[string]any{\"schema\":1,\"job_id\":run.job.JobID,\"attempt_id\":run.job.AttemptID,\"finished_event\":seenFinished,\"exit_code\":cmd.ProcessState.ExitCode(),\"exit_success\":!runnerFailed})!=nil { panic(\"FIXTURE_RUNNER_EXIT_RECORD_FAILED\") }\n"
 	binary := filepath.Join(h.Out, "filegate-observed")
-	BuildOverlay(h, "runner-exit", binary, map[string]string{path: ReplaceOnce(string(Read(path)), marker, insert+marker)})
+	buildWithGatesClosed(h, "runner-exit", binary, map[string]string{path: ReplaceOnce(string(Read(path)), marker, insert+marker)})
 	h.Binary = binary
 }
 

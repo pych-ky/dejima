@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -102,7 +101,7 @@ func (b *Broker) DisableReleaseDestination(ctx context.Context, id string) (Rele
 	if err != nil {
 		return ReleaseDestination{}, err
 	}
-	ids, err := b.releaseIDs(ctx, false)
+	ids, err := b.releaseIDs(ctx)
 	if err != nil {
 		return ReleaseDestination{}, err
 	}
@@ -306,12 +305,6 @@ func openReleaseDirectories(d releaseDestinationRecord) (*os.File, *os.File, err
 }
 
 // releaseIDs lists eligible release identifiers in lexical order.
-func (b *Broker) releaseIDs(ctx context.Context, includeTerminal bool) ([]string, error) {
-	query := "SELECT id FROM releases"
-	if !includeTerminal {
-		query += " WHERE finalized_at=0"
-	}
-	ids, err := b.queryIDs(ctx, query)
-	sort.Strings(ids)
-	return ids, err
+func (b *Broker) releaseIDs(ctx context.Context) ([]string, error) {
+	return b.queryIDs(ctx, "SELECT id FROM releases WHERE finalized_at=0 ORDER BY id")
 }

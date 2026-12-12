@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -126,6 +125,9 @@ func (s *vmReportSuite) invoke(directory, name string, options Object, exit int)
 		value = Decode(result.Stdout)
 	}
 	WriteJSON(filepath.Join(directory, name+"-execution.json"), Object{"command": args, "exit_code": result.ExitCode, "response": value, "stdout_sha256": Digest(result.Stdout), "stderr_sha256": Digest(result.Stderr), "stderr_bytes": len(result.Stderr)})
+	if string(bytes.TrimSpace(result.Stderr)) == "RESOURCE_MONITOR_FAILED" {
+		panic(Failure{"RESOURCE_MONITOR_FAILED"})
+	}
 	s.h.Check(name+"_driver_exit", result.ExitCode == exit && len(result.Stderr) == 0 && value != nil)
 	s.h.Check(name+"_stage0_closed", Get(value, "stage0_passed") == false)
 	return value
@@ -227,17 +229,11 @@ func runVMReport(h *Harness) {
 	validator, report, main := filepath.Join(h.Root, "internal/broker/av_report.go"), filepath.Join(h.Root, "internal/broker/report.go"), filepath.Join(h.Root, "cmd/filegate/main.go")
 	source := ReplaceOnce(string(Read(validator)), "\t\"bytes\"\n", "\t\"bytes\"\n\t\"context\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"time\"\n") + vmReportDriver
 	mainSource := ReplaceOnce(string(Read(main)), "\tos.Exit(run(os.Args[1:]))", "\tif len(os.Args)==3 && os.Args[1]==\"report-fixture-driver\" { if err:=broker.RunAVReportFixture(os.Args[2]);err!=nil { fmt.Fprintln(os.Stderr,err);os.Exit(2) };return }\n\tos.Exit(run(os.Args[1:]))")
-	// Synthetic reports must run with the acceptance gate closed even after product adoption.
-	types := filepath.Join(h.Root, "internal/broker/types.go")
-	typesSource := string(Read(types))
-	stage0 := regexp.MustCompile(`(?m)^[ \t]*Stage0Passed[ \t]*=[ \t]*(?:true|false)$`).FindAllString(typesSource, -1)
-	h.Check("av-report_stage0_declaration", len(stage0) == 1)
 	binary := filepath.Join(h.Out, "filegate-report-fixture")
-	BuildOverlay(h, "av-report", binary, map[string]string{
+	buildWithGatesClosed(h, "av-report", binary, map[string]string{
 		validator: source,
 		report:    ReplaceOnce(string(Read(report)), "validateAVReport(r, report.AV, expected)", "validateAVReport(r, report.AV, avReportFixtureExpected)"),
 		main:      mainSource,
-		types:     ReplaceOnce(typesSource, stage0[0], "\tStage0Passed = false"),
 	})
 	inputs, binding := vmReportFixtures(h)
 	s := &vmReportSuite{h: h, binary: binary, binding: filepath.Join(h.Out, "expected-binding.json"), inputs: inputs}

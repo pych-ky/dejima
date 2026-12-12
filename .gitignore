@@ -27,6 +27,7 @@ experiments/vm/block_io_candidate_02/vm-guest-crossbuild
 
 # Local project documents and verification records
 *.md
+!/README.md
 /experiments/stage0-gates.json
 /experiments/av/adopted-bindings.json
 /experiments/av/observation-specification.json

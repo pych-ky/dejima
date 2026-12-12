@@ -411,6 +411,12 @@ func (h *Harness) Start(extra ...string) Object {
 		case err := <-done:
 			h.Logs = append(h.Logs, append([]byte{}, h.stdout.Bytes()...), append([]byte{}, h.stderr.Bytes()...))
 			h.Process = nil
+			var reply struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(h.stdout.Bytes(), &reply) == nil && reply.Error == "RESOURCE_MONITOR_FAILED" {
+				panic(Failure{reply.Error})
+			}
 			panic(fmt.Errorf("service_start:%v", err))
 		default:
 		}

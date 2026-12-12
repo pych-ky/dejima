@@ -28,7 +28,7 @@ func (b *Broker) JobReleases(ctx context.Context, jobID, cursor string, limit in
 	if len(cursor) > 256 {
 		return out, failure("INVALID_CURSOR", 400)
 	}
-	query := "SELECT id FROM releases WHERE job_id=?"
+	query := "SELECT id,data,state,finalized_at FROM releases WHERE job_id=?"
 	args := []any{jobID}
 	if cursor != "" {
 		body, err := base64.RawURLEncoding.Strict().DecodeString(cursor)
@@ -56,31 +56,26 @@ func (b *Broker) JobReleases(ctx context.Context, jobID, cursor string, limit in
 		return out, storageError()
 	}
 	defer rows.Close()
-	ids := make([]string, 0, limit+1)
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) != nil || !validGeneratedID(id, "release_") {
+		var id, state string
+		var body []byte
+		var finalized int64
+		if rows.Scan(&id, &body, &state, &finalized) != nil || !validGeneratedID(id, "release_") {
 			return out, storageError()
 		}
-		ids = append(ids, id)
-	}
-	if rows.Err() != nil || rows.Close() != nil {
-		return out, storageError()
-	}
-	if len(ids) > limit {
-		ids = ids[:limit]
-		out.NextCursor = base64.RawURLEncoding.EncodeToString(encode(releaseHistoryCursor{Version: 1, JobID: jobID, ReleaseID: ids[len(ids)-1]}))
-	}
-	for _, id := range ids {
-		r, err := readRelease(ctx, b.db, id)
-		if err != nil {
-			return out, err
+		if len(out.Releases) == limit {
+			out.NextCursor = base64.RawURLEncoding.EncodeToString(encode(releaseHistoryCursor{Version: 1, JobID: jobID, ReleaseID: out.Releases[limit-1].ReleaseID}))
+			break
 		}
-		if r.Receipt.JobID != jobID {
+		r, err := decodeRelease(id, body, state, finalized)
+		if err != nil || r.Receipt.JobID != jobID {
 			return out, storageError()
 		}
 		// 履歴は保存した公開事実を返し、現在の出力ファイルを再照合しない。
 		out.Releases = append(out.Releases, releaseResponseReceipt(r.Receipt))
+	}
+	if rows.Err() != nil || rows.Close() != nil {
+		return out, storageError()
 	}
 	return out, nil
 }

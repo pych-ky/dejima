@@ -247,7 +247,7 @@ func Run(args []string) (code int) {
 	overlaySuite := options.Suite == "pressure" || options.Suite == "intake-capacity" || options.Suite == "intake-recovery"
 	skipDefaultBuild := []string{
 		"acquire",
-		"release-boundary", "release-prepublish", "release-replay", "release-unknown", "release-unknown-abort",
+		"release", "release-boundary", "release-prepublish", "release-replay", "release-unknown", "release-unknown-abort",
 		"update-control", "update-fixture", "update-network-state",
 	}
 	if h.Binary == "" && !overlaySuite && !slices.Contains(skipDefaultBuild, options.Suite) {

@@ -9,40 +9,133 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="topbar"><div class="brand">FileGate <span>LOCAL</span></div><button id="logout" class="quiet" type="button" hidden>接続を終了</button></header>
-  <main>
-    <div class="heading"><div><p class="eyebrow">FILE INSPECTION</p><h1>ファイルの検査</h1><p class="muted">受付、検査の状態、確認できた理由をひとつの画面で。</p></div><span class="environment">ローカル限定</span></div>
-    <p id="message" class="notice" role="status" aria-live="polite">ローカル接続を確認しています。</p>
+  <header class="topbar">
+    <div class="wrap">
+      <div class="brand">
+        <svg viewBox="0 0 36 38" width="34" height="36" aria-hidden="true">
+          <path fill="#4055df" d="M3 6 18 1l15 5v12c0 9-7 15-15 19C10 33 3 27 3 18Z"/>
+          <path fill="#2438ac" d="M18 1v36c8-4 15-10 15-19V6Z"/>
+          <path fill="white" d="M11 10h15l-3 4h-8v3h7l-3 4h-4v7l-4-4Z"/>
+        </svg>
+        FileGate
+      </div>
+      <h1>ファイルの検査</h1>
+      <div id="connection" hidden><span id="status">ローカル接続中</span>
+        <button id="logout" type="button" class="quiet">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m-1-8h12l-5-5m5 5-5 5"/></svg>
+          接続を終了
+        </button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="message" class="notice" role="status">ローカル接続を確認しています。</p>
     <div id="application" hidden>
-      <p id="gate" class="gate">現在は検証用です。顧客資料は使用できません。合成・無害・非機密のファイルだけを使用してください。</p>
-      <section class="panel intake" aria-labelledby="intake-title">
-        <div class="section-heading"><h2 id="intake-title">検査を依頼</h2><span class="muted">最大 250 MiB</span></div>
-        <div class="intake-grid">
-          <form id="file-form">
-            <label id="dropzone" class="dropzone" for="file"><strong>ファイルを選択、またはここにドロップ</strong><span id="selected-file">内容はプレビューしません</span><input id="file" type="file" aria-label="検査するファイル"></label>
-            <label for="file-hash">期待するSHA-256（任意）</label><input id="file-hash" type="text" pattern="[0-9a-f]{64}" maxlength="64" autocomplete="off" spellcheck="false" aria-label="ファイルの期待SHA-256">
-            <div class="form-row"><label>期待する形式<select id="file-type"><option value="">指定なし</option><option value="txt">TXT</option><option value="zip">ZIP</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label><button id="file-submit" type="submit" disabled>ファイルを受け付ける</button></div>
-          </form>
-          <form id="url-form">
-            <label for="source-url">直接URL</label><input id="source-url" type="url" placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false" required>
-            <label for="url-hash">期待するSHA-256（任意）</label><input id="url-hash" type="text" pattern="[0-9a-f]{64}" maxlength="64" autocomplete="off" spellcheck="false" aria-label="URLの期待SHA-256">
-            <div class="form-row"><label>期待する形式<select id="url-type" required><option value="zip">ZIP</option><option value="txt">TXT</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label><button id="url-submit" type="submit">URLを受け付ける</button></div>
-            <p class="hint">通信を再試行すると、同じ受付の状態を照会します。</p>
-          </form>
+      <p id="gate" class="gate"><strong>検証用</strong>顧客資料は使用できません。機密情報を含まない無害な合成ファイルだけを使用してください。</p>
+      <section class="panel intake" aria-label="検査を依頼">
+        <div class="section-heading">
+          <div id="source" role="group" aria-label="受付方法">
+            <button type="button" aria-pressed="true" aria-controls="file-form">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5v18h14V8Zm0 0v6h5M9 13h6m-6 4h4"/></svg>
+              ファイル
+            </button>
+            <button type="button" aria-pressed="false" aria-controls="url-form">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 8 4-4a4.25 4.25 0 0 1 6 6l-4 4m-2 2-4 4a4.25 4.25 0 0 1-6-6l4-4m0 6 8-8"/></svg>
+              直接URL
+            </button>
+          </div>
+          <span class="hint">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+            原本はプレビューしません
+          </span>
         </div>
-        <p id="receipt" class="receipt" role="status" aria-live="polite"></p>
+        <form id="file-form" class="intake-grid">
+          <div class="picker">
+            <label id="dropzone" class="dropzone" for="file">
+              <svg class="folder" viewBox="0 0 112 94" aria-hidden="true">
+                <path d="M8 27q0-6 6-6h24l10 9h42q6 0 6 6v37H8Z" fill="#445ad6"/>
+                <g transform="rotate(-9 43 44)">
+                  <rect x="22" y="11" width="47" height="57" rx="4" fill="#c6d2ff" stroke="#738bef"/>
+                </g>
+                <g transform="rotate(8 57 42)">
+                  <path fill="white" stroke="#8196fa" stroke-width="2" d="M37 6h32l12 12v45H33V10q0-4 4-4Z"/>
+                  <path fill="#dae2ff" d="M68 7v13h12Z"/>
+                  <path d="M43 22h15m-15 7h26m-26 7h17" stroke="#afbefa" stroke-width="3" stroke-linecap="round"/>
+                </g>
+                <path fill="#869cff" d="M11 39h84q5 0 4 6l-5 31q-1 5-6 5H18q-5 0-6-5L6 45q-1-6 5-6Z"/>
+                <path fill="#6379ee" d="M9 62q37 8 89-15l-4 29q-1 5-6 5H18q-5 0-6-5Z"/>
+                <circle cx="88" cy="71" r="19" stroke="white" stroke-width="3" fill="#364ad3"/>
+                <path d="M88 80V63m-7 7 7-7 7 7" stroke="white" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="drop-copy">
+                <strong id="file-prompt"><span>ファイルを選択</span> またはここにドロップ</strong>
+                <strong id="selected-file" hidden></strong>
+                <span id="file-hint">1ファイル · 最大 250 MiB</span>
+              </span>
+              <input id="file" type="file" aria-label="検査するファイル" aria-describedby="selected-file file-hint">
+            </label>
+            <button id="clear-file" class="quiet" type="button" aria-label="選択を解除" hidden>×</button>
+          </div>
+          <div class="options">
+            <label>期待する形式<select id="file-type"><option value="">指定なし</option><option value="txt">TXT</option><option value="zip">ZIP</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
+            <label>SHA-256 <span>任意</span><input id="file-hash" type="text" pattern="[0-9a-fA-F]{64}" title="16進数で64文字入力してください" placeholder="照合する値を入力" autocomplete="off" spellcheck="false" aria-label="ファイルの期待SHA-256"></label>
+            <button id="file-submit" type="submit" disabled>検査を依頼</button>
+          </div>
+          <p id="file-receipt" class="receipt" role="status"></p>
+        </form>
+        <form id="url-form" class="intake-grid" hidden>
+          <div class="url-input">
+            <label>ファイルの直接URL<input id="source-url" type="url" placeholder="https://example.com/file.zip" autocomplete="off" spellcheck="false" pattern="[hH][tT][tT][pP][sS]://.+" title="https:// で始まるファイルのURLを入力してください" required></label>
+            <span class="hint">HTTPSのみ · 最大 250 MiB · ログインが必要なページは対象外です。</span>
+          </div>
+          <div class="options">
+            <label>期待する形式<select id="url-type" required><option value="zip">ZIP</option><option value="txt">TXT</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
+            <label>SHA-256 <span>任意</span><input id="url-hash" type="text" pattern="[0-9a-fA-F]{64}" title="16進数で64文字入力してください" placeholder="照合する値を入力" autocomplete="off" spellcheck="false" aria-label="URLの期待SHA-256"></label>
+            <button id="url-submit" type="submit">検査を依頼</button>
+          </div>
+          <p id="url-receipt" class="receipt" role="status"></p>
+        </form>
       </section>
       <div class="workspace">
         <section class="panel jobs" aria-labelledby="jobs-title">
-          <div class="section-heading"><h2 id="jobs-title">受付一覧 <span id="job-count" class="count"></span></h2><button id="refresh" class="quiet" type="button">更新</button></div>
-          <div class="filters"><label for="filter">状態で絞り込む</label><select id="filter"><option value="all">すべて</option><option value="active">処理中</option><option value="PASS">合格</option><option value="HOLD">保留</option><option value="BLOCK">遮断</option><option value="stale">再検査が必要</option></select></div>
+          <div class="section-heading">
+            <h2 id="jobs-title" tabindex="-1">受付一覧 <span id="job-count" class="count"></span></h2>
+            <button id="refresh" class="quiet" type="button">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 6m1-12v6h-6"/></svg>
+              更新
+            </button>
+          </div>
+          <div id="filter" role="group" aria-label="状態で絞り込む">
+            <button value="all" aria-pressed="true">すべて</button>
+            <button value="active" aria-pressed="false">処理中</button>
+            <button value="PASS" aria-pressed="false">合格</button>
+            <button value="HOLD" aria-pressed="false">保留</button>
+            <button value="BLOCK" aria-pressed="false">遮断</button>
+            <button value="stale" aria-pressed="false">再検査が必要</button>
+          </div>
+          <p id="refresh-error" class="notice error" role="alert"></p>
           <div id="jobs" class="job-list"></div>
-          <div class="pagination"><button id="previous" class="quiet" type="button" disabled>前のページ</button><span id="page" class="muted"></span><button id="next" class="quiet" type="button" disabled>次のページ</button></div>
+          <div id="pagination" hidden><button id="previous" class="quiet" type="button" disabled>前のページ</button><span id="page"></span><button id="next" class="quiet" type="button" disabled>次のページ</button></div>
         </section>
-        <section class="panel detail" aria-labelledby="detail-title"><div class="section-heading"><h2 id="detail-title">検査の詳細</h2></div><div id="detail"><p class="empty">一覧からジョブを選択してください。</p></div></section>
+        <section class="panel detail" aria-labelledby="detail-title">
+          <div class="section-heading">
+            <h2 id="detail-title" tabindex="-1">検査の詳細</h2>
+            <button id="back" type="button" class="quiet">一覧に戻る</button>
+          </div>
+          <p id="operation" class="notice" role="status"></p>
+          <div id="detail"><p class="empty">一覧から検査を選択してください。</p></div>
+        </section>
       </div>
-      <footer>原本の表示・プレビューは提供しません。取り出し先は設定済みの場所から選択します。</footer>
     </div>
   </main>
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+    <h2 id="delete-title">保存した原本を削除しますか？</h2>
+    <p id="delete-name"></p>
+    <p id="delete-description">削除するとこの原本は再検査できません。検査結果と履歴は残ります。</p>
+    <div class="detail-actions">
+      <button id="delete-cancel" type="button" class="quiet" autofocus>キャンセル</button>
+      <button id="delete-confirm" type="button" class="danger">原本を削除</button>
+    </div>
+  </dialog>
 </body>
 </html>

@@ -1,3 +1,4 @@
+// Reproducible inputs for storage capacity checks.
 package verification
 
 import (
@@ -21,6 +22,7 @@ type capacityCase struct {
 	Members []int64
 }
 
+// capacityCases lists the input sizes and layouts under test.
 func capacityCases() []capacityCase {
 	tenFiles := make([]int64, 10)
 	for i := range tenFiles {
@@ -47,6 +49,7 @@ type capacityText struct {
 
 var capacityWords = []string{"alpha ", "bravo ", "carbon ", "delta ", "ember ", "fjord ", "gamma ", "harbor ", "indigo ", "jasper ", "kelvin ", "lumen ", "matrix ", "nickel ", "orbit ", "prism\n"}
 
+// Read streams reproducible text up to the requested size.
 func (t *capacityText) Read(p []byte) (int, error) {
 	n := 0
 	for n < len(p) {
@@ -67,6 +70,7 @@ func (t *capacityText) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// writeCapacityTXT writes a deterministic text sample.
 func writeCapacityTXT(path, seed string, size int64) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -86,6 +90,7 @@ func writeCapacityTXT(path, seed string, size int64) error {
 	return err
 }
 
+// writeCapacityZIP writes an archive with the requested member sizes.
 func writeCapacityZIP(path, seed string, members []int64) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -116,6 +121,7 @@ func writeCapacityZIP(path, seed string, members []int64) error {
 	return err
 }
 
+// capacityFileDigest identifies the generated file by digest and length.
 func capacityFileDigest(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
