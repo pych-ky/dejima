@@ -60,7 +60,7 @@ func mcp(c *http.Client, data string) int {
 				break
 			}
 			initialized = true
-			response["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "filegate", "version": "0.1.0-dev"}}
+			response["result"] = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "dejima", "version": "0.1.0-dev"}}
 		case "ping":
 			response["result"] = map[string]any{}
 		case "tools/list":

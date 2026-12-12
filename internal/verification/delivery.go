@@ -315,14 +315,14 @@ func deliveryLauncher(h *Harness, plan deliveryPlan, registration Object) {
 		h.Check("launcher_"+key, Equal(flags[key], []string{expected}))
 	}
 	h.Check("launcher_input_root_configured", len(flags["--input-root"]) > 0)
-	h.Check("launcher_installed_path", plan.Launcher.Path == filepath.Join(plan.Prefix, "FileGate.command"))
+	h.Check("launcher_installed_path", plan.Launcher.Path == filepath.Join(plan.Prefix, "dejima.command"))
 	actual := deliveryReference(h, "ordinary_launcher", plan.Launcher, 65536)
 	quoted := make([]string, len(args))
 	for i, arg := range args {
 		quoted[i] = deliveryQuote(arg)
 	}
 	binary, data := deliveryQuote(filepath.Join(plan.Prefix, "current/filegate")), deliveryQuote(h.Data)
-	expected := "#!/bin/bash\nset -u\nbinary=" + binary + "\ndata=" + data + "\n" + "if \"$binary\" --data-dir \"$data\" health >/dev/null 2>&1; then\n  exec \"$binary\" --data-dir \"$data\" ui\nfi\n" + "server_pid=\nstop_owned_server() {\n  if [[ -n \"$server_pid\" ]]; then\n    kill -TERM \"$server_pid\" 2>/dev/null || true\n    wait \"$server_pid\" || true\n  fi\n}\n" + "trap stop_owned_server EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\n" + strings.Join(quoted, " ") + " &\nserver_pid=$!\n" + "for i in {1..70}; do\n  kill -0 \"$server_pid\" 2>/dev/null || exit 1\n  if \"$binary\" --data-dir \"$data\" health >/dev/null 2>&1; then\n    \"$binary\" --data-dir \"$data\" ui || exit $?\n    wait \"$server_pid\"\n    code=$?\n    server_pid=\n    exit \"$code\"\n  fi\n  sleep 0.5\ndone\n" + "printf 'FileGate did not become ready within 35 seconds.\\n' >&2\nexit 1\n"
+	expected := "#!/bin/bash\nset -u\nbinary=" + binary + "\ndata=" + data + "\n" + "if \"$binary\" --data-dir \"$data\" health >/dev/null 2>&1; then\n  exec \"$binary\" --data-dir \"$data\" ui\nfi\n" + "server_pid=\nstop_owned_server() {\n  if [[ -n \"$server_pid\" ]]; then\n    kill -TERM \"$server_pid\" 2>/dev/null || true\n    wait \"$server_pid\" || true\n  fi\n}\n" + "trap stop_owned_server EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\n" + strings.Join(quoted, " ") + " &\nserver_pid=$!\n" + "for i in {1..70}; do\n  kill -0 \"$server_pid\" 2>/dev/null || exit 1\n  if \"$binary\" --data-dir \"$data\" health >/dev/null 2>&1; then\n    \"$binary\" --data-dir \"$data\" ui || exit $?\n    wait \"$server_pid\"\n    code=$?\n    server_pid=\n    exit \"$code\"\n  fi\n  sleep 0.5\ndone\n" + "printf 'dejima did not become ready within 35 seconds.\\n' >&2\nexit 1\n"
 	h.Check("ordinary_launcher_exact_finite_go_command_path", bytes.Equal(actual, []byte(expected)))
 	var info unix.Stat_t
 	Must(unix.Lstat(plan.Launcher.Path, &info))

@@ -81,7 +81,7 @@ function clearSession() {
 // Ask the user to open the UI again after the server rejects a session.
 function requireAuthentication() {
   clearSession();
-  message("認証が必要です。ターミナルで filegate ui を実行して開き直してください。", true);
+  message("認証が必要です。最初に使った dejima.command かターミナルのコマンドで開き直してください。", true);
 }
 // Keep retries bound to the original intake or release, even after a lost response.
 function requestKey(name, prefix) {
@@ -694,7 +694,7 @@ $("logout").addEventListener("click", async () => {
   try {
     const result = await pending;
     if (result?.signed_out !== true) throw new Error("終了の応答を確認できませんでした。");
-    message("接続を終了しました。再接続は filegate ui を実行してください。");
+    message("接続を終了しました。再接続するには最初と同じ方法で dejima を開き直してください。");
   } catch (error) {
     if (error.status === 401) requireAuthentication();
     else message("サービス側の接続終了を確認できませんでした。 / " + reasonText(error.message), true);

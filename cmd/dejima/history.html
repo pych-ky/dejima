@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Offline inspection history for AI downloads. -->
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>dejima — AI のダウンロード履歴</title>
+<style>
+body{margin:0 auto;max-width:1120px;padding:36px 4vw;font:15px/1.65 system-ui;color:#172043;background:#f6f8ff}
+strong{color:#4055df;font-size:20px}h1{margin:.4em 0;font-size:clamp(21px,4vw,30px)}
+p{color:#495674;margin:.5em 0}section{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}
+section b,article{background:white;border:1px solid #dae0f1;border-radius:12px;overflow:auto}
+section b{padding:10px 18px}table{border-collapse:collapse;text-align:left;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:13px;white-space:nowrap;border-bottom:1px solid #e9eefa}th{background:#edf0fc}
+td:nth-child(5){white-space:normal;overflow-wrap:anywhere;min-width:140px;font-size:13px}
+code,small{display:block;color:#52607c}.PASS{color:#00654a}.BLOCK,.FAILED{color:#ac1839}.HOLD{color:#8f4c00}
+</style>
+<strong>dejima</strong>
+<h1>AI のダウンロード履歴</h1>
+<p>過去180日間の検査結果です。通常のダウンロードは検査を待たずに完了します。合格は検査時点の判定です。</p>
+<section>{{range $name,$n := .Counts}}<b>{{$name}}　{{$n}} 件</b>{{end}}</section>
+{{if .Rows}}
+<article><table>
+<thead><tr><th>受付日時</th><th>種類</th><th>サイズ</th><th>判定</th><th>理由</th><th>所要時間</th><th>照合用の番号</th></tr></thead>
+<tbody>{{range .Rows}}
+<tr><td>{{.Date}}</td><td>{{.Ext}}</td><td>{{.Size}} B</td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small></td>
+<td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td><td>{{.Duration}}</td>
+<td><code title="{{.ID}}">{{printf "%.12s" .ID}}</code><code title="{{.Hash}}">{{printf "%.12s" .Hash}}</code></td></tr>
+{{end}}</tbody></table></article>
+<p>ファイル名と取得先は記録しません。照合には受付番号と SHA-256 の先頭12文字を使えます。</p>
+{{else}}<p>まだ記録はありません。</p>{{end}}
+</html>
