@@ -1,0 +1,187 @@
+// dejima queues private copies of AI downloads for asynchronous inspection.
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"filegate.local/filegate/internal/broker"
+	_ "github.com/mattn/go-sqlite3"
+	"golang.org/x/sys/unix"
+)
+
+type trial struct {
+	dir string
+	db  *sql.DB
+}
+
+type entry struct {
+	ID, Ext, Hash, Job, State, Detail string
+	Size, Created, Finished           int64
+}
+
+var keyPattern = regexp.MustCompile("^[0-9a-f]{32}$")
+var suffix = regexp.MustCompile("^[a-z0-9]{1,12}$")
+
+// main keeps local paths and database errors out of terminal and launchd logs.
+func main() {
+	unix.Umask(0077)
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "dejima_failed")
+		os.Exit(1)
+	}
+}
+
+// run separates the offline recorder and viewer from the collector.
+func run(args []string) error {
+	var limit unix.Rlimit
+	if unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil || unix.Getrlimit(unix.RLIMIT_CORE, &limit) != nil || limit.Cur != 0 || limit.Max != 0 {
+		return errors.New("core dump policy failed")
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(base, "FileGate", "trial")
+	for _, p := range []string{dir, filepath.Join(dir, "pending")} {
+		if err = os.MkdirAll(p, 0700); err != nil {
+			return err
+		}
+		info, e := os.Lstat(p)
+		if e != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return errors.New("unsafe trial folder")
+		}
+	}
+	path := filepath.Join(dir, "history.db")
+	for _, name := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
+		info, err := os.Lstat(name)
+		if !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
+			return errors.New("unsafe history file")
+		}
+	}
+	dsn := (&url.URL{Scheme: "file", Path: path}).String()
+	db, err := sql.Open("sqlite3", dsn+"?_busy_timeout=1500&_synchronous=FULL")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS downloads(
+ id TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL,
+ created INTEGER NOT NULL, job TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+ detail TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		return err
+	}
+	t := trial{dir, db}
+	switch {
+	case len(args) == 2 && args[0] == "record":
+		return t.record(args[1])
+	case len(args) == 3 && args[0] == "collect" && filepath.IsAbs(args[1]) && filepath.IsAbs(args[2]):
+		return t.collect(args[1], args[2])
+	case len(args) == 1 && args[0] == "history":
+		return t.history(os.Stdout)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: dejima record EXT < FILE | dejima history")
+		return errors.New("usage")
+	}
+}
+
+// record snapshots stdin before the caller can replace or remove the downloaded file.
+func (t trial) record(ext string) error {
+	info, err := os.Stdin.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("regular file required")
+	}
+	ext = strings.ToLower(strings.TrimPrefix(ext, "."))
+	if !suffix.MatchString(ext) {
+		ext = "other"
+	}
+	var key [16]byte
+	if _, err = rand.Read(key[:]); err != nil {
+		return err
+	}
+	e := entry{ID: hex.EncodeToString(key[:]), Ext: ext, Size: info.Size(), Created: time.Now().Unix(), State: "QUEUED"}
+	queued := false
+	if e.Size > broker.MaxInputBytes {
+		e.State, e.Detail, e.Finished = "SKIPPED", "LIMIT_EXCEEDED", e.Created
+	} else {
+		path := filepath.Join(t.dir, "pending", e.ID)
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		// Discard the copy if writing or queue admission fails.
+		defer func() {
+			if !queued {
+				os.Remove(path)
+			}
+		}()
+		h := sha256.New()
+		n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(os.Stdin, e.Size+1))
+		if err == nil {
+			err = out.Sync()
+		}
+		closeErr := out.Close()
+		after, statErr := os.Stdin.Stat()
+		if err != nil || closeErr != nil || statErr != nil || n != e.Size || after.Size() != n || !after.ModTime().Equal(info.ModTime()) {
+			return errors.New("incomplete copy")
+		}
+		e.Hash = hex.EncodeToString(h.Sum(nil))
+	}
+	// A single admission statement bounds the backlog even during concurrent downloads.
+	res, err := t.db.Exec(`INSERT INTO downloads(id,ext,bytes,digest,created,state,detail,finished)
+ SELECT ?,?,?,?,?,?,?,? WHERE ?!=0 OR (SELECT count(*) FROM downloads WHERE finished=0 AND job='') < 20`,
+		e.ID, e.Ext, e.Size, e.Hash, e.Created, e.State, e.Detail, e.Finished, e.Finished)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err = t.db.Exec(`INSERT INTO downloads(id,ext,bytes,digest,created,state,detail,finished) VALUES(?,?,?,?,?,'SKIPPED','QUEUE_FULL',?)`, e.ID, e.Ext, e.Size, e.Hash, e.Created, e.Created); err != nil {
+			return err
+		}
+		e.State, e.Detail = "SKIPPED", "QUEUE_FULL"
+	}
+	queued = e.State == "QUEUED"
+	fmt.Printf("%s %s %s %s\n", e.ID, e.State, e.Detail, e.Hash)
+	return nil
+}
+
+// entries lets the collector release the database before any service calls.
+func (t trial) entries(pending bool) ([]entry, error) {
+	query := "SELECT id,ext,bytes,digest,created,job,state,detail,finished FROM downloads"
+	if pending {
+		query += " WHERE finished=0"
+	}
+	rows, err := t.db.Query(query + " ORDER BY created, rowid")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var results []entry
+	for rows.Next() {
+		var e entry
+		if err = rows.Scan(&e.ID, &e.Ext, &e.Size, &e.Hash, &e.Created, &e.Job, &e.State, &e.Detail, &e.Finished); err != nil {
+			return nil, err
+		}
+		if !keyPattern.MatchString(e.ID) {
+			return nil, errors.New("invalid key")
+		}
+		results = append(results, e)
+	}
+	return results, rows.Err()
+}

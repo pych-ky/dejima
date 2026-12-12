@@ -1,12 +1,12 @@
-# Dejima
+# dejima
 
-Dejima contains the source code for FileGate, a macOS tool that inspects
+This repository contains the source code for dejima, a macOS tool that inspects
 files in an isolated virtual machine. Submit a file or a direct download URL
 (up to 250 MiB), then review the results. You can retrieve the original file
 if it passes inspection and meets the release requirements.
 
-**For testing only.** Use harmless, synthetic files that contain no confidential
-information. Do not submit customer data.
+**For testing only.** Use harmless, synthetic files for manual checks.
+Do not submit confidential information or customer data.
 
 ## Build
 
@@ -42,7 +42,7 @@ authenticate a session.
 
 ## Rebuild from a private backup
 
-Stop FileGate and its VMs before backing up `~/Library/Application Support/FileGate`
+Stop dejima and its VMs before backing up `~/Library/Application Support/FileGate`
 outside Git. Keep each data directory with its inputs, released files and
 update history. Include the design in `project-archive/BASIC_DESIGN.md` and
 the build inputs in `verification/inputs`.
@@ -50,7 +50,7 @@ the build inputs in `verification/inputs`.
 Restore to an empty directory. Use the saved paths to locate the matching
 files under the restored root.
 
-- `application/FileGate.command` identifies the scan workspace
+- `application/dejima.command` identifies the scan workspace
   (`--vm-workspace`), monitor proof (`--vm-proof`) and data directory.
 - Each data directory's `update-runtime.json` identifies the update
   workspace (`workspace`) and pins its dependencies, including Homebrew files.
@@ -74,7 +74,7 @@ absolute paths. A different Mac or OS build needs fresh verification.
 
 ## Review an interrupted first update
 
-If the first update reports `UPDATE_STATE_UNKNOWN`, stop FileGate. Keep the
+If the first update reports `UPDATE_STATE_UNKNOWN`, stop dejima. Keep the
 original data directory, update registration and evidence intact. Before
 replacing the registration, use the failed update ID to check whether
 preparation failed before the networked VM started.
