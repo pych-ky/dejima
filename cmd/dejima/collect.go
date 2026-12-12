@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,17 +25,28 @@ func (t trial) collect(binary, data string) error {
 	if err = unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
 		return err
 	}
+	probeErr := t.dailyCheck(time.Now())
 	pending, err := t.entries(true)
 	if err != nil {
 		return err
 	}
+	remaining := 20
 	for _, e := range pending {
 		path := filepath.Join(t.dir, "pending", e.ID)
 		prev := e
 		if e.Job == "" && time.Since(time.Unix(e.Created, 0)) >= 24*time.Hour {
 			e.finish("FAILED", strings.TrimSpace("INTAKE_TIMEOUT "+e.Detail))
 		} else {
+			if e.Job == "" {
+				if remaining == 0 {
+					continue
+				}
+				remaining--
+			}
 			e.poll(binary, data, path)
+			if e.Job == "" && (e.Detail == "RESOURCE_BUSY" || e.Detail == "SERVICE_UNAVAILABLE") {
+				remaining = 0
+			}
 		}
 		if e != prev {
 			_, err = t.db.Exec("UPDATE downloads SET job=?,state=?,detail=?,finished=? WHERE id=? AND finished=0", e.Job, e.State, e.Detail, e.Finished, e.ID)
@@ -75,7 +87,32 @@ func (t trial) collect(binary, data string) error {
 	if _, err = t.db.Exec("DELETE FROM downloads WHERE finished>0 AND finished<?", now.AddDate(0, 0, -180).Unix()); err != nil {
 		return err
 	}
-	return t.report()
+	return errors.Join(probeErr, t.report())
+}
+
+// dailyCheck exercises the same local copy, submission and verdict path even on idle days.
+func (t trial) dailyCheck(now time.Time) error {
+	var done bool
+	err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM probes JOIN downloads USING(id)
+ WHERE created>=?)`, midnight(now).Unix()).Scan(&done)
+	if err != nil || done {
+		return err
+	}
+	f, err := os.CreateTemp(t.dir, "check-")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err = os.Remove(f.Name()); err != nil {
+		return err
+	}
+	if _, err = f.WriteString("dejima daily check " + now.Format(time.DateOnly) + "\n"); err != nil {
+		return err
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		return err
+	}
+	return t.record("txt", f, true)
 }
 
 // finish freezes a historical observation, never a release authorization.
