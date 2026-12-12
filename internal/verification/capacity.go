@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -45,6 +46,16 @@ func BuildOverlay(h *Harness, name, target string, changes map[string]string) Ob
 		h.Record["binary_sha256"] = record["binary_sha256"]
 	}
 	return record
+}
+
+// Synthetic reports and release-denial checks require a broker that cannot pass or release files.
+func buildWithGatesClosed(h *Harness, name, target string, changes map[string]string) {
+	types := filepath.Join(h.Root, "internal/broker/types.go")
+	source := string(Read(types))
+	stage0 := regexp.MustCompile(`(?m)^[ \t]*Stage0Passed[ \t]*=[ \t]*(?:true|false)$`).FindAllString(source, -1)
+	h.Check(name+"_stage0_declaration", len(stage0) == 1)
+	changes[types] = ReplaceOnce(source, stage0[0], "\tStage0Passed = false")
+	BuildOverlay(h, name, target, changes)
 }
 
 // CapacitySnapshot captures a job, reserved and committed objects, and partial intake files.

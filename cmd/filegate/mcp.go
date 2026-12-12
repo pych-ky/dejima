@@ -105,36 +105,37 @@ func mcp(c *http.Client, data string) int {
 
 // mcpTools returns the input schemas for the fixed MCP tool set.
 func mcpTools() []any {
-	var tools []any
-	for _, name := range []string{"list_jobs", "get_job", "wait_job", "cancel_job", "rescan_job", "release_file", "get_release", "abort_release", "submit_file", "submit_url"} {
-		properties := map[string]any{}
-		required := []string{"job_id"}
-		var optional []string
-		switch name {
-		case "release_file":
-			required = []string{"job_id", "destination_id", "idempotency_key"}
-		case "get_release", "abort_release":
-			required = []string{"release_id"}
-		case "submit_file":
-			required = []string{"path", "idempotency_key"}
-			optional = []string{"expected_type", "expected_sha256"}
-		case "submit_url":
-			required = []string{"url", "expected_type", "idempotency_key"}
-			optional = []string{"expected_sha256"}
-		case "wait_job":
-			properties["timeout"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 30, "default": 30}
-		case "list_jobs":
-			required = []string{}
-			properties["state"] = map[string]any{"type": "string", "enum": []string{"all", "active", "PASS", "HOLD", "BLOCK", "stale"}, "default": "all"}
-			properties["cursor"] = map[string]any{"type": "string", "maxLength": 256}
-			properties["limit"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 100}
+	text := map[string]string{"type": "string"}
+	// Add required string fields to the tool's optional parameters.
+	tool := func(name, description string, required []string, properties map[string]any) map[string]any {
+		if properties == nil {
+			properties = map[string]any{}
 		}
-		for _, field := range append(required, optional...) {
-			properties[field] = map[string]string{"type": "string"}
+		for _, field := range required {
+			properties[field] = text
 		}
-		tools = append(tools, map[string]any{"name": name, "description": name, "inputSchema": map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}})
+		return map[string]any{"name": name, "description": description, "inputSchema": map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}}
 	}
-	return tools
+	job := []string{"job_id"}
+	release := []string{"release_id"}
+	return []any{
+		tool("list_jobs", "Newest first. Use a small limit and keep state when paging with next_cursor.", []string{}, map[string]any{
+			"state":  map[string]any{"type": "string", "enum": []string{"all", "active", "PASS", "HOLD", "BLOCK", "stale"}, "default": "all"},
+			"cursor": map[string]any{"type": "string", "maxLength": 256},
+			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
+		}),
+		tool("get_job", "Check status, reasons and current release eligibility.", job, nil),
+		tool("wait_job", "Wait in seconds. On timeout, wait again on the same job.", job, map[string]any{
+			"timeout": map[string]any{"type": "integer", "minimum": 0, "maximum": 30, "default": 30},
+		}),
+		tool("cancel_job", "Cancel acquisition or scanning only.", job, nil),
+		tool("rescan_job", "Start a new scan of the stored original.", job, nil),
+		tool("release_file", "Save an eligible PASS to a configured destination. Reuse the key on retry.", []string{"job_id", "destination_id", "idempotency_key"}, nil),
+		tool("get_release", "Check publication, output and cleanup status.", release, nil),
+		tool("abort_release", "Request cancellation. Confirm ABORTED with get_release. Published files remain.", release, nil),
+		tool("submit_file", "Submit a file under an allowed root. Retry with the same key and arguments to check the original intake without rereading the file.", []string{"path", "idempotency_key"}, map[string]any{"expected_type": text, "expected_sha256": text}),
+		tool("submit_url", "Queue a direct HTTPS download. Retry with the same key and arguments to check the original intake without downloading again.", []string{"url", "expected_type", "idempotency_key"}, map[string]any{"expected_sha256": text}),
+	}
 }
 
 // mcpCall validates a tool invocation and dispatches its local API request.

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"filegate.local/filegate/internal/av"
+	"filegate.local/filegate/internal/qemuruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -266,6 +267,31 @@ func (r *Runtime) current() error {
 	return nil
 }
 
+// A library symlink can move while the old pinned file still exists.
+func (r *Runtime) qemuCurrent() bool {
+	path := filepath.Join(r.manifest.Workspace, "experiments/vm/evidence/build.json")
+	body, err := runtimeRead(path, 4<<20)
+	var receipt struct {
+		QEMU json.RawMessage `json:"qemu_runtime"`
+	}
+	if err != nil || sha256Text(body) != r.manifest.SHA256[path] || json.Unmarshal(body, &receipt) != nil {
+		return false
+	}
+	tools, err := qemuruntime.Decode(receipt.QEMU)
+	if err != nil {
+		return false
+	}
+	if _, err = qemuruntime.Verify(tools); err != nil {
+		return false
+	}
+	for path, digest := range tools.Files() {
+		if r.manifest.SHA256[path] != digest {
+			return false
+		}
+	}
+	return true
+}
+
 // BeginRuntime reserves update resources and persists the registered runtime request.
 func (s *Store) BeginRuntime(r *Runtime, directory, id string, now Clock, admit func(*sql.Tx) error) (Control, Attempt, error) {
 	if r == nil || r.current() != nil || !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !identifier.MatchString(id) {
@@ -273,6 +299,10 @@ func (s *Store) BeginRuntime(r *Runtime, directory, id string, now Clock, admit 
 	}
 	if _, err := os.Lstat(directory); !errors.Is(err, os.ErrNotExist) {
 		return Control{}, Attempt{}, Invalid
+	}
+	// A failed launch after IN_FLIGHT can leave the update state unknown.
+	if !r.qemuCurrent() {
+		return Control{}, Attempt{}, Error("UPDATE_QEMU_UNAVAILABLE")
 	}
 	// Reserve the registered runtime only for a matching attempt and library binding.
 	return s.begin(id, now, admit, func(tx *sql.Tx, c Control) error {

@@ -337,7 +337,7 @@ func (b *Broker) nextReleaseLocked() {
 	if b.closed || b.recoveryBlocked || !Stage0Passed || b.releaseActive != nil {
 		return
 	}
-	ids, err := b.releaseIDs(context.Background(), false)
+	ids, err := b.releaseIDs(context.Background())
 	if err != nil {
 		b.recoveryBlocked = true
 		return

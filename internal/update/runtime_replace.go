@@ -302,6 +302,25 @@ func quiescentState(tx *sql.Tx, c Control) error {
 	return nil
 }
 
+// lockOfflineState excludes the broker and other maintenance commands.
+func lockOfflineState(dir *os.File) (*os.File, error) {
+	lockFD, err := unix.Openat(int(dir.Fd()), "broker.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	lock := os.NewFile(uintptr(lockFD), "broker.lock")
+	var lockInfo unix.Stat_t
+	if unix.Fstat(lockFD, &lockInfo) != nil || !replacementFile(lockInfo) || unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB) != nil {
+		lock.Close()
+		return nil, Busy
+	}
+	if err := replacementLocked(dir, lock); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
 // ReplaceRuntime replaces the runtime registration and preserves the current update state.
 func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, error) {
 	var empty RuntimeReplacement
@@ -313,19 +332,11 @@ func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, 
 		return empty, err
 	}
 	defer dir.Close()
-	lockFD, err := unix.Openat(int(dir.Fd()), "broker.lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	lock, err := lockOfflineState(dir)
 	if err != nil {
 		return empty, err
 	}
-	lock := os.NewFile(uintptr(lockFD), "broker.lock")
 	defer lock.Close()
-	var lockInfo unix.Stat_t
-	if unix.Fstat(lockFD, &lockInfo) != nil || !replacementFile(lockInfo) || unix.Flock(lockFD, unix.LOCK_EX|unix.LOCK_NB) != nil {
-		return empty, Busy
-	}
-	if err := replacementLocked(dir, lock); err != nil {
-		return empty, err
-	}
 	if canonical, err := filepath.EvalSymlinks(candidate); err != nil || canonical != candidate {
 		return empty, Invalid
 	}

@@ -28,6 +28,10 @@ func QueryObjects(h *Harness, query string, args ...any) []any {
 // runRelease checks release denials, destination controls, and retained data.
 func runRelease(h *Harness) {
 	h.Record["scope"] = "release_gate_and_destination_control_no_publication"
+	if h.Binary == "" {
+		h.Binary = filepath.Join(h.Out, "filegate")
+		buildWithGatesClosed(h, "release", h.Binary, map[string]string{})
+	}
 	destination := filepath.Join(h.Temporary, "output-not-created")
 	observations := []Object{}
 	// Record each release observation in order.
@@ -121,9 +125,14 @@ func runRelease(h *Harness) {
 		value := MCPValue(replies[int64(i+3)])
 		h.Check(fmt.Sprint("mcp_", i+3, "_", call.name), Bool(replies[int64(i+3)], "result", "isError") && ErrorCode(value) == call.expected)
 	}
+	// Derive the expected registration digest from the persisted destination.
+	expectedDestinations := func(enabled bool) []Object {
+		data := h.Query("SELECT data FROM release_destinations WHERE id='fixture'")[0][0].([]byte)
+		return []Object{{"destination_id": "fixture", "enabled": enabled, "registration_sha256": Digest(data)}}
+	}
 	status, destinations := h.Request("GET", "/v1/release-destinations", nil, nil, nil)
 	observe("destinations_initial", status, destinations)
-	h.Check("only_configured_destination_id_exposed", status == 200 && Equal(destinations["destinations"], []Object{{"destination_id": "fixture", "enabled": true}}))
+	h.Check("only_configured_destination_id_exposed", status == 200 && Equal(destinations["destinations"], expectedDestinations(true)))
 	code, listed := h.CLI("destinations")
 	observe("cli_destinations", code, listed)
 	h.Check("cli_destinations_match", code == 0 && Equal(listed, destinations))
@@ -139,7 +148,7 @@ func runRelease(h *Harness) {
 	start()
 	status, value = h.Request("GET", "/v1/release-destinations", nil, nil, nil)
 	observe("destinations_restart", status, value)
-	h.Check("disabled_destination_not_reenabled_by_config", status == 200 && Equal(value["destinations"], []Object{{"destination_id": "fixture", "enabled": false}}))
+	h.Check("disabled_destination_not_reenabled_by_config", status == 200 && Equal(value["destinations"], expectedDestinations(false)))
 	status, value = h.Request("POST", "/v1/releases", Object{"job_id": id, "destination": "fixture", "idempotency_key": "fixed-release-key"}, nil, nil)
 	observe("restart_reject", status, value)
 	h.Check("restart_never_enables_release", status == 409 && ErrorCode(value) == "INCOMPLETE_REQUIRED_CHECKS")

@@ -322,7 +322,7 @@ func BuildScan(ctx context.Context, options BuildOptions) (map[string]any, error
 	if err != nil {
 		return nil, err
 	}
-	corpusArchive := filepath.Join(verification, "fixtures/contracts-v1.tar.gz")
+	corpusArchive := filepath.Join(repository, "experiments/contracts/corpus-v1.tar.gz")
 	corpusHash, err := SHA(corpusArchive)
 	if err != nil || corpusHash != str(corpus, "archive_sha256") {
 		return nil, errors.New("fixed contract corpus archive digest mismatch")

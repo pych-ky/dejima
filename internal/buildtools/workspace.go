@@ -22,6 +22,7 @@ type WorkspaceOptions struct {
 	Repository   string
 	Root         string
 	Verification string
+	FromBuild    bool
 }
 
 type sourceEntry struct {
@@ -221,8 +222,57 @@ func Workspace(ctx context.Context, options WorkspaceOptions, argv []string, cwd
 	return result, 1, err
 }
 
+// workspaceInputs selects either the current checkout or the source hashes of an installed build.
+func workspaceInputs(ctx context.Context, options WorkspaceOptions) (map[string]string, error) {
+	inputs := map[string]string{}
+	if options.FromBuild {
+		path, err := checked(options.Repository, "experiments/vm/evidence/build.json")
+		if err != nil {
+			return nil, err
+		}
+		build, err := object(path)
+		if err != nil {
+			return nil, err
+		}
+		if build["schema"] != float64(4) || str(build, "evidence_kind") != "derived_format_VM_construction_only" {
+			return nil, errors.New("source must be a schema-4 scan build receipt")
+		}
+		pins, err := nested(build, "product_sources_sha256")
+		if err != nil || len(pins) == 0 {
+			return nil, errors.New("build source hashes required")
+		}
+		for name := range pins {
+			hash := str(pins, name)
+			if !managed(name) || !validSHA(hash) {
+				return nil, fmt.Errorf("invalid build source: %s", name)
+			}
+			inputs[name] = hash
+		}
+		return inputs, nil
+	}
+	command := exec.CommandContext(ctx, "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	command.Dir = options.Repository
+	listed, err := command.Output()
+	if err != nil {
+		return nil, err
+	}
+	for _, encoded := range bytes.Split(listed, []byte{0}) {
+		if name := string(encoded); name != "" && managed(name) {
+			inputs[name] = ""
+		}
+	}
+	return inputs, nil
+}
+
 // syncSources copies the approved source inventory and verifies the synchronized bytes.
 func syncSources(ctx context.Context, options WorkspaceOptions) (WorkspaceResult, error) {
+	receipt, err := checked(options.Root, "experiments/vm/evidence/build.json")
+	if err != nil {
+		return WorkspaceResult{}, err
+	}
+	if _, err = os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
+		return WorkspaceResult{}, errors.New("workspace already built; use a new workspace")
+	}
 	statePath, err := checked(options.Root, "workspace-state.json")
 	if err != nil {
 		return WorkspaceResult{}, err
@@ -246,25 +296,19 @@ func syncSources(ctx context.Context, options WorkspaceOptions) (WorkspaceResult
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return WorkspaceResult{}, err
 	}
-	command := exec.CommandContext(ctx, "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-	command.Dir = options.Repository
-	listed, err := command.Output()
+	inputs, err := workspaceInputs(ctx, options)
 	if err != nil {
 		return WorkspaceResult{}, err
 	}
 	sources := map[string][]byte{}
 	entries := map[string]sourceEntry{}
-	for _, encoded := range bytes.Split(listed, []byte{0}) {
-		name := string(encoded)
-		if name == "" || !managed(name) {
-			continue
-		}
+	for name, expected := range inputs {
 		path, err := checked(options.Repository, name)
 		if err != nil {
 			return WorkspaceResult{}, err
 		}
 		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
+		if !options.FromBuild && errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil || !info.Mode().IsRegular() {
@@ -276,6 +320,9 @@ func syncSources(ctx context.Context, options WorkspaceOptions) (WorkspaceResult
 		}
 		sources[name] = body
 		entries[name] = sourceEntry{digest(body), permissionBits(info.Mode())}
+		if options.FromBuild && entries[name].SHA256 != expected {
+			return WorkspaceResult{}, fmt.Errorf("build source changed: %s", name)
+		}
 	}
 	names := map[string]bool{}
 	for name := range previous.Sources {
