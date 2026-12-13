@@ -107,6 +107,7 @@ func loadControl(tx *sql.Tx) (Control, error) {
 	return loadControlFor(tx, Engine, Adapter)
 }
 
+// loadControlFor reads the stored update state for the current or previous engine.
 func loadControlFor(tx *sql.Tx, engine, adapter string) (Control, error) {
 	var c Control
 	var data []byte

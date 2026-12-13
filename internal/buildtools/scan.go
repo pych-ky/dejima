@@ -42,6 +42,7 @@ func toolVersion(ctx context.Context, path, name string) error {
 	return nil
 }
 
+// installedMode preserves the image permissions for packages and the scanner manifest.
 func installedMode(name string, executable bool) string {
 	if executable {
 		return "0755"

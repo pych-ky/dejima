@@ -656,6 +656,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	return map[string]any{"built": true, "runtime_executed": false, "evidence": receipt, "baseline_receipt_sha256": receiptSHA, "changed_sources": len(changed), "guest_binaries_reproduced": len(guestComparison), "host_runner": output["host_runner"], "host_update_runner": output["host_update_runner"]}, nil
 }
 
+// antivirusInput limits guest source changes allowed by build-av.
 // The approved ZIP and image contracts differ only in their Go version.
 func antivirusInput(name, before, after string) bool {
 	switch name {

@@ -141,6 +141,7 @@ func runVMURL(h *Harness) {
 	// Stop the local network fixture and check its request counts.
 	defer func() {
 		if failure := recover(); failure != nil {
+			// Preserve the original failure if fixture cleanup also fails.
 			defer func() { panic(failure) }()
 		}
 		stopNetwork()
