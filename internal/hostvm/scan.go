@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,6 +29,7 @@ type scanBroker struct {
 	cancel                  context.CancelFunc
 	mu                      sync.Mutex
 	last                    time.Time
+	normalSince, observed   uint64
 	ready, accepted, closed bool
 	received, monitored     chan struct{}
 }
@@ -93,6 +95,15 @@ func (b *scanBroker) receive() {
 			switch {
 			case line == "heartbeat":
 				b.last = time.Now()
+				b.normalSince, b.observed = 0, 0
+			case strings.HasPrefix(line, "heartbeat "):
+				since, observed, ok := strings.Cut(strings.TrimPrefix(line, "heartbeat "), " ")
+				first, err1 := strconv.ParseUint(since, 10, 64)
+				last, err2 := strconv.ParseUint(observed, 10, 64)
+				valid = ok && err1 == nil && err2 == nil && first > 0 && last >= first
+				if valid {
+					b.last, b.normalSince, b.observed = time.Now(), first, last
+				}
 			case line == "report-accepted" && b.ready && !b.accepted:
 				b.accepted = true
 			default:
@@ -143,6 +154,16 @@ func (b *scanBroker) state() (bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.ready, b.accepted
+}
+
+// startMessage relays only the latest normal interval to the native monitor.
+func (b *scanBroker) startMessage() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.observed == 0 {
+		return nil
+	}
+	return []byte(`{"event":"start","normal_since_ns":` + strconv.FormatUint(b.normalSince, 10) + `,"observed_ns":` + strconv.FormatUint(b.observed, 10) + "}\n")
 }
 
 // reportReady marks the scan report ready.
@@ -446,6 +467,7 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	if e != nil {
 		return e
 	}
+	control.scanBroker = broker
 	launched = true
 	native, e := r.Launch(broker.ctx, config, filepath.Join(o.out, "watchdog"), started, control, progress)
 	if e != nil {

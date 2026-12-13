@@ -134,7 +134,7 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 					return
 				}
 			case <-ticker.C:
-				if _, err := io.WriteString(input, "heartbeat\n"); err != nil {
+				if _, err := io.WriteString(input, b.scanHeartbeat()); err != nil {
 					run.stop()
 					return
 				}
