@@ -35,7 +35,8 @@ func buildScan(repo string, args []string) int {
 	return emitBuild(buildtools.BuildScan(context.Background(), options))
 }
 
-// buildHost selects the guest replacements permitted for each derivation.
+// buildHost also serves build-guest, which may additionally replace the fixed replaceable guest binaries in the copied image, and
+// build-inspector, which may also replace the ZIP inspector binaries and the reviewed ZIP contract.
 func buildHost(repo string, args []string, name string) int {
 	options := buildtools.BuildOptions{Repository: repo, GuestFixtures: name == "build-guest", Inspector: name == "build-inspector", Antivirus: name == "build-av"}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)

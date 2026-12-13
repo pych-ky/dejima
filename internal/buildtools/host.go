@@ -31,11 +31,15 @@ var hostCopiedArtifacts = []string{".build/base.ext4", ".build/definitions.ext4"
 
 var hostRebuiltArtifacts = []string{".build/filegate-bridge", ".build/filegate-fixture-bridge"}
 
-// BuildHost verifies the baseline and compares every inode after any allowed guest replacements.
+// BuildHost derives a scan build from an existing one when only host-side sources changed: guest images are reused byte for byte,
+// except that build-guest may replace the allowlisted fixture binaries and build-inspector also the ZIP inspector binaries and
+// contract, and host binaries are rebuilt.
+// build-av may also replace the scanner and update adapter.
 func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error) {
 	if (options.NativeBinary == "") != (options.ReplacementNativeProof == "") {
 		return nil, errors.New("native binary and replacement proof must be specified together")
 	}
+	// build-inspector extends build-guest; its replacements go through the same image installation and comparison.
 	options.GuestFixtures = options.GuestFixtures || options.Inspector || options.Antivirus
 	repository, verification, err := buildPaths(options)
 	if err != nil {
