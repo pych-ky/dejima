@@ -12,18 +12,32 @@ p{color:#495674;margin:.5em 0}section{display:flex;flex-wrap:wrap;gap:12px;margi
 section b,article{background:white;border:1px solid #dae0f1;border-radius:12px;overflow:auto}
 section b{padding:10px 18px}table{border-collapse:collapse;text-align:left;width:100%;font-variant-numeric:tabular-nums}
 td,th{padding:13px;white-space:nowrap;border-bottom:1px solid #e9eefa}th{background:#edf0fc}
-td:nth-child(5){white-space:normal;overflow-wrap:anywhere;min-width:140px;font-size:13px}
-code,small{display:block;color:#52607c}.PASS{color:#00654a}.BLOCK,.FAILED{color:#ac1839}.HOLD{color:#8f4c00}
+td:nth-child(6){white-space:normal;overflow-wrap:anywhere;min-width:140px;font-size:13px}
+code,small{display:block;color:#52607c}.PASS{color:#00654a}.BLOCK,.FAILED,.SKIPPED{color:#ac1839}.HOLD{color:#8f4c00}
+h2{font-size:18px;margin-top:28px}aside{padding:14px 20px;border-left:4px solid #4055df;background:#eef1fd}
+aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 </style>
 <strong>dejima</strong>
 <h1>AI のダウンロード履歴</h1>
-<p>過去180日間の検査結果です。通常のダウンロードは検査を待たずに完了します。合格は検査時点の判定です。</p>
-<section>{{range $name,$n := .Counts}}<b>{{$name}}　{{$n}} 件</b>{{end}}</section>
+<p>最終更新　{{.Updated}}</p>
+<small>検査状況に変化がなくても約15分ごとに更新します。30分以上更新がなければ、ターミナルで dejima weekly を実行してください。</small>
+<h2>直近7日間の集計　ダウンロード {{.Total}} 件</h2>
+<p>dejima に登録したファイルだけを集計します。合格は検査時点の判定です。</p>
+<section><b class="PASS">合格　{{.Passed}}</b><b>保留　{{.Held}}</b><b>遮断　{{.Blocked}}</b>
+<b>失敗・中止　{{.Failed}}</b><b>未検査　{{.Skipped}}</b><b>処理中　{{.Pending}}</b></section>
+<aside>
+<b>自動確認　合格 {{.Successful}} / {{.Checks}} 件</b>　最終合格 {{.LastSuccess}}
+<p>毎日、無害なテキストを使って検査の動作を確認します。自動確認の件数はダウンロードの集計に含めません。</p>
+{{if .Missing}}<p class="FAILED">自動確認の記録がない日{{range .Missing}}　{{.}}{{end}}</p>{{end}}
+{{if .Waiting}}<b class="FAILED">1時間以上待っているファイル　{{.Waiting}} 件</b>{{end}}
+</aside>
+{{if .Reasons}}<ul>{{range $reason,$n := .Reasons}}<li>{{$reason}}　{{$n}} 件</li>{{end}}</ul>{{end}}
+<h2>過去180日間の履歴</h2>
 {{if .Rows}}
 <article><table>
-<thead><tr><th>受付日時</th><th>種類</th><th>サイズ</th><th>判定</th><th>理由</th><th>所要時間</th><th>照合用の番号</th></tr></thead>
+<thead><tr><th>受付日時</th><th>区分</th><th>種類</th><th>サイズ</th><th>判定</th><th>理由</th><th>所要時間</th><th>照合用の番号</th></tr></thead>
 <tbody>{{range .Rows}}
-<tr><td>{{.Date}}</td><td>{{.Ext}}</td><td>{{.Size}} B</td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small></td>
+<tr><td>{{.Date}}</td><td>{{.Kind}}</td><td>{{.Ext}}</td><td>{{.Size}} B</td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small></td>
 <td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td><td>{{.Duration}}</td>
 <td><code title="{{.ID}}">{{printf "%.12s" .ID}}</code><code title="{{.Hash}}">{{printf "%.12s" .Hash}}</code></td></tr>
 {{end}}</tbody></table></article>
