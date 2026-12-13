@@ -58,7 +58,7 @@ func vmPrepareStartupBroker(h *Harness, name string) string {
 		panic(Failure{"startup_broker_window_invalid"})
 	}
 	binary := filepath.Join(h.Out, "filegate-startup-"+name)
-	BuildOverlay(h, "startup-"+name, binary, map[string]string{path: ReplaceOnce(string(Read(path)), marker, replacement)})
+	buildWithGatesClosed(h, "startup-"+name, binary, map[string]string{path: ReplaceOnce(string(Read(path)), marker, replacement)})
 	return binary
 }
 
