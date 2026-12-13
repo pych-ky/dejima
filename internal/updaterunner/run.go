@@ -345,21 +345,11 @@ func recoverRun(options options, r Request, requested object, requestSHA string,
 		}
 		return complete(out, r, requestSHA, digest, true, true)
 	}
-	if err = os.MkdirAll(runtime.State, 0700); err != nil {
-		return err
-	}
-	if _, err = owned(runtime.State, unix.S_IFDIR, 0700); err != nil {
-		return err
-	}
-	fd, err := unix.Open(filepath.Join(runtime.State, "vm-slot.lock"), unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	slot, err := runtime.LockSlot()
 	if err != nil {
 		return err
 	}
-	slot := os.NewFile(uintptr(fd), "vm-slot")
 	defer slot.Close()
-	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return err
-	}
 	digest, err := clean(out, r, requested, runtime)
 	if err != nil {
 		if _, stopErr := runtime.StopProof(out, requested, nil, hostvm.UpdateProfile); stopErr != nil {
@@ -391,6 +381,11 @@ func execute(ctx context.Context, options options, r Request, requested object, 
 	}
 	controller := newController(ctx, runtime, r.Attempt.DeadlineContinuousNS)
 	defer controller.close()
+	slotLock, err := runtime.WaitSlot(controller.ctx.Done())
+	if err != nil {
+		return err
+	}
+	defer slotLock.Close()
 	resources, err := runtime.ResourceIntent(out, requested, hostvm.UpdateProfile)
 	if err != nil {
 		return err
@@ -400,11 +395,10 @@ func execute(ctx context.Context, options options, r Request, requested object, 
 		return err
 	}
 	defer lock.Close()
-	slot, err := runtime.AcquireSlot(out, requested, resources)
+	slot, err := runtime.AcquireSlot(out, slotLock, resources)
 	if err != nil {
 		return err
 	}
-	defer slot.Close()
 	if err = hostvm.CaptureSlot(out, slot, requested); err != nil {
 		return err
 	}

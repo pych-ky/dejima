@@ -104,6 +104,11 @@ func (s *Store) Initialize(binding Binding, now Clock) (Control, error) {
 
 // loadControl reads and validates the stored update control row.
 func loadControl(tx *sql.Tx) (Control, error) {
+	return loadControlFor(tx, Engine, Adapter)
+}
+
+// loadControlFor reads the stored update state for the current or previous engine.
+func loadControlFor(tx *sql.Tx, engine, adapter string) (Control, error) {
 	var c Control
 	var data []byte
 	if err := tx.QueryRow("SELECT data FROM update_control WHERE scope=?", Scope).Scan(&data); err != nil {
@@ -122,7 +127,7 @@ func loadControl(tx *sql.Tx) (Control, error) {
 		c.ContinuousRemainingSeconds == 0 && c.WaitFractionNS != 0 {
 		return c, Invalid
 	}
-	data, err := SnapshotBytes(c.Snapshot)
+	data, err := snapshotFor(c.Snapshot, engine, adapter)
 	if err != nil || sha256Text(data) != c.SnapshotSHA256 {
 		return c, Invalid
 	}

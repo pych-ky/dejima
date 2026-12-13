@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	goVersion      = "go1.27.3"
+	goVersion      = "go1.27.5"
 	maxHeaderBytes = 64 << 10
 	maxInputBytes  = 250 << 20
 )

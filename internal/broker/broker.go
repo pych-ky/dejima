@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"filegate.local/filegate/internal/acquire"
+	"filegate.local/filegate/internal/hostvm"
 	updatecontrol "filegate.local/filegate/internal/update"
 	"io"
 	"net/url"
@@ -79,6 +80,8 @@ type Broker struct {
 	scanStop        chan struct{}
 	scanDone        chan struct{}
 	scanActive      *scanRun
+	slotWaitID      string
+	vmRuntime       *hostvm.Runtime
 	runnerSHA       string
 	proofSHA        string
 	releaseActive   *releaseRun

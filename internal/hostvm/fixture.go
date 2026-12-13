@@ -164,7 +164,7 @@ func (r *Runtime) fixtureMain(o scanOptions) (int, error) {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	if o.recover {
-		slot, e := r.RecoverySlot()
+		slot, e := r.LockSlot()
 		if e != nil {
 			return 2, e
 		}
@@ -257,15 +257,19 @@ func (r *Runtime) executeFixture(ctx context.Context, o scanOptions, req Object)
 		body, _ := Encoded(Object{"passed": Bool(summary, "passed"), "result": filepath.Join(o.out, "results.json")})
 		_, _ = os.Stdout.Write(body)
 	}()
+	lock, e := r.WaitSlot(ctx.Done())
+	if e != nil {
+		return 1, e
+	}
+	defer lock.Close()
 	resources, e := r.ResourceIntent(o.out, req, ScanProfile)
 	if e != nil {
 		return 1, e
 	}
-	slot, e := r.AcquireSlot(o.out, req, resources)
+	slot, e := r.AcquireSlot(o.out, lock, resources)
 	if e != nil {
 		return 1, e
 	}
-	defer slot.Close()
 	if e = CaptureSlot(o.out, slot, req); e != nil {
 		return 1, e
 	}

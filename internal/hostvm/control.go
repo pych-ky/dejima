@@ -31,6 +31,7 @@ type Control struct {
 	Profile           Profile
 	ProducerFD        int
 	Directory         string
+	scanBroker        *scanBroker
 	StartRecorded     bool
 	StartDeniedReason string
 }

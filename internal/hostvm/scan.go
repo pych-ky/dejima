@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,7 +21,7 @@ import (
 
 type scanOptions struct {
 	request, out, proof, run, fixture string
-	startupFD                         int
+	startupFD, slotFD                 int
 	recover, prepare, fixtureLocked   bool
 }
 type scanBroker struct {
@@ -28,6 +29,7 @@ type scanBroker struct {
 	cancel                  context.CancelFunc
 	mu                      sync.Mutex
 	last                    time.Time
+	normalSince, observed   uint64
 	ready, accepted, closed bool
 	received, monitored     chan struct{}
 }
@@ -93,6 +95,15 @@ func (b *scanBroker) receive() {
 			switch {
 			case line == "heartbeat":
 				b.last = time.Now()
+				b.normalSince, b.observed = 0, 0
+			case strings.HasPrefix(line, "heartbeat "):
+				since, observed, ok := strings.Cut(strings.TrimPrefix(line, "heartbeat "), " ")
+				first, err1 := strconv.ParseUint(since, 10, 64)
+				last, err2 := strconv.ParseUint(observed, 10, 64)
+				valid = ok && err1 == nil && err2 == nil && first > 0 && last >= first
+				if valid {
+					b.last, b.normalSince, b.observed = time.Now(), first, last
+				}
 			case line == "report-accepted" && b.ready && !b.accepted:
 				b.accepted = true
 			default:
@@ -143,6 +154,16 @@ func (b *scanBroker) state() (bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.ready, b.accepted
+}
+
+// startMessage relays only the latest normal interval to the native monitor.
+func (b *scanBroker) startMessage() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.observed == 0 {
+		return nil
+	}
+	return []byte(`{"event":"start","normal_since_ns":` + strconv.FormatUint(b.normalSince, 10) + `,"observed_ns":` + strconv.FormatUint(b.observed, 10) + "}\n")
 }
 
 // reportReady marks the scan report ready.
@@ -242,7 +263,7 @@ func (r *Runtime) recoverScan(out string, req, summary Object) error {
 		return e
 	}
 	defer runner.Close()
-	slot, e := r.RecoverySlot()
+	slot, e := r.LockSlot()
 	if e != nil {
 		return e
 	}
@@ -269,6 +290,9 @@ func (r *Runtime) recoverScan(out string, req, summary Object) error {
 
 // executeScan runs a scan and records its progress and outcome.
 func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary Object) (returned error) {
+	// The broker holds the same lock from queue selection through runner exit.
+	lock := os.NewFile(uintptr(o.slotFD), "vm-slot")
+	defer lock.Close()
 	resources, e := r.ResourceIntent(o.out, req, ScanProfile)
 	if e != nil {
 		return e
@@ -280,11 +304,10 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 		return e
 	}
 	defer runner.Close()
-	slot, e := r.AcquireSlot(o.out, req, resources)
+	slot, e := r.AcquireSlot(o.out, lock, resources)
 	if e != nil {
 		return e
 	}
-	defer slot.Close()
 	if e = CaptureSlot(o.out, slot, req); e != nil {
 		return e
 	}
@@ -444,6 +467,7 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	if e != nil {
 		return e
 	}
+	control.scanBroker = broker
 	launched = true
 	native, e := r.Launch(broker.ctx, config, filepath.Join(o.out, "watchdog"), started, control, progress)
 	if e != nil {
@@ -510,6 +534,7 @@ func RunScan(args []string) (int, error) {
 	flags.StringVar(&o.fixture, "fixture", "", "")
 	flags.BoolVar(&o.fixtureLocked, "fixture-producer-locked", false, "")
 	flags.IntVar(&o.startupFD, "startup-lock-fd", -1, "")
+	flags.IntVar(&o.slotFD, "slot-lock-fd", -1, "")
 	flags.BoolVar(&o.recover, "recover", false, "")
 	flags.BoolVar(&o.prepare, "prepare", false, "")
 	if e := flags.Parse(args); e != nil || flags.NArg() != 0 {
@@ -526,6 +551,9 @@ func RunScan(args []string) (int, error) {
 	r, e := New(filepath.Dir(filepath.Dir(executable)))
 	if e != nil {
 		return 2, e
+	}
+	if o.slotFD != -1 && (o.prepare || o.recover || o.fixture != "") {
+		return 2, Error("PRODUCT_ARGUMENTS_INVALID")
 	}
 	if o.prepare {
 		if o.fixture != "" {
@@ -551,6 +579,10 @@ func RunScan(args []string) (int, error) {
 		return 2, Error("PRODUCT_ARGUMENTS_INVALID")
 	}
 	if !o.recover {
+		if o.slotFD != 4 || r.checkSlotLock(o.slotFD) != nil {
+			return 2, Error("SLOT_LOCK_REQUIRED")
+		}
+		unix.CloseOnExec(o.slotFD)
 		if e = ValidateProducerLock(o.startupFD, o.request, false); e != nil {
 			return 2, e
 		}

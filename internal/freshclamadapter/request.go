@@ -10,8 +10,8 @@ import (
 	"strconv"
 )
 
-const AdapterID = "filegate-freshclam-1.4.6-v1"
-const SourceID = "1.4.6:5853e1396777bae4d909cd3dd44f58352e7cf9b3:filegate-v1"
+const AdapterID = "filegate-freshclam-1.4.7-v1"
+const SourceID = "1.4.7:664452aed0a0e53f1c5cd9cdda0f4f4b5714c292:filegate-v1"
 const MaxTime int64 = 253402300799
 const Limit = 1 << 20
 
@@ -151,7 +151,7 @@ func ParseRequest(data []byte, fixture bool) (Request, error) {
 		return request, invalid
 	}
 	s := request.ControlSnapshot
-	if s.SchemaVersion != 1 || s.Engine != "1.4.6" || s.Adapter != AdapterID || !uuid.MatchString(s.UUID) || s.RetryAfterUTC < 0 || s.RetryAfterUTC > MaxTime || s.MaxRetryAfterUTC < 0 || s.MaxRetryAfterUTC > MaxTime || !printable(s.LastRay, 20) {
+	if s.SchemaVersion != 1 || s.Engine != "1.4.7" || s.Adapter != AdapterID || !uuid.MatchString(s.UUID) || s.RetryAfterUTC < 0 || s.RetryAfterUTC > MaxTime || s.MaxRetryAfterUTC < 0 || s.MaxRetryAfterUTC > MaxTime || !printable(s.LastRay, 20) {
 		return request, invalid
 	}
 	if fixture {

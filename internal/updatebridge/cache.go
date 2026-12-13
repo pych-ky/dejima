@@ -73,11 +73,10 @@ func definitionCache(value any, dataDirectory string, manifest, attempt object) 
 	spec := object{"profile_id": profile["profile_id"], "scanner_manifest_sha256": profile["scanner_manifest_sha256"],
 		"binary_sha256": binding["binary_sha256"], "configuration_sha256": profile["configuration_sha256"],
 		"observation_sha256": profile["observation_sha256"]}
-	var previous, next av.Revision
-	previousBytes, _ := encoded(spec)
+	// Only the cache may use a historical revision. The new image must use the current scanner.
+	var next av.Revision
 	nextBytes, _ := encoded(manifest["image_profile"])
-	if json.Unmarshal(previousBytes, &previous) != nil || json.Unmarshal(nextBytes, &next) != nil ||
-		!av.CompatibleRevision(previous, next) {
+	if json.Unmarshal(nextBytes, &next) != nil || next != av.CurrentRevision() {
 		return false
 	}
 	expectedProfile, expectedBinding, _, err := imageProfileRevision(spec, candidates, true)

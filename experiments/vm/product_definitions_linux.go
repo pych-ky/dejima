@@ -59,10 +59,12 @@ func readProductDefinitionProfile(allowHistorical bool) ([]byte, string, error) 
 		json.Unmarshal(fields["fixture_definitions_only"], &fixture) != nil || fixture {
 		return nil, "", errors.New("official definition profile required")
 	}
-	current := profile == "filegate-standard-av-1.4.6-limited-v2" && observation == "9911ded74d6240baf219dab9bb9b9cb185c913274dd63d42993d69df04dbcbca"
-	historical := allowHistorical && profile == "filegate-standard-av-1.4.6-candidate-v1" && observation == "2820f79fce99925c4bbf2301c2bae1c1276e8940439ce61926aadb473be7dd2e"
-	if (!current && !historical) || scanner != "47be9f07e65948d76d6cf46b38d2baf73cddcccd7562a7a3011e19af9d982b8c" ||
-		configuration != "08eaa97d240dde9866c14e709bbf937dbff04c068e28676e690146b150ae7477" {
+	current := profile == "filegate-standard-av-1.4.7-limited-v2" && observation == "9911ded74d6240baf219dab9bb9b9cb185c913274dd63d42993d69df04dbcbca" &&
+		scanner == "71299d33b7ceaa4c8d14056e1895b02849b11f0305398281f3447ea5e856e253"
+	historical := allowHistorical && scanner == "47be9f07e65948d76d6cf46b38d2baf73cddcccd7562a7a3011e19af9d982b8c" &&
+		(profile == "filegate-standard-av-1.4.6-limited-v2" && observation == "9911ded74d6240baf219dab9bb9b9cb185c913274dd63d42993d69df04dbcbca" ||
+			profile == "filegate-standard-av-1.4.6-candidate-v1" && observation == "2820f79fce99925c4bbf2301c2bae1c1276e8940439ce61926aadb473be7dd2e")
+	if (!current && !historical) || configuration != "08eaa97d240dde9866c14e709bbf937dbff04c068e28676e690146b150ae7477" {
 		return nil, "", errors.New("definition profile revision invalid")
 	}
 	digest := sha256.Sum256(body)

@@ -140,12 +140,16 @@ func runVMURL(h *Harness) {
 	info, stopNetwork := StartNetworkFixture(h)
 	// Stop the local network fixture and check its request counts.
 	defer func() {
+		if failure := recover(); failure != nil {
+			// Preserve the original failure if fixture cleanup also fails.
+			defer func() { panic(failure) }()
+		}
 		stopNetwork()
 		h.Check("url_fixture_exact_counts", Equal(h.Record["tls_fixture_counts"], Object{"/ok": 1, "/hash": 1, "/broken": 1, "/status": 1}))
 	}()
 	binary := filepath.Join(h.Out, "filegate-url")
 	source := filepath.Join(h.Root, "internal/acquire/network.go")
-	BuildOverlay(h, "url-network", binary, map[string]string{source: NetworkFactory(info)})
+	buildWithGatesClosed(h, "url-network", binary, map[string]string{source: NetworkFactory(info)})
 	h.Binary = binary
 	var suite *vmSuite
 	if !h.IntakeOnly {

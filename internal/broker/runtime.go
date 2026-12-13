@@ -52,7 +52,7 @@ type runtimeEvent struct {
 }
 
 // executeScan runs the configured scan helper and observes its report and stop state.
-func (b *Broker) executeScan(run *scanRun) {
+func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 	select {
 	case <-run.stopped:
 		b.finishScan(run, nil, run.stopReason, true)
@@ -88,9 +88,9 @@ func (b *Broker) executeScan(run *scanRun) {
 	}
 	defer startupLock.Close()
 	vm := b.config.VM
-	cmd := exec.Command(vm.RunnerPath, "--request", filepath.Join(run.directory, "request.json"), "--out", filepath.Join(run.directory, "output"), "--proof", vm.Proof, "--startup-lock-fd", "3")
+	cmd := exec.Command(vm.RunnerPath, "--request", filepath.Join(run.directory, "request.json"), "--out", filepath.Join(run.directory, "output"), "--proof", vm.Proof, "--startup-lock-fd", "3", "--slot-lock-fd", "4")
 	cmd.Dir = vm.Workspace
-	cmd.ExtraFiles = []*os.File{startupLock}
+	cmd.ExtraFiles = []*os.File{startupLock, slot}
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		b.finishScan(run, nil, "VM_START_FAILED", true)
@@ -134,7 +134,7 @@ func (b *Broker) executeScan(run *scanRun) {
 					return
 				}
 			case <-ticker.C:
-				if _, err := io.WriteString(input, "heartbeat\n"); err != nil {
+				if _, err := io.WriteString(input, b.scanHeartbeat()); err != nil {
 					run.stop()
 					return
 				}
@@ -652,7 +652,7 @@ func (b *Broker) recoverScans() error {
 		return err
 	}
 	for _, id := range queued {
-		if err = b.finishQueued(id, "INTERRUPTED"); err != nil {
+		if err = b.resumeQueuedScan(id); err != nil {
 			return err
 		}
 	}
@@ -665,6 +665,48 @@ func (b *Broker) recoverScans() error {
 		if !entry.IsDir() || b.db.QueryRow("SELECT count(*) FROM runtime_runs WHERE attempt_id=?", entry.Name()).Scan(&known) != nil || known != 1 {
 			b.recoveryBlocked = true
 		}
+	}
+	return nil
+}
+
+// resumeQueuedScan keeps an untouched attempt in its original queue position.
+// prepareScan rechecks the bytes and selects fresh definitions before reserving space.
+func (b *Broker) resumeQueuedScan(id string) error {
+	ctx := context.Background()
+	j, err := readJob(ctx, b.db, id)
+	if err != nil {
+		return err
+	}
+	input := j.InputReceipt
+	if !validGeneratedID(id, "job_") || j.JobID != id || !validGeneratedID(j.AttemptID, "attempt_") || j.Phase != "QUEUED_FOR_SCAN" || j.IntakeStatus != "COMMITTED" ||
+		j.Verdict != "UNDECIDED" || j.WaitReason != "" || j.FinishedAt != "" || j.RuntimeCleanupComplete || len(j.ExecutionErrors) != 0 || j.Release.Eligible || j.ScanDetails != nil ||
+		input == nil || !validGeneratedID(input.ObjectID, "object_") {
+		b.recoveryBlocked = true
+		return nil
+	}
+	var intact bool
+	err = b.db.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM scan_queue q
+ JOIN jobs j ON j.id=q.job_id AND j.finished=0
+ JOIN attempts a ON a.id=q.attempt_id AND a.job_id=j.id AND a.data=j.data
+ JOIN intakes i ON i.job_id=j.id
+ JOIN intake_metadata m ON m.job_id=j.id
+ JOIN objects o ON o.job_id=j.id AND o.available=1
+ WHERE j.id=? AND q.attempt_id=? AND o.id=? AND o.sha256=? AND o.size=?
+ AND NOT EXISTS (SELECT 1 FROM reservations WHERE job_id=j.id)
+ AND NOT EXISTS (SELECT 1 FROM update_waiters WHERE job_id=j.id OR attempt_id=a.id)
+ AND NOT EXISTS (SELECT 1 FROM resource_pins WHERE owner_id=a.id)
+ AND NOT EXISTS (SELECT 1 FROM scan_definition_snapshots WHERE attempt_id=a.id)
+ AND NOT EXISTS (SELECT 1 FROM scan_release_snapshots WHERE attempt_id=a.id))`, id, j.AttemptID, input.ObjectID, input.SHA256, input.ByteSize).Scan(&intact)
+	if err != nil {
+		return storageError()
+	}
+	if !input.ContentAvailable || !intact {
+		b.recoveryBlocked = true
+		return nil
+	}
+	if b.config.VM == nil {
+		return b.finishQueued(id, "INTERRUPTED")
 	}
 	return nil
 }

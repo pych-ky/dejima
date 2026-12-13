@@ -148,7 +148,7 @@ func reuseUpdate(previousPath, out string, sources map[string]string, profile av
 	haveProfile, _ := json.Marshal(previous["image_profile"])
 	wantTools, _ := json.Marshal(tools)
 	haveTools, _ := json.Marshal(previous["image_tools"])
-	if number(previous, "schema") != 2 || number(build, "schema") != 2 || str(previous, "profile") != "filegate-official-update-v1" || previous["fixture_only"] != false || str(previous, "engine") != "1.4.6" || str(previous, "adapter") != "filegate-freshclam-1.4.6-v1" || str(previous, "origin") != "https://database.clamav.net" || str(previous, "library_sha256") != library || string(wantProfile) != string(haveProfile) || string(wantTools) != string(haveTools) || number(previous, "request_schema") != 2 || number(build, "request_schema") != 2 {
+	if number(previous, "schema") != 2 || number(build, "schema") != 2 || str(previous, "profile") != "filegate-official-update-v1" || previous["fixture_only"] != false || str(previous, "engine") != "1.4.7" || str(previous, "adapter") != "filegate-freshclam-1.4.7-v1" || str(previous, "origin") != "https://database.clamav.net" || str(previous, "library_sha256") != library || string(wantProfile) != string(haveProfile) || string(wantTools) != string(haveTools) || number(previous, "request_schema") != 2 || number(build, "request_schema") != 2 {
 		return "", errors.New("UPDATE_REUSE_PROFILE_INVALID")
 	}
 	pinsRaw, err := nested(previous, "sha256")
@@ -510,7 +510,7 @@ func BuildUpdate(ctx context.Context, options BuildOptions) (map[string]any, err
 		return nil, errors.New("bounded Go update source inventory exceeded")
 	}
 	registration := filepath.Join(out, "registration-candidate.json")
-	if err = saveNewJSON(registration, map[string]any{"schema": 2, "request_schema": 2, "profile": "filegate-official-update-v1", "fixture_only": false, "library_sha256": library, "workspace": repository, "runner": filepath.Join(repository, ".build/filegate-update"), "helper": filepath.Join(out, "filegate-update-bridge"), "proof": proof, "sha256": pins, "engine": "1.4.6", "adapter": "filegate-freshclam-1.4.6-v1", "origin": "https://database.clamav.net", "build": build, "adapter_manifest": adapterManifest, "image_profile": profile, "image_tools": tools}); err != nil {
+	if err = saveNewJSON(registration, map[string]any{"schema": 2, "request_schema": 2, "profile": "filegate-official-update-v1", "fixture_only": false, "library_sha256": library, "workspace": repository, "runner": filepath.Join(repository, ".build/filegate-update"), "helper": filepath.Join(out, "filegate-update-bridge"), "proof": proof, "sha256": pins, "engine": "1.4.7", "adapter": "filegate-freshclam-1.4.7-v1", "origin": "https://database.clamav.net", "build": build, "adapter_manifest": adapterManifest, "image_profile": profile, "image_tools": tools}); err != nil {
 		return nil, err
 	}
 	if err = syncDirectory(out); err != nil {

@@ -40,7 +40,12 @@ func ascii(value string, maximum int) bool {
 
 // SnapshotBytes serializes the validated adapter state in its canonical representation.
 func SnapshotBytes(s Snapshot) ([]byte, error) {
-	if s.SchemaVersion != 1 || s.Engine != Engine || s.Adapter != Adapter || !uuidPattern.MatchString(s.UUID) ||
+	return snapshotFor(s, Engine, Adapter)
+}
+
+// snapshotFor validates a snapshot against the engine and adapter that wrote it.
+func snapshotFor(s Snapshot, engine, adapter string) ([]byte, error) {
+	if s.SchemaVersion != 1 || s.Engine != engine || s.Adapter != adapter || !uuidPattern.MatchString(s.UUID) ||
 		s.RetryAfterUTC < 0 || s.MaxRetryAfterUTC < s.RetryAfterUTC || s.MaxRetryAfterUTC > MaxUTC || !ascii(s.LastRay, 20) {
 		return nil, Invalid
 	}

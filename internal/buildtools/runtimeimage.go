@@ -341,6 +341,11 @@ func removeImagePython(ctx context.Context, debugfs, image string) (map[string]a
 	if err != nil {
 		return nil, err
 	}
+	return pythonInventory(after, removed)
+}
+
+// pythonInventory records the checked image, including any renamed package archives.
+func pythonInventory(after []imageEntry, removed []string) (map[string]any, error) {
 	for _, entry := range after {
 		if pythonPath(entry.Path) {
 			return nil, fmt.Errorf("Python runtime artifact remains in image: %s", entry.Path)

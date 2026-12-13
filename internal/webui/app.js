@@ -24,6 +24,7 @@ const reasonLabels = {
   REVALIDATION_REQUIRED: "再検査が必要", INPUT_MISSING: "原本を利用できません", UPDATE_CLOCK_UNCERTAIN: "時刻の確認待ち", RELEASE_ABORT_REQUESTED: "取り出し中止を要求済み", RELEASE_ALREADY_PUBLISHED: "公開済みのため中止できません", RELEASE_ABORTED: "取り出しは中止済み", RELEASE_OUTPUT_UNVERIFIED: "公開後の最終確認ができません", RECOVERY_REQUIRED: "復旧時の照合が必要",
   AV_INTERNAL_LIMITS_NOT_FULLY_OBSERVABLE: "ウイルス検査の内部処理はすべてを確認できるわけではありません",
   DATABASE_STALE: "ウイルス定義の更新が必要です", DEFINITION_UPDATE: "ウイルス定義の更新待ち",
+  VM_SLOT_BUSY: "ほかの処理が仮想マシンを使っています。空き次第、自動で検査を始めます",
   UPDATE_COOLDOWN: "次の更新まで待つ必要があります", UPDATE_STATE_UNKNOWN: "更新状態を確認できません",
   UPDATE_QEMU_UNAVAILABLE: "定義更新用の仮想マシンの構成を確認できません",
   RESOURCE_MONITOR_FAILED: "Macの資源の使用状況を確認できません", HOST_RESOURCE_PRESSURE: "Macのメモリが不足しています",
@@ -205,7 +206,8 @@ function renderDetail(job, history, destinations) {
     if (progress.manifest_complete) body.append(node("p", "形式・構造の必須検査完了 " + progress.format_completed_count + " 件／対象 " + progress.format_target_count + " 件"), node("p", "ウイルス検査の対象 " + progress.av_input_count + " 件／通常結果 " + progress.av_normal_result_count + " 件"));
     else body.append(node("p", "総対象は列挙完了後に表示します。"));
   }
-  if (job.update_id || job.wait_reason) body.append(node("h3", "ウイルス定義の更新"), facts([["更新ID", job.update_id || "未提供"], ["待機理由", reasonText(job.wait_reason || "—")], ["次回可能日時", job.next_allowed_at ? dateText(job.next_allowed_at) : "未確定"]]));
+  if (job.wait_reason) reasons(body, "待機理由", [job.wait_reason]);
+  if (job.update_id || job.wait_reason === "DEFINITION_UPDATE") body.append(node("h3", "ウイルス定義の更新"), facts([["更新ID", job.update_id || "未提供"], ["次回可能日時", job.next_allowed_at ? dateText(job.next_allowed_at) : "未確定"]]));
   renderRelease(body, job, destinations);
   renderActions(body, job);
   renderHistory(body, job, history, destinations);
@@ -711,7 +713,6 @@ $("logout").addEventListener("click", async () => {
     bootstrapToken = "";
     const health = await api("/v1/health");
     releaseEnabled = health.release_enabled === true;
-    $("gate").hidden = health.customer_operation_enabled === true;
     authenticated = true; $("application").hidden = false; $("connection").hidden = false;
     message("");
     await refresh();

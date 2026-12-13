@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	Engine                     = "1.4.6"
-	Adapter                    = "filegate-freshclam-1.4.6-v1"
+	Engine                     = "1.4.7"
+	Adapter                    = "filegate-freshclam-1.4.7-v1"
 	Scope                      = "official-definitions-installation"
 	MaxUTC               int64 = 253402300799
 	DeadlineSeconds      int64 = 600

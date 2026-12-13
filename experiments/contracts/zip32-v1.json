@@ -6,7 +6,7 @@
   "status": "local_validator_implemented_not_accepted",
   "specification": "https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT",
   "specification_version": "6.3.10",
-  "go": "1.27.3",
+  "go": "1.27.5",
   "normalization": {
     "module": "golang.org/x/text@v0.43.0",
     "source_commit": "ac40b0f06c159afb5bfca4d1860f8b4b60dbc160",

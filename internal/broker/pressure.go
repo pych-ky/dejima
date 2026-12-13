@@ -6,21 +6,23 @@ import (
 	"filegate.local/filegate/internal/pressure"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 type hostPressure struct {
-	monitor     *pressure.Monitor
-	blocked     bool
-	marker      bool
-	failed      bool
-	normalSince uint64
-	lastClock   uint64
-	reason      string
-	stop        chan struct{}
-	done        chan struct{}
+	monitor         *pressure.Monitor
+	blocked         bool
+	marker          bool
+	failed          bool
+	normalSince     uint64
+	scanNormalSince uint64
+	lastClock       uint64
+	reason          string
+	stop            chan struct{}
+	done            chan struct{}
 }
 
 // pressureMarker returns the persisted pressure marker for the service state.
@@ -95,9 +97,14 @@ func (b *Broker) observePressureLocked(sample pressure.Sample, measurement error
 		measurement = pressure.Unavailable
 	}
 	if measurement == nil {
+		// The watchdog can only count uninterrupted samples from the live broker.
+		if p.scanNormalSince == 0 || sample.ContinuousNS-p.lastClock > uint64(2*time.Second) {
+			p.scanNormalSince = sample.ContinuousNS
+		}
 		p.lastClock = sample.ContinuousNS
 	}
 	if measurement != nil || sample.Level != pressure.Normal || sample.Pending&(pressure.Warning|pressure.Critical) != 0 {
+		p.scanNormalSince = 0
 		p.blocked, p.normalSince, p.reason = true, 0, "HOST_RESOURCE_PRESSURE"
 		if measurement != nil {
 			p.reason = "RESOURCE_MONITOR_FAILED"
@@ -139,6 +146,18 @@ func (b *Broker) observePressureLocked(sample pressure.Sample, measurement error
 		return
 	}
 	p.blocked, p.marker, p.reason = false, false, ""
+}
+
+// scanHeartbeat never delays the liveness signal for a pressure sample.
+func (b *Broker) scanHeartbeat() string {
+	if b.mu.TryLock() {
+		defer b.mu.Unlock()
+		p := b.pressure
+		if p != nil && !p.blocked && !b.closed && p.scanNormalSince != 0 && p.lastClock-p.scanNormalSince >= uint64(30*time.Second) {
+			return "heartbeat " + strconv.FormatUint(p.scanNormalSince, 10) + " " + strconv.FormatUint(p.lastClock, 10) + "\n"
+		}
+	}
+	return "heartbeat\n"
 }
 
 // pressureGateLocked returns the admission constraint imposed by host resource pressure.

@@ -23,6 +23,7 @@ static mach_timebase_info_data_t timebase;
 static atomic_ulong pressure;
 static atomic_ullong warning_since;
 static atomic_ullong normal_since;
+static atomic_ullong registered_at;
 static volatile sig_atomic_t interrupted;
 static dispatch_source_t pressure_source;
 static int log_fd=-1;
@@ -449,7 +450,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     dispatch_queue_t queue=dispatch_queue_create("filegate.stage0.integrated-pressure",DISPATCH_QUEUE_SERIAL);
     pressure_source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,queue);
     if (!pressure_source) reason=@"RESOURCE_MONITOR_FAILED";
-    else { atomic_store(&normal_since,clock_ns()); dispatch_source_set_event_handler(pressure_source,^{ pressure_event(); }); dispatch_resume(pressure_source); }
+    else {
+        dispatch_source_set_registration_handler(pressure_source,^{
+            uint64_t registered=clock_ns();
+            atomic_store(&normal_since,registered);
+            atomic_store(&registered_at,registered);
+        });
+        dispatch_source_set_event_handler(pressure_source,^{ pressure_event(); });
+        dispatch_resume(pressure_source);
+    }
     int listener=socket(AF_UNIX,SOCK_STREAM,0);
     fcntl(listener,F_SETFD,FD_CLOEXEC);
     NSString *socket_path=[control stringByAppendingPathComponent:@"watch.sock"];
@@ -507,7 +516,17 @@ int main(int argc, char **argv) { @autoreleasepool {
                 uint64_t normal=atomic_load(&normal_since);
                 uint64_t required_normal=30000000000ULL;
                 if (is_fixture && integer(config[@"fixture_normal_wait_ns"]) && [config[@"fixture_normal_wait_ns"] unsignedLongLongValue]<=required_normal) required_normal=[config[@"fixture_normal_wait_ns"] unsignedLongLongValue];
-                if (!normal || now<normal || now-normal<required_normal) continue;
+                // Accept a full broker interval only if it overlaps this subscription without a pressure event.
+                uint64_t observed=0;
+                if (!is_fixture && !update && normal && normal==atomic_load(&registered_at) &&
+                    integer(message[@"normal_since_ns"]) && integer(message[@"observed_ns"])) {
+                    uint64_t since=[message[@"normal_since_ns"] unsignedLongLongValue], end=[message[@"observed_ns"] unsignedLongLongValue];
+                    if (since && since<=normal && end>=normal && end<=now && now-end<=2000000000ULL && end-since>=required_normal) {
+                        normal=since;
+                        observed=end;
+                    }
+                }
+                if (!normal || now<normal || now-normal<required_normal || atomic_load(&warning_since)) continue;
                 if (!is_fixture) {
                     struct stat st;
                     NSString *raw=[run stringByAppendingPathComponent:@"work.raw"];
@@ -542,7 +561,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 }
                 close(status_pipe[0]);
                 if (!guard_ready || guard_pending.length || guardian_identity(guardian_pid,guardian_start,getpgrp())!=1) { reason=@"RESOURCE_MONITOR_FAILED"; break; }
-                emit(@{@"event":@"GUARDIAN_READY",@"pid":@(guardian_pid),@"start_abstime":@(guardian_start),@"process_group":@(getpgrp())},YES);
+                emit(@{@"event":@"GUARDIAN_READY",@"normal_since_ns":@(normal),@"broker_observed_ns":@(observed),@"pid":@(guardian_pid),@"start_abstime":@(guardian_start),@"process_group":@(getpgrp())},YES);
                 if (pipe(output_pipe)!=0 || pipe(input_pipe)!=0) { reason=@"RESOURCE_MONITOR_FAILED"; break; }
                 for (int i=0;i<2;i++) { fcntl(output_pipe[i],F_SETFD,FD_CLOEXEC); fcntl(input_pipe[i],F_SETFD,FD_CLOEXEC); }
                 pid_t vm_pid=spawn_suspended(vm,null_fd,null_fd);

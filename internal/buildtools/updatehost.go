@@ -62,7 +62,7 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 	if err = readJSON(parentPath, &parent); err != nil {
 		return nil, err
 	}
-	if !exactKeys(parent, "schema profile fixture_only library_sha256 workspace runner helper proof sha256 engine adapter origin build adapter_manifest image_profile image_tools request_schema") || number(parent, "schema") != 2 || str(parent, "profile") != "filegate-official-update-v1" || parent["fixture_only"] != false || number(parent, "request_schema") != 2 || str(parent, "engine") != "1.4.6" || str(parent, "adapter") != "filegate-freshclam-1.4.6-v1" || str(parent, "origin") != "https://database.clamav.net" || !validSHA(str(parent, "library_sha256")) || str(parent, "runner") != filepath.Join(str(parent, "workspace"), ".build/filegate-update") || !sameJSON(parent["image_profile"], av.CurrentRevision()) {
+	if !exactKeys(parent, "schema profile fixture_only library_sha256 workspace runner helper proof sha256 engine adapter origin build adapter_manifest image_profile image_tools request_schema") || number(parent, "schema") != 2 || str(parent, "profile") != "filegate-official-update-v1" || parent["fixture_only"] != false || number(parent, "request_schema") != 2 || str(parent, "engine") != "1.4.7" || str(parent, "adapter") != "filegate-freshclam-1.4.7-v1" || str(parent, "origin") != "https://database.clamav.net" || !validSHA(str(parent, "library_sha256")) || str(parent, "runner") != filepath.Join(str(parent, "workspace"), ".build/filegate-update") || !sameJSON(parent["image_profile"], av.CurrentRevision()) {
 		return nil, errors.New("UPDATE_PARENT_REGISTRATION_INVALID")
 	}
 	parentPins := map[string]string{}
@@ -486,7 +486,7 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		return nil, err
 	}
 	registration := filepath.Join(out, "registration-candidate.json")
-	if err = saveNewJSON(registration, map[string]any{"schema": 2, "request_schema": 2, "profile": "filegate-official-update-v1", "fixture_only": false, "library_sha256": str(parent, "library_sha256"), "workspace": repository, "runner": runner, "helper": filepath.Join(out, "filegate-update-bridge"), "proof": proof, "sha256": pins, "engine": "1.4.6", "adapter": "filegate-freshclam-1.4.6-v1", "origin": "https://database.clamav.net", "build": build, "adapter_manifest": adapterManifest, "image_profile": parent["image_profile"], "image_tools": tools}); err != nil {
+	if err = saveNewJSON(registration, map[string]any{"schema": 2, "request_schema": 2, "profile": "filegate-official-update-v1", "fixture_only": false, "library_sha256": str(parent, "library_sha256"), "workspace": repository, "runner": runner, "helper": filepath.Join(out, "filegate-update-bridge"), "proof": proof, "sha256": pins, "engine": "1.4.7", "adapter": "filegate-freshclam-1.4.7-v1", "origin": "https://database.clamav.net", "build": build, "adapter_manifest": adapterManifest, "image_profile": parent["image_profile"], "image_tools": tools}); err != nil {
 		return nil, err
 	}
 	if err = syncDirectory(out); err != nil {

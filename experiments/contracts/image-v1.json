@@ -2,7 +2,7 @@
   "schema_version": 1,
   "profile_id": "filegate-image-v1",
   "status": "implementation_pending_vm_acceptance",
-  "decoder": "Go 1.27.3 image/png and image/jpeg, after independent structure validation",
+  "decoder": "Go 1.27.5 image/png and image/jpeg, after independent structure validation",
   "original_input_limit_bytes": 262144000,
   "extracted_file_limit_bytes": 104857600,
   "decoded_raster_limit_bytes": 104857600,

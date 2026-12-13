@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const scannerManifestSHA256 = "47be9f07e65948d76d6cf46b38d2baf73cddcccd7562a7a3011e19af9d982b8c"
+const scannerManifestSHA256 = "71299d33b7ceaa4c8d14056e1895b02849b11f0305398281f3447ea5e856e253"
 const scanner = "/usr/bin/clamscan"
 const loader = "/lib/ld-musl-aarch64.so.1"
 

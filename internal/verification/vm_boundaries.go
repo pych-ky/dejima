@@ -62,9 +62,9 @@ func vmRuntimeWindow(mode string) vmWindow {
 	case "resource-intent":
 		return vmWindow{"scan.go", "\trunner, e := RunnerLock(o.out)", "verificationCheckpoint(\"resource-intent\",o.out,\"\",nil)"}
 	case "slot-before":
-		return vmWindow{"slot.go", "\tif e = os.Link(pending, intent); e != nil {", "verificationCheckpoint(\"slot-before\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
+		return vmWindow{"slot.go", "\tif e := os.Link(pending, intent); e != nil {", "verificationCheckpoint(\"slot-before\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
 	case "slot-after":
-		return vmWindow{"slot.go", "\tif e = SyncDirectory(r.State); e != nil {\n\t\treturn fail(e)\n\t}\n\tvar info unix.Stat_t", "verificationCheckpoint(\"slot-after\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
+		return vmWindow{"slot.go", "\tif e := SyncDirectory(r.State); e != nil {\n\t\treturn nil, e\n\t}\n\tvar info unix.Stat_t", "verificationCheckpoint(\"slot-after\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
 	case "run-created", "nonempty-run":
 		return vmWindow{"slot.go", "\treturn run, SyncDirectory(filepath.Dir(run))", "verificationCheckpoint(" + string(Encoded(mode)) + ",\"\",run,nil)"}
 	case "prepare-owner-before":
@@ -197,7 +197,7 @@ func vmBrokerCrashOverlay(h *Harness, name, marker string) string {
 	source := string(Read(path))
 	replacement := "\terr = cmd.Start()\n\tif err==nil {go func(){for deadline:=time.Now().Add(70*time.Second);time.Now().Before(deadline); {if _,e:=os.Stat(" + string(Encoded(marker)) + ");e==nil {os.Exit(91)};time.Sleep(10*time.Millisecond)};os.Exit(92)}()}"
 	binary := filepath.Join(h.Out, "filegate-crash-"+name)
-	BuildOverlay(h, "crash-"+name, binary, map[string]string{path: ReplaceOnce(source, "\terr = cmd.Start()", replacement)})
+	buildWithGatesClosed(h, "crash-"+name, binary, map[string]string{path: ReplaceOnce(source, "\terr = cmd.Start()", replacement)})
 	return binary
 }
 

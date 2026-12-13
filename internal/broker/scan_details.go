@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"filegate.local/filegate/internal/av"
 )
 
 type ScanDetails struct {
@@ -59,9 +61,18 @@ func scanDetailsForReport(ctx context.Context, q queryer, run *scanRun, report s
 		return details, nil
 	}
 	definition, binding := run.definition, run.definition.Binding
+	revision := av.Revision{ProfileID: definition.Profile.ProfileID, ScannerManifestSHA256: binding.ScannerManifestSHA256,
+		BinarySHA256: binding.BinarySHA256, ConfigurationSHA256: binding.ConfigurationSHA256, ObservationSHA256: binding.ObservationSHA256}
+	if !av.KnownRevision(revision) {
+		return details, nil
+	}
+	engine := "ClamAV 1.4.6"
+	if revision == av.CurrentRevision() {
+		engine = "ClamAV 1.4.7"
+	}
 	versions := &ScanVersions{PolicyID: snapshot.Policy, HostSHA256: snapshot.Pins[snapshot.Host].SHA256,
 		WorkerSHA256: snapshot.WorkerSHA256, BuildSHA256: snapshot.BuildSHA256, FormatsSHA256: snapshot.FormatsSHA256,
-		AVProfileID: definition.Profile.ProfileID, Engine: "ClamAV 1.4.6", EngineSHA256: binding.BinarySHA256,
+		AVProfileID: definition.Profile.ProfileID, Engine: engine, EngineSHA256: binding.BinarySHA256,
 		ScannerManifestSHA256: binding.ScannerManifestSHA256, ConfigurationSHA256: binding.ConfigurationSHA256,
 		DefinitionsSHA256: binding.DefinitionSetSHA256, ObservationsSHA256: binding.ObservationSHA256,
 		DefinitionUpdateID: definition.UpdateID, DefinitionGeneration: definition.Generation}

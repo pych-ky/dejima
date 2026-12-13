@@ -2,6 +2,7 @@
 package hostvm
 
 import (
+	"context"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
@@ -203,47 +204,12 @@ func (r *Runtime) ReadResources(out string, req Object) (Object, error) {
 }
 
 type Slot struct {
-	File     *os.File
 	Intent   string
 	Identity unix.Stat_t
 }
 
-// RecoverySlot obtains the shared slot for recovery.
-func (r *Runtime) RecoverySlot() (*os.File, error) {
-	if e := os.MkdirAll(r.State, 0700); e != nil {
-		return nil, e
-	}
-	if _, e := Owned(r.State, unix.S_IFDIR, 0700); e != nil {
-		return nil, e
-	}
-	fd, e := unix.Open(filepath.Join(r.State, "vm-slot.lock"), unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if e != nil {
-		return nil, e
-	}
-	f := os.NewFile(uintptr(fd), "vm-slot-recovery")
-	if _, e = Owned(filepath.Join(r.State, "vm-slot.lock"), unix.S_IFREG, 0600); e != nil {
-		f.Close()
-		return nil, e
-	}
-	if e = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		f.Close()
-		return nil, e
-	}
-	return f, nil
-}
-
-// Close closes the slot's lock file.
-func (s *Slot) Close() error {
-	if s == nil || s.File == nil {
-		return nil
-	}
-	e := s.File.Close()
-	s.File = nil
-	return e
-}
-
-// AcquireSlot acquires and records the VM slot for the request.
-func (r *Runtime) AcquireSlot(out string, req, resources Object) (*Slot, error) {
+// LockSlot reserves the shared VM slot without waiting.
+func (r *Runtime) LockSlot() (*os.File, error) {
 	if e := os.MkdirAll(r.State, 0700); e != nil {
 		return nil, e
 	}
@@ -255,37 +221,69 @@ func (r *Runtime) AcquireSlot(out string, req, resources Object) (*Slot, error) 
 		return nil, e
 	}
 	f := os.NewFile(uintptr(fd), "vm-slot")
-	// Release the slot descriptor if acquisition fails.
-	fail := func(e error) (*Slot, error) { f.Close(); return nil, e }
-	if e = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		return fail(e)
+	if e = r.checkSlotLock(fd); e != nil {
+		f.Close()
+		return nil, e
+	}
+	return f, nil
+}
+
+// checkSlotLock also verifies a lock handed to the runner by the broker.
+func (r *Runtime) checkSlotLock(fd int) error {
+	var held unix.Stat_t
+	named, err := Owned(filepath.Join(r.State, "vm-slot.lock"), unix.S_IFREG, 0600)
+	if err != nil || unix.Fstat(fd, &held) != nil || !SameIdentity(held, named) {
+		return Error("SLOT_LOCK_CHANGED")
+	}
+	return unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+}
+
+// WaitSlot keeps the caller's cancellation and deadline active during contention.
+func (r *Runtime) WaitSlot(stop <-chan struct{}) (*os.File, error) {
+	for {
+		f, err := r.LockSlot()
+		if err != unix.EWOULDBLOCK {
+			return f, err
+		}
+		select {
+		case <-stop:
+			return nil, context.Canceled
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// AcquireSlot publishes the request's ownership under the shared lock.
+func (r *Runtime) AcquireSlot(out string, lock *os.File, resources Object) (*Slot, error) {
+	if err := r.checkSlotLock(int(lock.Fd())); err != nil {
+		return nil, err
 	}
 	intent := filepath.Join(r.State, "active-vm.json")
 	if !missing(intent) {
-		return fail(Error("RUNTIME_RECOVERY_REQUIRED"))
+		return nil, Error("RUNTIME_RECOVERY_REQUIRED")
 	}
 	body, _ := Encoded(resources["slot_value"])
 	pending := Str(resources, "slot_pending")
-	if e = create(pending, body, 0600); e != nil {
-		return fail(e)
+	if e := create(pending, body, 0600); e != nil {
+		return nil, e
 	}
-	if e = os.Link(pending, intent); e != nil {
-		return fail(e)
+	if e := os.Link(pending, intent); e != nil {
+		return nil, e
 	}
-	if e = SyncDirectory(r.State); e != nil {
-		return fail(e)
+	if e := SyncDirectory(r.State); e != nil {
+		return nil, e
 	}
 	var info unix.Stat_t
-	if e = unix.Lstat(intent, &info); e != nil {
-		return fail(e)
+	if e := unix.Lstat(intent, &info); e != nil {
+		return nil, e
 	}
-	if e = os.Remove(pending); e != nil {
-		return fail(e)
+	if e := os.Remove(pending); e != nil {
+		return nil, e
 	}
-	if e = SyncDirectory(r.State); e != nil {
-		return fail(e)
+	if e := SyncDirectory(r.State); e != nil {
+		return nil, e
 	}
-	return &Slot{File: f, Intent: intent, Identity: info}, nil
+	return &Slot{Intent: intent, Identity: info}, nil
 }
 
 // CreateRun creates the run directory for the reserved resources.

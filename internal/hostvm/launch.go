@@ -464,7 +464,13 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 				continue
 			}
 			_ = client.SetWriteDeadline(time.Now().Add(time.Second))
-			if _, e = client.Write([]byte("{\"event\":\"heartbeat\"}\n{\"event\":\"start\"}\n")); e != nil {
+			start := []byte("{\"event\":\"start\"}\n")
+			if control.scanBroker != nil && guardian == nil {
+				if observed := control.scanBroker.startMessage(); observed != nil {
+					start = observed
+				}
+			}
+			if _, e = client.Write(append([]byte("{\"event\":\"heartbeat\"}\n"), start...)); e != nil {
 				if errors.Is(e, syscall.EPIPE) {
 					heartbeatClosed = true
 				} else {

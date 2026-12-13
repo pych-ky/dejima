@@ -47,7 +47,7 @@ int fg_bind(fg_bridge *b, const char *path) {
     void *h = b->handles[b->count - 1];
     uint32_t (*abi)(void) = dlsym(h, "fgfc_abi");
     const char *(*source)(void) = dlsym(h, "fgfc_source_id");
-    static const char expected[] = "1.4.6:5853e1396777bae4d909cd3dd44f58352e7cf9b3:filegate-v1";
+    static const char expected[] = "1.4.7:664452aed0a0e53f1c5cd9cdda0f4f4b5714c292:filegate-v1";
     if (!abi || !source || abi() != 1) return -1;
     const char *identity = source();
     if (!identity || strnlen(identity, sizeof(expected)) != sizeof(expected)-1 || memcmp(identity, expected, sizeof(expected))) return -1;
