@@ -42,6 +42,16 @@ func toolVersion(ctx context.Context, path, name string) error {
 	return nil
 }
 
+func installedMode(name string, executable bool) string {
+	if executable {
+		return "0755"
+	}
+	if strings.HasPrefix(name, "/.packages/") || name == "/av/scan-manifest.json" {
+		return "0644"
+	}
+	return "0444"
+}
+
 // installImage applies the allowed image file changes and checks what was installed.
 func installImage(ctx context.Context, debugfs, image, staging string, installs map[string]string, executables map[string]bool, remove, dirs []string) (map[string]any, error) {
 	commands := []string{}
@@ -69,10 +79,7 @@ func installImage(ctx context.Context, debugfs, image, staging string, installs 
 		if err != nil {
 			return nil, err
 		}
-		mode := "0100444"
-		if executables[name] {
-			mode = "0100755"
-		}
+		mode := "010" + installedMode(name, executables[name])
 		commands = append(commands, "rm "+q, "write "+source+" "+q, "set_inode_field "+q+" uid 0", "set_inode_field "+q+" gid 0", "set_inode_field "+q+" mode "+mode)
 	}
 	batch := filepath.Join(staging, "install-"+filepath.Base(image)+".txt")
@@ -112,10 +119,7 @@ func installImage(ctx context.Context, debugfs, image, staging string, installs 
 		if err != nil {
 			return nil, err
 		}
-		mode := "0444"
-		if executables[name] {
-			mode = "0755"
-		}
+		mode := installedMode(name, executables[name])
 		if !statMode(string(metadata), mode) {
 			return nil, errors.New("image inode owner or mode mismatch")
 		}

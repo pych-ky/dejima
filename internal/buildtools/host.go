@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"filegate.local/filegate/internal/av"
 	"filegate.local/filegate/internal/qemuruntime"
 	"golang.org/x/sys/unix"
 )
@@ -30,15 +31,12 @@ var hostCopiedArtifacts = []string{".build/base.ext4", ".build/definitions.ext4"
 
 var hostRebuiltArtifacts = []string{".build/filegate-bridge", ".build/filegate-fixture-bridge"}
 
-// BuildHost derives a scan build from an existing one when only host-side sources changed: guest images are reused byte for byte,
-// except that build-guest may replace the allowlisted fixture binaries and build-inspector also the ZIP inspector binaries and
-// contract, and host binaries are rebuilt.
+// BuildHost verifies the baseline and compares every inode after any allowed guest replacements.
 func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error) {
 	if (options.NativeBinary == "") != (options.ReplacementNativeProof == "") {
 		return nil, errors.New("native binary and replacement proof must be specified together")
 	}
-	// build-inspector extends build-guest; its replacements go through the same image installation and comparison.
-	options.GuestFixtures = options.GuestFixtures || options.Inspector
+	options.GuestFixtures = options.GuestFixtures || options.Inspector || options.Antivirus
 	repository, verification, err := buildPaths(options)
 	if err != nil {
 		return nil, err
@@ -225,7 +223,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			switch {
 			case name == observationSpecification:
 				_, err = restoreObservation(repository, baseline, name, str(oldSources, name))
-			case strings.HasPrefix(name, "experiments/av/evidence/"):
+			case !options.Antivirus && strings.HasPrefix(name, "experiments/av/evidence/"):
 				err = copyNew(filepath.Join(baseline, filepath.FromSlash(name)), path, 0600)
 			default:
 				return nil, fmt.Errorf("baseline source missing from the new workspace: %s", name)
@@ -305,10 +303,16 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			delete(guestInputs, name)
 			continue
 		}
+		if options.Antivirus && antivirusInput(name, str(oldSources, name), str(row, "sha256")) {
+			guestChanged = append(guestChanged, name)
+			delete(guestInputs, name)
+			continue
+		}
 		kind, err := guestChange(name, imageInputs[name], targetInputs, options)
 		if err != nil {
 			return nil, err
 		}
+		delete(guestInputs, name)
 		if kind == "inspector" {
 			if name == zipContract {
 				oldSHA, _ := row["baseline_sha256"].(string)
@@ -353,7 +357,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		record["baseline_sha256"] = artifacts[".build/"+target.name]
 		record["equal"] = record["sha256"] == record["baseline_sha256"]
-		if options.GuestFixtures && guestReplaceable["/"+target.name] != "" || options.Inspector && inspectorReplaceable["/"+target.name] != "" {
+		if options.Antivirus || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || options.Inspector && inspectorReplaceable["/"+target.name] != "" {
 			repeat, err := buildRecord(target.name, "linux", filepath.Join(repository, target.module), target.pkg, filepath.Join(staging, target.name+"-repeat"))
 			if err != nil {
 				return nil, err
@@ -388,6 +392,13 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		replacements[zipContractImagePath] = contract
 	}
 
+	updates := map[string]any{}
+	renamed := map[string]string{}
+	if options.Antivirus {
+		if err = upgradeAntivirus(options, repository, staging, old, updates, replacements, renamed, pinned); err != nil {
+			return nil, err
+		}
+	}
 	debugfs := "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"
 	if err = toolVersion(ctx, debugfs, "debugfs"); err != nil {
 		return nil, err
@@ -395,6 +406,12 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	copiedUnchanged := []string{}
 	for _, name := range hostCopiedArtifacts {
 		target := filepath.Join(vm, filepath.FromSlash(name))
+		if options.Antivirus && name == ".build/freshclam-build.json" {
+			if err = copyNew(options.FreshclamBuild, target, 0600); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if binary := replacements["/"+strings.TrimPrefix(name, ".build/")]; binary != "" {
 			if err = copyNew(binary, target, 0); err != nil {
 				return nil, err
@@ -421,20 +438,23 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		image := filepath.Join(build, "base.ext4")
 		executables := map[string]bool{}
 		for path, binary := range replacements {
-			executables[path] = path != zipContractImagePath
+			if row, ok := installed[path].(map[string]any); ok {
+				executables[path] = str(row, "mode") == "0755"
+			}
 			if installedExpected[path], err = SHA(binary); err != nil {
 				return nil, err
 			}
 		}
 		if len(replacements) != 0 {
-			if _, err = installImage(ctx, debugfs, image, staging, replacements, executables, nil, nil); err != nil {
+			if _, err = installImage(ctx, debugfs, image, staging, replacements, executables, slices.Sorted(maps.Values(renamed)), nil); err != nil {
 				return nil, err
 			}
 		}
-		replacedPaths := map[string]bool{}
+		replacedPaths := map[string]string{}
 		for path := range replacements {
-			replacedPaths[path] = true
+			replacedPaths[path] = path
 		}
+		maps.Copy(replacedPaths, renamed)
 		comparison, err := compareImages(ctx, debugfs, filepath.Join(baseline, "experiments/vm/.build/base.ext4"), image, staging, replacedPaths)
 		if err != nil {
 			return nil, err
@@ -451,8 +471,28 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 				}
 			}
 		}
+		if options.Antivirus {
+			allowed = slices.Collect(maps.Keys(replacedPaths))
+		}
 		sort.Strings(allowed)
 		guestReplacement = map[string]any{"allowlist": allowed, "changed_guest_sources": guestChanged, "parent_image_sha256": artifacts[".build/base.ext4"], "image_sha256": mustSHA(image), "comparison": comparison, "contract_change": false}
+		if options.Antivirus {
+			guestReplacement["mode"] = "build-av"
+			guestReplacement["contract_change"] = true
+			inventory, err := imageInventory(ctx, debugfs, image)
+			if err != nil {
+				return nil, err
+			}
+			updates["python_runtime"], err = pythonInventory(inventory, []string{})
+			if err != nil {
+				return nil, err
+			}
+			guestBuild := map[string]any{"flags": []string{"-trimpath", "-buildvcs=false"}}
+			for key, value := range fixedGoEnvironment("linux") {
+				guestBuild[key] = value
+			}
+			updates["guest_build"] = guestBuild
+		}
 		if options.Inspector {
 			guestReplacement["mode"] = "build-inspector"
 			guestReplacement["changed_inspector_sources"] = inspectorChanged
@@ -526,6 +566,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	}
 
 	output := cloneJSON(old)
+	maps.Copy(output, updates)
 	newArtifacts := map[string]string{}
 	for _, name := range expectedArtifacts {
 		newArtifacts[name] = mustSHA(filepath.Join(vm, filepath.FromSlash(name)))
@@ -537,6 +578,9 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	corpus["archive_input"] = filepath.Join(baseline, "experiments/vm/.build/contracts-fixtures.tar.gz")
 	inherited := []string{}
 	for key := range old {
+		if updates[key] != nil || key == "derived_from" || guestReplacement != nil && key == "installed_files" {
+			continue
+		}
 		switch key {
 		case "created_utc", "go", "runtime_executed", "baseline", "product_sources_sha256", "sources_sha256", "external_sources_sha256", "artifacts", "product_helper", "host_runner", "host_update_runner", "native_proof_sha256", "shared_runtime_state", "production_enabled", "copied_baseline_inputs", "contract_fixture_corpus", "external_input_sha256", "qemu_runtime":
 		default:
@@ -596,8 +640,9 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		derived["guest_replacement"] = guestReplacement
 		rows, _ := nested(output, "installed_files")
 		for path := range replacements {
-			row, _ := rows[path].(map[string]any)
-			row["sha256"] = installedExpected[path]
+			if row, ok := rows[path].(map[string]any); ok {
+				row["sha256"] = installedExpected[path]
+			}
 		}
 	}
 	receipt, err := saveScanReceipt(vm, build, output)
@@ -605,4 +650,136 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		return nil, err
 	}
 	return map[string]any{"built": true, "runtime_executed": false, "evidence": receipt, "baseline_receipt_sha256": receiptSHA, "changed_sources": len(changed), "guest_binaries_reproduced": len(guestComparison), "host_runner": output["host_runner"], "host_update_runner": output["host_update_runner"]}, nil
+}
+
+// The approved ZIP and image contracts differ only in their Go version.
+func antivirusInput(name, before, after string) bool {
+	switch name {
+	case zipContract:
+		return before == "a313236eabb951eb30941b579ac7ad9a6b9f431e59149a018dbd149898e37d1d" && after == zipContractV2
+	case "experiments/contracts/image-v1.json":
+		return before == "b2931203bc1c822ae9323a6830edb0c9ccf1a6ccbe69ca3fb5b6d62adaef9a52" && after == "2cb1f2c5ac19055d684807f47e26567a51a76eb44d26d6080c3fcedde30c4c5a"
+	case "experiments/vm/fixtures.json":
+		return before == "228f3a2eb2630b5c58691a15d07f82605b2d028697f0629361c36da72646ae9d" && after == "a59a94e04358572c9cac136d1cec132c166743316c732b984185221dfe8fbacd"
+	case "experiments/av/scan-manifest.json":
+		return before == av.PreviousRevision().ScannerManifestSHA256 && after == av.CurrentRevision().ScannerManifestSHA256
+	case "experiments/av/evidence/build-inputs.json", "experiments/av/evidence/freshclam-patch.json", "experiments/av/evidence/packages.json", "experiments/av/evidence/packages-build.json",
+		"experiments/vm/av_linux.go", "experiments/vm/guest_linux.go", "experiments/vm/product_definitions_linux.go", "experiments/vm/workspace_linux.go",
+		"internal/av/profile.go", "internal/av/revision.go", "internal/av/types.go",
+		"go.mod", "experiments/vm/go.mod", "experiments/contracts/go.mod":
+		return true
+	}
+	return false
+}
+
+// upgradeAntivirus binds the scanner packages and the separately built update libraries to the same release.
+func upgradeAntivirus(options BuildOptions, repository, staging string, old, updates map[string]any, files, renamed, pins map[string]string) error {
+	root := filepath.Join(repository, "experiments/av")
+	manifest := filepath.Join(root, "scan-manifest.json")
+	sources, _ := nested(old, "product_sources_sha256")
+	if str(sources, "experiments/av/scan-manifest.json") != av.PreviousRevision().ScannerManifestSHA256 || mustSHA(manifest) != av.CurrentRevision().ScannerManifestSHA256 {
+		return errors.New("scanner upgrade requires the pinned previous and current manifests")
+	}
+	build, err := canonical(options.AdapterBuild)
+	if err != nil {
+		return err
+	}
+	binding, err := VerifyAdapter(build, root)
+	if err != nil {
+		return err
+	}
+	if err = verifyFreshclam(repository, options.FreshclamBinary, options.FreshclamBuild); err != nil {
+		return err
+	}
+	pins[options.FreshclamBinary] = mustSHA(options.FreshclamBinary)
+	pins[options.FreshclamBuild] = mustSHA(options.FreshclamBuild)
+	files["/filegate-freshclam"] = options.FreshclamBinary
+	files["/av/scan-manifest.json"] = manifest
+	for _, name := range []string{"image-v1.json", "zip32-v1.json"} {
+		files["/contracts/"+name] = filepath.Join(repository, "experiments/contracts", name)
+	}
+	profile := filepath.Join(staging, "av")
+	fixture, err := GenerateAVFixtures(repository, profile, filepath.Join(repository, observationSpecification))
+	if err != nil {
+		return err
+	}
+	previous, _ := nested(old, "av_fixture")
+	original, _ := nested(previous, "files_sha256")
+	hashes := fixture["files_sha256"].(map[string]string)
+	if len(original) != len(hashes) {
+		return errors.New("AV fixture set changed")
+	}
+	for name, hash := range hashes {
+		if name != "product-profile-fixture.json" && original[name] != hash {
+			return fmt.Errorf("AV fixture changed: %s", name)
+		}
+	}
+	files["/av/product-profile-fixture.json"] = filepath.Join(profile, "product-profile-fixture.json")
+	updates["av_fixture"] = fixture
+	config := filepath.Join(staging, "fixed-adapter.json")
+	if err = saveNewJSON(config, binding); err != nil {
+		return err
+	}
+	files["/opt/filegate-av/fixed-adapter.json"] = config
+	entries, err := adapterEntries(binding.Manifest)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Symlink != "" {
+			continue
+		}
+		path := filepath.Join(build, "output", entry.Path)
+		files["/opt/filegate-av/"+entry.Path] = path
+		pins[path] = entry.SHA256
+	}
+	updates["fixed_adapter"] = binding
+	for _, name := range []string{"clamav-libs", "clamav-scanner", "freshclam"} {
+		archive := name + "-1.4.7-r0.apk"
+		path := filepath.Join(build, "inputs/packages", archive)
+		target := "/.packages/" + archive
+		files[target] = path
+		pins[path] = mustSHA(path)
+		renamed[target] = "/.packages/" + name + "-1.4.6-r0.apk"
+	}
+	packages := map[string]any{}
+	for key, name := range map[string]string{"build": "packages-build.json", "observation": "packages.json"} {
+		path := filepath.Join(root, "evidence", name)
+		data, err := object(path)
+		if err != nil {
+			return err
+		}
+		rows, ok := data["packages"].([]any)
+		if !ok || len(rows) == 0 {
+			return errors.New("AV package inventory missing")
+		}
+		var total int64
+		for _, value := range rows {
+			row, ok := value.(map[string]any)
+			if !ok || number(row, "bytes") <= 0 || str(row, "signature_verification") != "verified_guest_apk" {
+				return errors.New("unverified AV package")
+			}
+			total += number(row, "bytes")
+		}
+		record := map[string]any{"count": len(rows), "bytes": total, "manifest_sha256": mustSHA(path), "signature_verification": "verified_guest_apk"}
+		if key == "observation" {
+			scanner, err := object(manifest)
+			if err != nil || scanner["package_manifest_sha256"] != record["manifest_sha256"] {
+				return errors.New("AV package inventory mismatch")
+			}
+			record["scan_manifest_sha256"] = av.CurrentRevision().ScannerManifestSHA256
+		}
+		packages[key] = record
+	}
+	updates["package_inputs"] = packages
+	inputs, err := object(filepath.Join(root, "evidence/build-inputs.json"))
+	if err != nil {
+		return err
+	}
+	source, err := nested(old, "trusted_build_source")
+	if err != nil {
+		return err
+	}
+	updates["trusted_build_source"] = map[string]any{"source_archive_sha256": inputs["source_archive_sha256"], "patch_sha256": inputs["patch_sha256"], "file_manifest_sha256": inputs["source_file_manifest_sha256"], "regular_files": inputs["source_regular_files"], "signed_cvd": source["signed_cvd"]}
+	return nil
 }

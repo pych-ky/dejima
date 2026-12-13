@@ -166,7 +166,7 @@ func imageDigests(ctx context.Context, debugfs, image, staging, root string) (di
 }
 
 // compareImages requires the root and every entry outside replaced to be identical, including link counts and hardlink aliases; replaced paths must keep type, mode and owner and alias nothing.
-func compareImages(ctx context.Context, debugfs, parent, derived, staging string, replaced map[string]bool) (map[string]any, error) {
+func compareImages(ctx context.Context, debugfs, parent, derived, staging string, replaced map[string]string) (map[string]any, error) {
 	before, err := imageDigests(ctx, debugfs, parent, staging, filepath.Join(staging, "parent-root"))
 	if err != nil {
 		return nil, err
@@ -182,17 +182,18 @@ func compareImages(ctx context.Context, debugfs, parent, derived, staging string
 	kinds := map[string]int{}
 	for i := range before {
 		a, b := before[i], after[i]
-		if a.Path != b.Path {
+		original, changed := replaced[b.Path]
+		if !changed && a.Path != b.Path || changed && original != a.Path {
 			return nil, fmt.Errorf("derived image inode set differs at %s", a.Path)
 		}
-		if replaced[a.Path] {
+		if changed {
 			if a.Mode != b.Mode || a.UID != b.UID || a.GID != b.GID {
 				return nil, fmt.Errorf("replaced file metadata changed: %s", a.Path)
 			}
 			if a.Links != "1" || b.Links != "1" || a.Aliases != a.Path || b.Aliases != b.Path {
 				return nil, fmt.Errorf("replaced path has hardlink aliases: %s", a.Path)
 			}
-			changes[a.Path] = map[string]any{"baseline_sha256": a.Content, "sha256": b.Content, "baseline_size": a.Size, "size": b.Size}
+			changes[b.Path] = map[string]any{"baseline_path": a.Path, "baseline_sha256": a.Content, "sha256": b.Content, "baseline_size": a.Size, "size": b.Size}
 		} else if a != b {
 			return nil, fmt.Errorf("non-replaced image inode changed: %s", a.Path)
 		}

@@ -35,17 +35,22 @@ func buildScan(repo string, args []string) int {
 	return emitBuild(buildtools.BuildScan(context.Background(), options))
 }
 
-// buildHost also serves build-guest, which may additionally replace the fixed replaceable guest binaries in the copied image, and
-// build-inspector, which may also replace the ZIP inspector binaries and the reviewed ZIP contract.
+// buildHost selects the guest replacements permitted for each derivation.
 func buildHost(repo string, args []string, name string) int {
-	options := buildtools.BuildOptions{Repository: repo, GuestFixtures: name == "build-guest", Inspector: name == "build-inspector"}
+	options := buildtools.BuildOptions{Repository: repo, GuestFixtures: name == "build-guest", Inspector: name == "build-inspector", Antivirus: name == "build-av"}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.StringVar(&options.Baseline, "baseline", "", "existing scan build workspace")
 	flags.StringVar(&options.NativeProof, "native-proof", "", "native monitor proof of the baseline build")
 	flags.StringVar(&options.NativeBinary, "native-binary", "", "new qualified native binary")
 	flags.StringVar(&options.ReplacementNativeProof, "replacement-native-proof", "", "native monitor proof of the new binary")
 	flags.StringVar(&options.Verification, "verification", "", "shared verification root")
+	if options.Antivirus {
+		flags.StringVar(&options.AdapterBuild, "adapter-build", "", "fixed adapter artifact directory")
+		flags.StringVar(&options.FreshclamBinary, "freshclam-binary", "", "fixed Go/cgo adapter binary")
+		flags.StringVar(&options.FreshclamBuild, "freshclam-build", "", "adapter build receipt")
+	}
 	if flags.Parse(args) != nil || flags.NArg() != 0 ||
+		options.Antivirus && (options.AdapterBuild == "" || options.FreshclamBinary == "" || options.FreshclamBuild == "") ||
 		options.Baseline == "" || options.NativeProof == "" || (options.NativeBinary == "") != (options.ReplacementNativeProof == "") {
 		return 2
 	}
