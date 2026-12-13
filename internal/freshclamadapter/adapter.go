@@ -21,7 +21,7 @@ func Unknown(request *Request) map[string]any {
 	report := map[string]any{"schema_version": 1, "final": false, "control_complete": false, "control_snapshot": nil, "reason_code": "UPDATE_STATE_UNKNOWN"}
 	if request != nil {
 		report["update_id"], report["base_generation"] = request.UpdateID, request.BaseGeneration
-		report["engine"], report["adapter"] = "1.4.6", AdapterID
+		report["engine"], report["adapter"] = "1.4.7", AdapterID
 	}
 	return report
 }
@@ -176,7 +176,7 @@ func execute(request Request, options Options) (map[string]any, error) {
 		return nil, err
 	}
 	complete := s.Initialized && s.Final && !s.Invalid && !(s.Blocked && s.RequestCount != 0 && s.ResponseUTC == 0)
-	snapshot := snapshotObject(Snapshot{SchemaVersion: 1, Engine: "1.4.6", Adapter: AdapterID, UUID: s.UUID, RetryAfterUTC: s.RetryAfter, MaxRetryAfterUTC: s.MaxRetryAfter, LastRay: s.LastRay})
+	snapshot := snapshotObject(Snapshot{SchemaVersion: 1, Engine: "1.4.7", Adapter: AdapterID, UUID: s.UUID, RetryAfterUTC: s.RetryAfter, MaxRetryAfterUTC: s.MaxRetryAfter, LastRay: s.LastRay})
 	encoded, err := canonical(snapshot)
 	if err != nil || len(encoded) > 4096 {
 		complete = false
@@ -200,7 +200,7 @@ func execute(request Request, options Options) (map[string]any, error) {
 			kind = "http_date"
 		}
 	}
-	return map[string]any{"schema_version": 1, "update_id": request.UpdateID, "base_generation": request.BaseGeneration, "engine": "1.4.6", "adapter": AdapterID,
+	return map[string]any{"schema_version": 1, "update_id": request.UpdateID, "base_generation": request.BaseGeneration, "engine": "1.4.7", "adapter": AdapterID,
 		"final": s.Final, "all_network_requests_finished": s.Final, "control_complete": complete, "control_snapshot": control, "reason_code": reason, "snapshot_sha256": snapshotSHA,
 		"request_count": s.RequestCount, "response_count": s.ResponseCount, "response": map[string]any{"http_status": s.HTTPStatus, "guest_utc": s.ResponseUTC, "retry_after_kind": kind, "retry_after_raw": s.RetryRaw, "date_raw": s.DateRaw, "wait_seconds": s.WaitSeconds},
 		"dat_save_attempts": s.DatSaveAttempts, "dat_save_failures": s.DatSaveFailures, "definitions": rows, "all_required_origin_confirmations": allOrigins, "all_required_artifacts_verified": allArtifacts,

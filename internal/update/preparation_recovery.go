@@ -39,7 +39,7 @@ func RecoverPreparation(directory, id, reviewed string) (PreparationReview, erro
 	if err != nil {
 		return result, err
 	}
-	if _, err = replacementState(directory, r.LibrarySHA256()); err != nil {
+	if _, err = replacementState(directory, r); err != nil {
 		return result, err
 	}
 	u := url.URL{Scheme: "file", Path: filepath.Join(directory, "state.sqlite"), RawQuery: "mode=ro&immutable=1"}

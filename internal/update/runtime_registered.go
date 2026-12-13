@@ -21,7 +21,12 @@ import (
 
 const RuntimeRegistration = "update-runtime.json"
 const normalRuntimeProfile = "filegate-official-update-v1"
-const adoptedAdapterManifest = "fefedac4e88ea3ee3402f2fc026a48941dc451f73175ffa6bc54bc8c20e7aa82"
+const adoptedAdapterManifest = "af669a55003a494f487ce7ae14e7861cd8e28a8738ef2fbaa436d9e9bf821c05"
+
+const previousEngine = "1.4.6"
+const previousAdapter = "filegate-freshclam-1.4.6-v1"
+const previousLibrary = "233350336ab99dcab89808bce745e24e315035836b39a9633da006d32de51671"
+const previousManifest = "fefedac4e88ea3ee3402f2fc026a48941dc451f73175ffa6bc54bc8c20e7aa82"
 
 type registeredManifest struct {
 	RuntimeManifest
@@ -125,6 +130,12 @@ func RegisteredRuntime(dataDirectory string) (*Runtime, error) {
 	return registeredRuntime(path, body, false)
 }
 
+// Only the fully pinned previous release can supply upgrade state.
+func (m registeredManifest) previousEngine() bool {
+	return m.Schema == 2 && m.RequestSchema == 2 && m.Engine == previousEngine && m.Adapter == previousAdapter &&
+		m.LibrarySHA256 == previousLibrary && m.ImageProfile == av.PreviousRevision() && m.SHA256[m.AdapterManifest] == previousManifest
+}
+
 // registeredRuntime validates the registration and its pinned update runner and image.
 func registeredRuntime(path string, body []byte, previous bool) (*Runtime, error) {
 	var m registeredManifest
@@ -144,13 +155,18 @@ func registeredRuntime(path string, body []byte, previous bool) (*Runtime, error
 	if legacy {
 		maximumPins = 160
 	}
+	expectedManifest := adoptedAdapterManifest
+	if previous && m.previousEngine() {
+		expectedManifest = previousManifest
+	} else if m.Engine != Engine || m.Adapter != Adapter || !validImageProfile(m.ImageProfile) {
+		return nil, Invalid
+	}
 	_, hasPython := fields["python"]
 	validRunner := m.Schema == 2 && !hasPython && m.LegacyPython == "" && m.Runner == filepath.Join(m.Workspace, ".build/filegate-update") ||
 		legacy && m.LegacyPython != "" && m.Runner == filepath.Join(m.Workspace, "experiments/productupdate/normal_run.py")
 	if !validRunner || m.Profile != normalRuntimeProfile || m.FixtureOnly ||
-		m.Engine != Engine || m.Adapter != Adapter || m.Origin != "https://database.clamav.net" || !digestPattern.MatchString(m.LibrarySHA256) ||
+		m.Origin != "https://database.clamav.net" || !digestPattern.MatchString(m.LibrarySHA256) ||
 		(m.RequestSchema != 2 && (!previous || m.RequestSchema != 0)) ||
-		(!validImageProfile(m.ImageProfile) && (!previous || !av.KnownRevision(m.ImageProfile))) ||
 		len(m.SHA256) < 16 || len(m.SHA256) > maximumPins {
 		return nil, Invalid
 	}
@@ -178,7 +194,7 @@ func registeredRuntime(path string, body []byte, previous bool) (*Runtime, error
 	if !legacy && pins[m.Runner].mode&0111 == 0 {
 		return nil, Invalid
 	}
-	if m.SHA256[m.AdapterManifest] != adoptedAdapterManifest {
+	if m.SHA256[m.AdapterManifest] != expectedManifest {
 		return nil, Invalid
 	}
 	adapterBytes, err := os.ReadFile(m.AdapterManifest)
@@ -188,7 +204,7 @@ func registeredRuntime(path string, body []byte, previous bool) (*Runtime, error
 			SHA256 string `json:"sha256"`
 		} `json:"entries"`
 	}
-	if err != nil || sha256Text(adapterBytes) != adoptedAdapterManifest || json.Unmarshal(adapterBytes, &adapter) != nil {
+	if err != nil || sha256Text(adapterBytes) != expectedManifest || json.Unmarshal(adapterBytes, &adapter) != nil {
 		return nil, Invalid
 	}
 	libraries := 0

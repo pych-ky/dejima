@@ -31,7 +31,7 @@
 +static size_t header_bytes;
 +
 +uint32_t fgfc_abi(void) { return FGFC_ABI; }
-+const char *fgfc_source_id(void) { return "1.4.6:5853e1396777bae4d909cd3dd44f58352e7cf9b3:filegate-v1"; }
++const char *fgfc_source_id(void) { return "1.4.7:664452aed0a0e53f1c5cd9cdda0f4f4b5714c292:filegate-v1"; }
 +
 +int fgfc_write_all(int fd, const void *data, size_t size)
 +{

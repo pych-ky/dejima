@@ -13,10 +13,10 @@ import (
 	"strings"
 )
 
-const adapterSourceID = "1.4.6:5853e1396777bae4d909cd3dd44f58352e7cf9b3:filegate-v1"
-const adapterBuildSHA256 = "256702edc378038f0393f9ecfbf617999187b2ff9d60c618b46bfb32892801f4"
-const adapterManifestSHA256 = "fefedac4e88ea3ee3402f2fc026a48941dc451f73175ffa6bc54bc8c20e7aa82"
-const adapterInputsSHA256 = "cf00ceaade28a64eb4c416d989ab602ba14f06fabef640130e376d964befb54f"
+const adapterSourceID = "1.4.7:664452aed0a0e53f1c5cd9cdda0f4f4b5714c292:filegate-v1"
+const adapterBuildSHA256 = "9d77f0b3e492d285cae4de72d83a7023d238ee05bb5ca616a5514579d5480a96"
+const adapterManifestSHA256 = "af669a55003a494f487ce7ae14e7861cd8e28a8738ef2fbaa436d9e9bf821c05"
+const adapterInputsSHA256 = "e3687caac059522d58deb926400c1d7d4f5bd01f87a0fea8c661915f4049d7f6"
 const retiredAdapterBindings = "experiments/av/adopted-bindings.json"
 
 var libraryName = regexp.MustCompile(`^lib(?:clamav|freshclam|clamunrar|clamunrar_iface)\.so(?:\.[0-9]+)*$`)
@@ -255,7 +255,7 @@ func VerifyAdapter(path, avRoot string) (AdapterBinding, error) {
 	if str(result, "evidence_kind") != "trusted_source_container_build_only" || !isTrue(result, "passed") || !isTrue(result, "container_stopped") || !isTrue(result, "owned_container_removed") || result["failure"] != nil {
 		return binding, errors.New("builder completion and cleanup not proven")
 	}
-	if str(manifest, "evidence_kind") != "trusted_source_container_build_only" || str(manifest, "engine") != "1.4.6" || number(manifest, "adapter_abi") != 1 || str(manifest, "adapter_source_id") != adapterSourceID {
+	if str(manifest, "evidence_kind") != "trusted_source_container_build_only" || str(manifest, "engine") != "1.4.7" || number(manifest, "adapter_abi") != 1 || str(manifest, "adapter_source_id") != adapterSourceID {
 		return binding, errors.New("fixed adapter build identity mismatch")
 	}
 	tests, _ := manifest["upstream_tests_passed"].([]any)

@@ -22,7 +22,7 @@ import (
 
 const Profile = "filegate-official-update-v1"
 const FixtureProfile = "filegate-update-fixture-v1"
-const adoptedAdapter = "fefedac4e88ea3ee3402f2fc026a48941dc451f73175ffa6bc54bc8c20e7aa82"
+const adoptedAdapter = "af669a55003a494f487ce7ae14e7861cd8e28a8738ef2fbaa436d9e9bf821c05"
 const rawBytes int64 = 4 << 30
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)

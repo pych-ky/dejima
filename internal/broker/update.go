@@ -41,6 +41,11 @@ func (b *Broker) configureUpdates() error {
 		return failure(err.Error(), 503)
 	}
 	control, err := store.Read(now)
+	if errors.Is(err, updatecontrol.Invalid) && b.config.Update != nil {
+		if err = store.MigrateEngine(b.config.DataDir, b.config.Update.LibrarySHA256); err == nil {
+			control, err = store.Read(now)
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if b.config.Update == nil {
 			return nil

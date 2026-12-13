@@ -73,8 +73,8 @@ func readBuild(m Manifest) (buildRecord, error) {
 	return b, nil
 }
 
-// checkedCache validates the definition cache for the requested update.
-func checkedCache(requestPath string, r Request, value object, m Manifest, verifyContents bool) (object, error) {
+// An update may read a known historical definition cache. Scans require the current revision.
+func checkedCache(requestPath string, r Request, value object, verifyContents bool) (object, error) {
 	if r.Definition == nil {
 		return nil, nil
 	}
@@ -83,9 +83,6 @@ func checkedCache(requestPath string, r Request, value object, m Manifest, verif
 		return nil, invalid("UPDATE_CACHE_INVALID")
 	}
 	d := r.Definition
-	if d.Binding.ScannerManifestSHA256 != m.ImageProfile.ScannerManifestSHA256 || d.Binding.BinarySHA256 != m.ImageProfile.BinarySHA256 || d.Binding.ConfigurationSHA256 != m.ImageProfile.ConfigurationSHA256 {
-		return nil, invalid("UPDATE_CACHE_PROFILE_CHANGED")
-	}
 	if !canonical(d.ImagePath) || strings.Contains(d.ImagePath, ",") {
 		return nil, invalid("UPDATE_CACHE_PATH_INVALID")
 	}
@@ -211,7 +208,7 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 		}
 		return nil
 	}
-	cache, err := checkedCache(requestPath, r, value, m, true)
+	cache, err := checkedCache(requestPath, r, value, true)
 	if err != nil {
 		return err
 	}
@@ -250,7 +247,7 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 			return invalid("UPDATE_SOURCE_CHANGED")
 		}
 	}
-	currentCache, err := checkedCache(requestPath, r, value, m, false)
+	currentCache, err := checkedCache(requestPath, r, value, false)
 	if err != nil || !hostvm.Equal(currentCache, cache) {
 		return invalid("UPDATE_CACHE_CHANGED")
 	}
@@ -306,7 +303,7 @@ func PreparedConfig(runtime *hostvm.Runtime, path, manifestPath, requestPath str
 	if err != nil || currentRequestSHA != requestSHA {
 		return nil, invalid("UPDATE_REQUEST_BINDING_CHANGED")
 	}
-	cache, err := checkedCache(requestPath, r, requested, m, false)
+	cache, err := checkedCache(requestPath, r, requested, false)
 	if err != nil || !hostvm.Equal(cache, p["definition_cache"]) {
 		return nil, invalid("UPDATE_CACHE_CHANGED")
 	}

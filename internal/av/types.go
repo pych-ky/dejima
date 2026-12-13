@@ -2,11 +2,11 @@
 package av
 
 const (
-	ProfileID           = "filegate-standard-av-1.4.6-limited-v2"
+	ProfileID           = "filegate-standard-av-1.4.7-limited-v2"
 	ProfilePath         = "/av/product-profile.json"
 	ManifestPath        = "/av/scan-manifest.json"
 	ConfigurationSHA256 = "08eaa97d240dde9866c14e709bbf937dbff04c068e28676e690146b150ae7477"
-	BinarySHA256        = "a174fa3c75b6f544f852cdc8205f61a3198355091ad07679bed1c0f591c31917"
+	BinarySHA256        = "5baeaa9e23e114297a6a646d7d512cb4c34641f419085aa80c79bcf9ab4122ee"
 )
 
 type Definition struct {

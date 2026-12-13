@@ -353,7 +353,7 @@ func RunAV(suite, work, output string) (returned error) {
 	stage = "SCANNER_VERSION"
 	binary := "/usr/bin/clamscan"
 	version, stderr, status, err := command([]string{binary, "--version"}, nil, 8192, []string{"PATH=/bin:/usr/bin", "LC_ALL=C"})
-	if err != nil || status != 0 || len(stderr) != 0 || strings.TrimSpace(strings.Split(string(version), "/")[0]) != "ClamAV 1.4.6" {
+	if err != nil || status != 0 || len(stderr) != 0 || strings.TrimSpace(strings.Split(string(version), "/")[0]) != "ClamAV 1.4.7" {
 		return invalid
 	}
 	stage = "FIXTURE_GENERATE"

@@ -170,7 +170,7 @@ func replacementWrite(directory *os.File, name string, body []byte) error {
 }
 
 // replacementState checks the state and saved registration before replacing the runtime.
-func replacementState(directory, library string) ([]byte, error) {
+func replacementState(directory string, runtime *Runtime) ([]byte, error) {
 	path := filepath.Join(directory, "state.sqlite")
 	var databaseIdentity runtimePinIdentity
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
@@ -214,8 +214,8 @@ func replacementState(directory, library string) ([]byte, error) {
 	if err != nil || invalidReferences {
 		return nil, Invalid
 	}
-	c, err := loadControl(tx)
-	if err != nil || c.Binding.FixtureOnly || c.Binding.LibrarySHA256 != library {
+	c, err := loadControlFor(tx, runtime.manifest.Engine, runtime.manifest.Adapter)
+	if err != nil || c.Binding.FixtureOnly || c.Binding.LibrarySHA256 != runtime.LibrarySHA256() {
 		return nil, Invalid
 	}
 	if err := quiescentState(tx, c); err != nil {
@@ -377,11 +377,11 @@ func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, 
 		previous = current
 	}
 	old, err := registeredRuntime(path, previous, true)
-	if err != nil || old.manifest.LibrarySHA256 != next.manifest.LibrarySHA256 || old.manifest.Engine != next.manifest.Engine ||
-		old.manifest.Adapter != next.manifest.Adapter || old.manifest.Origin != next.manifest.Origin || !av.CompatibleRevision(old.manifest.ImageProfile, next.manifest.ImageProfile) {
+	if err != nil || old.manifest.Origin != next.manifest.Origin ||
+		!old.manifest.previousEngine() && (old.LibrarySHA256() != next.LibrarySHA256() || !av.CompatibleRevision(old.manifest.ImageProfile, next.manifest.ImageProfile)) {
 		return empty, Invalid
 	}
-	control, err := replacementState(directory, next.manifest.LibrarySHA256)
+	control, err := replacementState(directory, old)
 	if err != nil {
 		return empty, err
 	}
@@ -423,7 +423,7 @@ func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, 
 	if err = replacementWrite(dir, RuntimeRegistration, body); err != nil {
 		return empty, err
 	}
-	if latest, err := replacementState(directory, next.manifest.LibrarySHA256); err != nil || !bytes.Equal(latest, control) {
+	if latest, err := replacementState(directory, old); err != nil || !bytes.Equal(latest, control) {
 		return empty, Invalid
 	}
 	t.Complete = true
@@ -434,4 +434,52 @@ func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, 
 		return empty, err
 	}
 	return t.RuntimeReplacement, nil
+}
+
+// MigrateEngine preserves the server cooldown and leaves adopted images bound to their original scanner.
+func (s *Store) MigrateEngine(directory, library string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, err := RegisteredRuntime(directory)
+	if err != nil || next.LibrarySHA256() != library {
+		return Invalid
+	}
+	transition, err := readTransition(filepath.Join(directory, transitionName))
+	if err != nil || !transition.Complete || transition.CurrentSHA != next.digest {
+		return Invalid
+	}
+	previous, err := registeredRuntime(next.path, transition.Previous, true)
+	if err != nil || !previous.manifest.previousEngine() {
+		return Invalid
+	}
+	tx, err := s.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	c, err := loadControlFor(tx, previousEngine, previousAdapter)
+	if err != nil || c.Binding.FixtureOnly || c.Binding.LibrarySHA256 != previousLibrary {
+		return Invalid
+	}
+	if err = quiescentState(tx, c); err != nil {
+		return err
+	}
+	c.Snapshot.Engine, c.Snapshot.Adapter = Engine, Adapter
+	body, err := SnapshotBytes(c.Snapshot)
+	if err != nil {
+		return err
+	}
+	c.SnapshotSHA256 = sha256Text(body)
+	c.Binding.LibrarySHA256 = library
+	result, err := tx.Exec("UPDATE update_control SET data=? WHERE scope=? AND data=?", encoded(c), Scope, transition.Control)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return Invalid
+	}
+	if _, err = loadControl(tx); err != nil || next.current() != nil {
+		return Invalid
+	}
+	return tx.Commit()
 }
