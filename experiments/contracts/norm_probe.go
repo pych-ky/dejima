@@ -19,8 +19,8 @@ import (
 func main() {
 	out := flag.String("out", "", "new artifact directory")
 	flag.Parse()
-	if *out == "" || runtime.Version() != "go1.27.3" || norm.Version != "17.0.0" || cases.UnicodeVersion != "17.0.0" {
-		fmt.Fprintln(os.Stderr, "Go 1.27.3 and Unicode 17.0.0 are required")
+	if *out == "" || runtime.Version() != "go1.27.5" || norm.Version != "17.0.0" || cases.UnicodeVersion != "17.0.0" {
+		fmt.Fprintln(os.Stderr, "Go 1.27.5 and Unicode 17.0.0 are required")
 		os.Exit(2)
 	}
 	if err := os.MkdirAll(filepath.Dir(*out), 0700); err != nil {

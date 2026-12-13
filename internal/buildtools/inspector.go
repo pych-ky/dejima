@@ -19,7 +19,7 @@ const (
 	zipContract          = "experiments/contracts/zip32-v1.json"
 	zipContractImagePath = "/contracts/zip32-v1.json"
 	zipContractV1        = "b30a17d426ef64f8c0d4f027835a09a4a50543614eb3c71f13e113266bbcb5b5"
-	zipContractV2        = "a313236eabb951eb30941b579ac7ad9a6b9f431e59149a018dbd149898e37d1d"
+	zipContractV2        = "766efa5895192529f1d32e4d8a042d43db7e62f2f6f457a0b880b23ac3006a53"
 )
 
 // guestChange classifies one changed guest-input source: "inspector" for an approved build-inspector source, "guest" for a

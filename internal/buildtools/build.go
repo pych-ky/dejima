@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const hostGo = "go version go1.27.3 darwin/arm64"
+const hostGo = "go version go1.27.5 darwin/arm64"
 const observationSpecification = "experiments/av/observation-specification.json"
 const retiredDriverFailureModes = "experiments/contracts/driver-failure-modes.json"
 const observationSHA = "9911ded74d6240baf219dab9bb9b9cb185c913274dd63d42993d69df04dbcbca"
@@ -155,7 +155,7 @@ func requireToolchain(ctx context.Context) error {
 		return err
 	}
 	if strings.TrimSpace(string(body)) != hostGo {
-		return errors.New("fixed Go1.27.3 darwin/arm64 toolchain required")
+		return errors.New("fixed Go1.27.5 darwin/arm64 toolchain required")
 	}
 	return nil
 }
