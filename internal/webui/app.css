@@ -33,11 +33,9 @@ h3 { margin: 17px 0 6px; font-size: 13px }
 main { padding: 28px 0 40px }
 .panel, dialog { background: white; border: 1px solid #dfe4ee; box-shadow: 0 3px 8px #27365c05, 0 1px 2px #27365c06; border-radius: 15px; min-width: 0 }
 .section-heading, #pagination { justify-content: space-between; padding: 15px var(--edge) }
-.notice, .gate, .receipt { padding: 11px 16px; border-radius: 9px; background: var(--tint); color: #32478d; font-size: 13px; overflow-wrap: anywhere }
-.notice, .gate { margin-bottom: 18px }
+.notice, .receipt { padding: 11px 16px; border-radius: 9px; background: var(--tint); color: #32478d; font-size: 13px; overflow-wrap: anywhere }
+.notice { margin-bottom: 18px }
 .notice.error, .receipt.error { background: #fff0ef; color: #a23028 }
-.gate { background: #fff7e4; color: #765219; border: 1px solid #f3dfae }
-.gate strong { margin-right: 12px }
 #refresh-error, #detail > .notice, #operation { margin: 14px }
 #detail[inert] { opacity: .65 }
 

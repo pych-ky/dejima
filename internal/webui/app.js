@@ -711,7 +711,6 @@ $("logout").addEventListener("click", async () => {
     bootstrapToken = "";
     const health = await api("/v1/health");
     releaseEnabled = health.release_enabled === true;
-    $("gate").hidden = health.customer_operation_enabled === true;
     authenticated = true; $("application").hidden = false; $("connection").hidden = false;
     message("");
     await refresh();
