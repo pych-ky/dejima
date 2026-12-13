@@ -141,6 +141,7 @@ func (b *Broker) scanLoop() {
 		}
 		for {
 			b.mu.Lock()
+			b.slotWaitID = ""
 			if b.closed || b.recoveryBlocked || b.config.VM == nil || b.pressureGateLocked() != nil {
 				b.mu.Unlock()
 				break
@@ -157,6 +158,7 @@ func (b *Broker) scanLoop() {
 				// Reserve the VM before charging disk space or starting the scan deadline.
 				slot, err = b.vmRuntime.LockSlot()
 				if err == unix.EWOULDBLOCK {
+					b.slotWaitID = id
 					b.mu.Unlock()
 					select {
 					case <-b.scanStop:

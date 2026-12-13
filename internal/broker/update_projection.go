@@ -6,12 +6,20 @@ import (
 	"time"
 )
 
-// Current update timing does not change the stored attempt.
+// Queue delays and update timing are projected without changing the stored attempt.
 func (b *Broker) projectNextAllowedAt(view *releaseView, jobs ...*Job) error {
 	related := false
 	for _, job := range jobs {
 		job.NextAllowedAt = nil
-		related = related || job.UpdateID != "" || job.WaitReason != ""
+		if job.Phase == "QUEUED_FOR_SCAN" && job.WaitReason == "" {
+			switch {
+			case b.recoveryBlocked:
+				job.WaitReason = "RECOVERY_REQUIRED"
+			case b.slotWaitID == job.JobID:
+				job.WaitReason = "VM_SLOT_BUSY"
+			}
+		}
+		related = related || job.UpdateID != "" || job.WaitReason == "DEFINITION_UPDATE"
 	}
 	if !related {
 		return nil
@@ -28,7 +36,7 @@ func (b *Broker) projectNextAllowedAt(view *releaseView, jobs ...*Job) error {
 	if status.NextAllowedUTC != nil {
 		value := time.Unix(*status.NextAllowedUTC, 0).UTC().Format(time.RFC3339)
 		for _, job := range jobs {
-			if job.UpdateID != "" || job.WaitReason != "" {
+			if job.UpdateID != "" || job.WaitReason == "DEFINITION_UPDATE" {
 				job.NextAllowedAt = &value
 			}
 		}

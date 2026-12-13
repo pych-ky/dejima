@@ -38,7 +38,7 @@ aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 <thead><tr><th>受付日時</th><th>区分</th><th>種類</th><th>サイズ</th><th>判定</th><th>理由</th><th>所要時間</th><th>照合用の番号</th></tr></thead>
 <tbody>{{range .Rows}}
 <tr><td>{{.Date}}</td><td>{{.Kind}}</td><td>{{.Ext}}</td><td>{{.Size}} B</td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small></td>
-<td>{{if .Detail}}{{.Detail}}{{else}}—{{end}}</td><td>{{.Duration}}</td>
+<td>{{if .Detail}}{{.Explanation}}{{if ne .Explanation .Detail}}<small>{{.Detail}}</small>{{end}}{{else}}—{{end}}</td><td>{{.Duration}}</td>
 <td><code title="{{.ID}}">{{printf "%.12s" .ID}}</code><code title="{{.Hash}}">{{printf "%.12s" .Hash}}</code></td></tr>
 {{end}}</tbody></table></article>
 <p>ファイル名と取得先は記録しません。照合には受付番号と SHA-256 の先頭12文字を使えます。</p>

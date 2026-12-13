@@ -58,9 +58,20 @@ var explanations = strings.NewReplacer(
 	"QUEUE_FULL", "検査待ちの枠が埋まっています",
 	"SERVICE_UNAVAILABLE", "検査サービスに接続できません",
 	"RESOURCE_BUSY", "検査サービスの空き待ち",
+	"VM_SLOT_BUSY", "仮想マシンが空き次第、自動で検査を始めます",
+	"RECOVERY_REQUIRED", "検査を再開するには復旧時の照合が必要です",
+	"DEFINITION_UPDATE", "ウイルス定義の更新待ち",
 	"QUOTA_EXCEEDED", "検査用の保存容量が不足しています",
 	"INTAKE_TIMEOUT", "24時間以内に検査を受け付けられませんでした",
 )
+
+// Explanation distinguishes the copy size limit from limits reached during inspection.
+func (e entry) Explanation() string {
+	if e.State == "SKIPPED" && e.Detail == "LIMIT_EXCEEDED" {
+		return "ファイルのサイズが上限を超えています"
+	}
+	return explanations.Replace(e.Detail)
+}
 
 // summarize counts recent submissions and flags older jobs that stalled or finished this week.
 func summarize(rows []entry, now time.Time) summary {
@@ -86,11 +97,7 @@ func summarize(rows []entry, now time.Time) summary {
 			}
 		}
 		if e.State != "PASS" && (e.Created >= since || e.Finished >= since) {
-			detail := explanations.Replace(e.Detail)
-			if e.State == "SKIPPED" && e.Detail == "LIMIT_EXCEEDED" {
-				detail = "ファイルのサイズが上限を超えています"
-			}
-			reason := strings.TrimSpace(e.Kind() + " · " + e.Status() + " " + detail)
+			reason := strings.TrimSpace(e.Kind() + " · " + e.Status() + " " + e.Explanation())
 			if e.Created < since {
 				reason = "7日より前に受付・直近7日間に判定　" + reason
 			}

@@ -80,6 +80,7 @@ type Broker struct {
 	scanStop        chan struct{}
 	scanDone        chan struct{}
 	scanActive      *scanRun
+	slotWaitID      string
 	vmRuntime       *hostvm.Runtime
 	runnerSHA       string
 	proofSHA        string
