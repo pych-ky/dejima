@@ -52,7 +52,7 @@ type runtimeEvent struct {
 }
 
 // executeScan runs the configured scan helper and observes its report and stop state.
-func (b *Broker) executeScan(run *scanRun) {
+func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 	select {
 	case <-run.stopped:
 		b.finishScan(run, nil, run.stopReason, true)
@@ -88,9 +88,9 @@ func (b *Broker) executeScan(run *scanRun) {
 	}
 	defer startupLock.Close()
 	vm := b.config.VM
-	cmd := exec.Command(vm.RunnerPath, "--request", filepath.Join(run.directory, "request.json"), "--out", filepath.Join(run.directory, "output"), "--proof", vm.Proof, "--startup-lock-fd", "3")
+	cmd := exec.Command(vm.RunnerPath, "--request", filepath.Join(run.directory, "request.json"), "--out", filepath.Join(run.directory, "output"), "--proof", vm.Proof, "--startup-lock-fd", "3", "--slot-lock-fd", "4")
 	cmd.Dir = vm.Workspace
-	cmd.ExtraFiles = []*os.File{startupLock}
+	cmd.ExtraFiles = []*os.File{startupLock, slot}
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		b.finishScan(run, nil, "VM_START_FAILED", true)

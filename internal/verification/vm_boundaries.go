@@ -62,9 +62,9 @@ func vmRuntimeWindow(mode string) vmWindow {
 	case "resource-intent":
 		return vmWindow{"scan.go", "\trunner, e := RunnerLock(o.out)", "verificationCheckpoint(\"resource-intent\",o.out,\"\",nil)"}
 	case "slot-before":
-		return vmWindow{"slot.go", "\tif e = os.Link(pending, intent); e != nil {", "verificationCheckpoint(\"slot-before\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
+		return vmWindow{"slot.go", "\tif e := os.Link(pending, intent); e != nil {", "verificationCheckpoint(\"slot-before\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
 	case "slot-after":
-		return vmWindow{"slot.go", "\tif e = SyncDirectory(r.State); e != nil {\n\t\treturn fail(e)\n\t}\n\tvar info unix.Stat_t", "verificationCheckpoint(\"slot-after\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
+		return vmWindow{"slot.go", "\tif e := SyncDirectory(r.State); e != nil {\n\t\treturn nil, e\n\t}\n\tvar info unix.Stat_t", "verificationCheckpoint(\"slot-after\",out,Str(resources,\"run_directory\"),Object{\"slot_pending\":pending,\"slot_intent\":intent})"}
 	case "run-created", "nonempty-run":
 		return vmWindow{"slot.go", "\treturn run, SyncDirectory(filepath.Dir(run))", "verificationCheckpoint(" + string(Encoded(mode)) + ",\"\",run,nil)"}
 	case "prepare-owner-before":

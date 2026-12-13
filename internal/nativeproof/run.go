@@ -106,7 +106,7 @@ func dispatch(ctx context.Context, repo, build, out string, recover bool, fault 
 		return 2, err
 	}
 	defer runner.Close()
-	slot, err := r.RecoverySlot()
+	slot, err := r.LockSlot()
 	if err != nil {
 		return 2, err
 	}

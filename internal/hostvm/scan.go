@@ -20,7 +20,7 @@ import (
 
 type scanOptions struct {
 	request, out, proof, run, fixture string
-	startupFD                         int
+	startupFD, slotFD                 int
 	recover, prepare, fixtureLocked   bool
 }
 type scanBroker struct {
@@ -242,7 +242,7 @@ func (r *Runtime) recoverScan(out string, req, summary Object) error {
 		return e
 	}
 	defer runner.Close()
-	slot, e := r.RecoverySlot()
+	slot, e := r.LockSlot()
 	if e != nil {
 		return e
 	}
@@ -269,6 +269,9 @@ func (r *Runtime) recoverScan(out string, req, summary Object) error {
 
 // executeScan runs a scan and records its progress and outcome.
 func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary Object) (returned error) {
+	// The broker holds the same lock from queue selection through runner exit.
+	lock := os.NewFile(uintptr(o.slotFD), "vm-slot")
+	defer lock.Close()
 	resources, e := r.ResourceIntent(o.out, req, ScanProfile)
 	if e != nil {
 		return e
@@ -280,11 +283,10 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 		return e
 	}
 	defer runner.Close()
-	slot, e := r.AcquireSlot(o.out, req, resources)
+	slot, e := r.AcquireSlot(o.out, lock, resources)
 	if e != nil {
 		return e
 	}
-	defer slot.Close()
 	if e = CaptureSlot(o.out, slot, req); e != nil {
 		return e
 	}
@@ -510,6 +512,7 @@ func RunScan(args []string) (int, error) {
 	flags.StringVar(&o.fixture, "fixture", "", "")
 	flags.BoolVar(&o.fixtureLocked, "fixture-producer-locked", false, "")
 	flags.IntVar(&o.startupFD, "startup-lock-fd", -1, "")
+	flags.IntVar(&o.slotFD, "slot-lock-fd", -1, "")
 	flags.BoolVar(&o.recover, "recover", false, "")
 	flags.BoolVar(&o.prepare, "prepare", false, "")
 	if e := flags.Parse(args); e != nil || flags.NArg() != 0 {
@@ -526,6 +529,9 @@ func RunScan(args []string) (int, error) {
 	r, e := New(filepath.Dir(filepath.Dir(executable)))
 	if e != nil {
 		return 2, e
+	}
+	if o.slotFD != -1 && (o.prepare || o.recover || o.fixture != "") {
+		return 2, Error("PRODUCT_ARGUMENTS_INVALID")
 	}
 	if o.prepare {
 		if o.fixture != "" {
@@ -551,6 +557,10 @@ func RunScan(args []string) (int, error) {
 		return 2, Error("PRODUCT_ARGUMENTS_INVALID")
 	}
 	if !o.recover {
+		if o.slotFD != 4 || r.checkSlotLock(o.slotFD) != nil {
+			return 2, Error("SLOT_LOCK_REQUIRED")
+		}
+		unix.CloseOnExec(o.slotFD)
 		if e = ValidateProducerLock(o.startupFD, o.request, false); e != nil {
 			return 2, e
 		}

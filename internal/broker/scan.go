@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"filegate.local/filegate/internal/hostvm"
 	updatecontrol "filegate.local/filegate/internal/update"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -112,6 +114,10 @@ func (b *Broker) configureVM() error {
 	if err != nil {
 		return failure("INVALID_VM_CONFIGURATION", 400)
 	}
+	b.vmRuntime, err = hostvm.New(vm.Workspace)
+	if err != nil {
+		return failure("INVALID_VM_CONFIGURATION", 400)
+	}
 	b.config.VM = &vm
 	return nil
 }
@@ -145,20 +151,44 @@ func (b *Broker) scanLoop() {
 				b.mu.Unlock()
 				break
 			}
+			// While an update owns the slot, park new arrivals with its existing waiters.
+			var slot *os.File
+			if b.updates == nil || b.updates.active == nil {
+				// Reserve the VM before charging disk space or starting the scan deadline.
+				slot, err = b.vmRuntime.LockSlot()
+				if err == unix.EWOULDBLOCK {
+					b.mu.Unlock()
+					select {
+					case <-b.scanStop:
+						return
+					case <-time.After(250 * time.Millisecond):
+					}
+					continue
+				}
+				if err != nil {
+					b.recoveryBlocked = true
+					b.mu.Unlock()
+					break
+				}
+			}
 			ready, updateErr := b.prepareUpdateScanLocked(id)
 			if updateErr != nil || !ready {
+				if slot != nil {
+					slot.Close()
+				}
 				if updateErr != nil && b.finishQueued(id, errorReason(updateErr)) != nil {
 					b.recoveryBlocked = true
 				}
 				b.mu.Unlock()
 				continue
 			}
-			if b.updates != nil && b.updates.active != nil {
+			if slot == nil {
 				b.mu.Unlock()
 				break
 			}
 			run, err := b.prepareScan(id)
 			if err != nil {
+				slot.Close()
 				if !b.recoveryBlocked && b.finishQueued(id, errorReason(err)) != nil {
 					b.recoveryBlocked = true
 				}
@@ -167,7 +197,8 @@ func (b *Broker) scanLoop() {
 			}
 			b.scanActive = run
 			b.mu.Unlock()
-			b.executeScan(run)
+			b.executeScan(run, slot)
+			slot.Close()
 			b.mu.Lock()
 			b.scanActive = nil
 			b.mu.Unlock()
