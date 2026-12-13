@@ -192,15 +192,15 @@ func vmIdentityKey(identity Object) string {
 	return string(Encoded([]any{Get(identity, "pid"), Get(identity, "start_abstime")}))
 }
 
-// stopped reads the runtime evidence after the fixture stopped.
-func (s *vmSuite) stopped(directory string) (Object, Object) {
+// stopped returns the verified summary and its path so recovery cases preserve the same evidence.
+func (s *vmSuite) stopped(directory string) (Object, string) {
 	h := s.h
 	out := filepath.Join(directory, "output")
-	path := filepath.Join(out, "results.json")
+	path := "output/results.json"
 	if Exists(filepath.Join(out, "recovery-results.json")) {
-		path = filepath.Join(out, "recovery-results.json")
+		path = "output/recovery-results.json"
 	}
-	summary := vmWaitFile(h, path, 45*time.Second)
+	summary := vmWaitFile(h, filepath.Join(directory, path), 45*time.Second)
 	native := vmWaitFile(h, filepath.Join(out, "watchdog/results.json"), 5*time.Second)
 	request := ReadJSON(filepath.Join(directory, "request.json"))
 	terminal := Map(native, "terminal")
@@ -221,13 +221,13 @@ func (s *vmSuite) stopped(directory string) (Object, Object) {
 	h.Check(filepath.Base(directory)+"_same_processes_exited", same)
 	preparation := ReadJSON(filepath.Join(out, "preparation-intent.json"))
 	h.Check(filepath.Base(directory)+"_raw_and_slot_reclaimed", Bool(summary, "raw_reclaimed") && Bool(summary, "vm_slot_finalized") && Int(summary, "reservation_charge_bytes") == 0 && Get(summary, "job_id") == Get(request, "job_id") && Get(summary, "attempt_id") == Get(request, "attempt_id") && Str(summary, "native_evidence", "sha256") == FileDigest(filepath.Join(out, "watchdog/results.json")) && !Exists(filepath.Join(Str(preparation, "run_directory"), "work.raw")))
-	return summary, native
+	return summary, path
 }
 
 // persist persists the recorded results for the VM case.
 func (s *vmSuite) persist(name string, receipt, job Object, directory string, reportRequired bool) Object {
 	h := s.h
-	summary, _ := s.stopped(directory)
+	summary, resultPath := s.stopped(directory)
 	database := s.database(job)
 	request := ReadJSON(filepath.Join(directory, "request.json"))
 	original := filepath.Join(h.Data, "objects", Str(receipt, "input_receipt", "object_id"))
@@ -248,7 +248,7 @@ func (s *vmSuite) persist(name string, receipt, job Object, directory string, re
 			h.Check(name+"_validated_rejection", Str(report, "result", "structure_status") == "BLOCK" && Equal(Get(report, "result", "reason_codes"), []string{"UNSAFE_ARCHIVE_PATH"}) && len(List(report, "result", "confirmed_rejections")) == 1 && len(evidence) == 1 && Str(evidence[0], "report_sha256") == FileDigest(reportPath) && Str(evidence[0], "input_sha256") == Str(receipt, "input_receipt", "sha256") && Str(evidence[0], "job_id") == Str(job, "job_id") && Str(evidence[0], "reason_code") == "UNSAFE_ARCHIVE_PATH")
 		}
 	}
-	files := []string{"request.json", "output/results.json", "output/vm-started.json", "output/preparation-intent.json", "output/raw-cleanup.json", "output/watchdog/results.json", "output/watchdog/config.json", "output/watchdog/events.jsonl", "output/watchdog/guardian-result.json", "output/watchdog/producer-source.json", "output/prepared.json"}
+	files := []string{"request.json", resultPath, "output/vm-started.json", "output/preparation-intent.json", "output/raw-cleanup.json", "output/watchdog/results.json", "output/watchdog/config.json", "output/watchdog/events.jsonl", "output/watchdog/guardian-result.json", "output/watchdog/producer-source.json", "output/prepared.json"}
 	if Get(summary, "recovery_evidence") != nil {
 		for _, file := range []string{"cleanup-complete.json", "cleanup-intent.json", "stop-proof.json", "slot-owner.json", "preparation-owner.json", "prepared-identity.json"} {
 			files = append(files, "output/"+file)
