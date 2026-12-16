@@ -154,7 +154,8 @@ func (b *Broker) pruneJob(ctx context.Context, id string, cutoff time.Time, sche
 				return err
 			}
 		}
-		return nil
+		_, err := tx.ExecContext(ctx, pruneScanEnvironments)
+		return err
 	})
 	if err != nil {
 		return err
@@ -223,7 +224,10 @@ func (b *Broker) pruneHistory(ctx context.Context, j Job) error {
 	for _, attempt := range old {
 		// Delete an expired scan attempt in an admitted maintenance transaction.
 		if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, "DELETE FROM attempts WHERE id=? AND job_id=?", attempt, j.JobID)
+			if _, err := tx.ExecContext(ctx, "DELETE FROM attempts WHERE id=? AND job_id=?", attempt, j.JobID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, pruneScanEnvironments)
 			return err
 		}); err != nil {
 			return err

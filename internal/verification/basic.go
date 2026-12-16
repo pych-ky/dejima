@@ -373,7 +373,14 @@ func basicURLQueue(h *Harness) {
 	mcp := MCPValue(replies[2])
 	h.Check("url_mcp_reserves_without_fetch", code == 0 && Get(replies[2], "result", "isError") == false && Str(mcp, "job", "phase") == "QUEUED" && Get(mcp, "input_receipt") == nil)
 	ids = append(ids, Str(mcp, "job_id"))
-	for i := 0; i < 16; i++ {
+	code, cli = h.CLIInput([]byte(InputURL+"\n"), "submit", "url", "--url-stdin", "--idempotency-key", "url-scan-only")
+	h.Check("url_stdin_without_type", code == 0 && Str(cli, "job", "phase") == "QUEUED")
+	ids = append(ids, Str(cli, "job_id"))
+	code, replies = h.MCP(append(MCPInit(), MCPCall(2, "submit_url", Object{"url": InputURL, "idempotency_key": "url-mcp-scan-only"})))
+	mcp = MCPValue(replies[2])
+	h.Check("url_mcp_without_type", code == 0 && Get(replies[2], "result", "isError") == false && Str(mcp, "job", "phase") == "QUEUED")
+	ids = append(ids, Str(mcp, "job_id"))
+	for i := 0; len(ids) < 19; i++ {
 		status, receipt := h.Request("POST", "/v1/jobs/url", request, map[string]string{"Idempotency-Key": fmt.Sprint("url-queue-", i)}, nil)
 		if status != 202 || Str(receipt, "job", "phase") != "QUEUED" {
 			panic(Failure{"url_queue_fill"})

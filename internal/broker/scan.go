@@ -290,7 +290,7 @@ func (b *Broker) prepareScan(id string) (*scanRun, error) {
 		return nil, storageError()
 	}
 	if releaseSnapshot != nil {
-		if _, err = tx.Exec("INSERT INTO scan_release_snapshots(attempt_id,data) VALUES(?,?)", j.AttemptID, encode(releaseSnapshot)); err != nil {
+		if err = storeScanRelease(tx, *releaseSnapshot, true); err != nil {
 			return nil, storageError()
 		}
 	}
@@ -375,6 +375,17 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 	j.Coverage.ProfileID = report.AV.ProfileID
 	j.Coverage.AVProcessStatus = report.AV.ProcessStatus
 	j.Coverage.AVResult = report.AV.AVResult
+	// The engine saw only the submitted bytes. A failed extraction leaves the overall result open.
+	if j.Coverage.AVResult == "clean" && len(report.Result.Reasons) > 0 {
+		if j.ScanDetails.Scope != nil && j.ScanDetails.Scope.UnreadEntries > 0 {
+			j.Coverage.AVResult = "inconclusive"
+		}
+		switch report.Result.Reasons[0] {
+		case "LIMIT_EXCEEDED", "SCAN_TIMEOUT", "WORKSPACE_IO_ERROR", "INVALID_JSON", "ARCHIVE_CORRUPT", "ARCHIVE_PROFILE_UNSUPPORTED", "ENCRYPTED_ARCHIVE",
+			"ENCRYPTED_PDF", "PDF_STRUCTURE_UNVERIFIED", "PDF_ACTIVE_CONTENT", "PDF_ATTACHMENTS":
+			j.Coverage.AVResult = "inconclusive"
+		}
+	}
 	j.Coverage.AVNormalResultCount = report.avValidation.NormalResultCount
 	rejections := append(append([]formatRejection(nil), report.Result.ConfirmedRejections...), report.avValidation.ConfirmedRejections...)
 	if len(rejections) != 0 {

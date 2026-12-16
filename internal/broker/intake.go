@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 )
 
 // Submit reserves a job and starts or queues acquisition for the requested input.
@@ -194,17 +195,17 @@ func (b *Broker) acquireInput(runCtx context.Context, r Request, body io.Reader,
 		download, err = acquire.Open(runCtx, r.URL)
 		if err == nil {
 			input, closer = download, download
-			if len(download.ContentType) > 256 {
-				err = failure("DOWNLOAD_FRAMING_UNSUPPORTED", 400)
-			} else {
-				metadata := metadataFor(r)
-				metadata.DeclaredMediaType = download.ContentType
-				b.mu.Lock()
-				_, e := b.db.Exec("UPDATE intake_metadata SET data=? WHERE job_id=?", encode(metadata), j.JobID)
-				b.mu.Unlock()
-				if e != nil {
-					err = storageError()
-				}
+			metadata := metadataFor(r)
+			metadata.DeclaredMediaType = download.ContentType
+			if len(metadata.DeclaredMediaType) > 256 || !utf8.ValidString(metadata.DeclaredMediaType) {
+				// An oversized declaration must still fail the release check.
+				metadata.DeclaredMediaType = "invalid"
+			}
+			b.mu.Lock()
+			_, e := b.db.Exec("UPDATE intake_metadata SET data=? WHERE job_id=?", encode(metadata), j.JobID)
+			b.mu.Unlock()
+			if e != nil {
+				err = storageError()
 			}
 		}
 	} else if body == nil {

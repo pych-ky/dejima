@@ -200,7 +200,7 @@ func Open(c Config) (*Broker, error) {
 			db.Close()
 		}
 	}()
-	if _, err = db.Exec(schema + releaseSchema); err != nil {
+	if _, err = db.Exec(schema + releaseSchema + scanEnvironmentSchema); err != nil {
 		return nil, storageError()
 	}
 	for pragma, want := range map[string]int{"synchronous": 2, "foreign_keys": 1, "fullfsync": 1, "max_page_count": 32768, "page_size": 4096} {
@@ -570,8 +570,10 @@ func (b *Broker) validateRequest(r Request) (Request, string, error) {
 		if r.RootID != "" || r.Source != "" || r.DisplayName != nil || r.DeclaredMediaType != nil {
 			return r, "", failure("INVALID_REQUEST", 400)
 		}
-		if r.ExpectedType == nil || *r.ExpectedType == "" || len(*r.ExpectedType) > 32 {
-			return r, "", failure("EXPECTED_TYPE_REQUIRED", 400)
+		if r.ExpectedType == nil || *r.ExpectedType == "" {
+			// URL submissions without an expected type are scan-only.
+			unspecified := "unspecified"
+			r.ExpectedType = &unspecified
 		}
 		if err := acquire.ValidateURL(r.URL); err != nil {
 			return r, "", failure(err.Error(), 400)

@@ -114,7 +114,7 @@ func releaseTempName(id string, generation int) string {
 // releaseFormat checks whether the authorized format can be used as the release suffix.
 func releaseFormat(format string) bool {
 	switch format {
-	case "zip", "txt", "png", "jpeg", "pdf", "docx", "xlsx", "pptx":
+	case "zip", "txt", "json", "png", "jpeg", "pdf", "docx", "xlsx", "pptx":
 		return true
 	}
 	return false

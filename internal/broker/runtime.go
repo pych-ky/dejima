@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	updatecontrol "filegate.local/filegate/internal/update"
@@ -514,11 +515,11 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 			if report != nil && report.Result.StructureStatus == "HOLD" {
 				j.ReasonCodes = append(j.ReasonCodes, report.Result.Reasons...)
 			}
-			if report != nil {
-				for _, code := range report.AV.ReasonCodes {
-					if code != "INCOMPLETE_REQUIRED_CHECKS" {
-						j.ReasonCodes = append(j.ReasonCodes, code)
-					}
+		}
+		if report != nil {
+			for _, code := range report.AV.ReasonCodes {
+				if !slices.Contains(j.ReasonCodes, code) {
+					j.ReasonCodes = append(j.ReasonCodes, code)
 				}
 			}
 		}
@@ -552,7 +553,7 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 			return storageError()
 		}
 		if releaseSnapshot != nil && clean && reason == "" && cancelled == 0 {
-			if _, err = tx.Exec("UPDATE scan_release_snapshots SET data=? WHERE attempt_id=?", encode(releaseSnapshot), j.AttemptID); err != nil {
+			if err = storeScanRelease(tx, *releaseSnapshot, false); err != nil {
 				return storageError()
 			}
 		}

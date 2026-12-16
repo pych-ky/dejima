@@ -37,8 +37,9 @@ func buildScan(repo string, args []string) int {
 
 // buildHost also serves build-guest, which may additionally replace the fixed replaceable guest binaries in the copied image, and
 // build-inspector, which may also replace the ZIP inspector binaries and the reviewed ZIP contract.
+// build-worker replaces the inspection binaries while preserving the installed contracts.
 func buildHost(repo string, args []string, name string) int {
-	options := buildtools.BuildOptions{Repository: repo, GuestFixtures: name == "build-guest", Inspector: name == "build-inspector", Antivirus: name == "build-av"}
+	options := buildtools.BuildOptions{Repository: repo, GuestFixtures: name == "build-guest", Inspector: name == "build-inspector", Worker: name == "build-worker", Antivirus: name == "build-av"}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.StringVar(&options.Baseline, "baseline", "", "existing scan build workspace")
 	flags.StringVar(&options.NativeProof, "native-proof", "", "native monitor proof of the baseline build")

@@ -1,3 +1,4 @@
+// Run the guest scanner against verified manifest entries.
 package av
 
 import (
@@ -78,12 +79,17 @@ func inputs(format inspect.Result) ([]ObjectResult, []string, error) {
 	return objects, paths, nil
 }
 
+// Distinguish changed input bytes from a scanner failure.
+func verificationReason(err error) string {
+	if errors.Is(err, hashMismatch) {
+		return "INPUT_HASH_MISMATCH"
+	}
+	return "SCANNER_ERROR"
+}
+
 // Run does not adopt definitions or authorize PASS; those are host decisions.
 func Run(ctx context.Context, format inspect.Result) Result {
 	pending := NotStarted("INCOMPLETE_REQUIRED_CHECKS")
-	if format.StructureStatus != "ACCEPT_FORMAT_STRUCTURE" || !format.StructureChecksComplete || !format.FormatChecksComplete {
-		return pending
-	}
 	profile, binding, err := loadProfile()
 	if err != nil {
 		return pending
@@ -97,11 +103,18 @@ func Run(ctx context.Context, format inspect.Result) Result {
 		finalize(&result)
 		return result
 	}
+	verified := make([]string, 0, len(paths))
 	for index, object := range objects {
-		if hashFile(ctx, paths[index], object.ByteSize, object.SHA256, false) != nil {
-			finalize(&result)
-			return result
+		if err := hashFile(ctx, paths[index], object.ByteSize, object.SHA256, false); err != nil {
+			if index == 0 {
+				finalize(&result)
+				return result
+			}
+			// Keep failed members in the report, never in the scanner's input list.
+			objects[index].verificationFailure = verificationReason(err)
+			continue
 		}
+		verified = append(verified, paths[index])
 	}
 	if os.Mkdir(work, 0700) != nil {
 		finalize(&result)
@@ -112,7 +125,7 @@ func Run(ctx context.Context, format inspect.Result) Result {
 		finalize(&result)
 		return result
 	}
-	_, writeErr := io.WriteString(list, strings.Join(paths, "\n")+"\n")
+	_, writeErr := io.WriteString(list, strings.Join(verified, "\n")+"\n")
 	syncErr, closeErr := list.Sync(), list.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
 		finalize(&result)
@@ -141,13 +154,13 @@ func Run(ctx context.Context, format inspect.Result) Result {
 	}
 	result.BindingVerified = verifyRuntime(ctx, profile, binding) == nil
 	for index, object := range result.Objects {
+		if object.verificationFailure != "" {
+			continue
+		}
 		err := hashFile(ctx, paths[index], object.ByteSize, object.SHA256, false)
 		result.Objects[index].InputVerified = err == nil
 		if err != nil {
-			result.Objects[index].verificationFailure = "SCANNER_ERROR"
-			if errors.Is(err, hashMismatch) {
-				result.Objects[index].verificationFailure = "INPUT_HASH_MISMATCH"
-			}
+			result.Objects[index].verificationFailure = verificationReason(err)
 		}
 	}
 	normalize(&result, paths, stdout, stderr)

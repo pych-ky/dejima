@@ -134,7 +134,7 @@ func mcpTools() []any {
 		tool("get_release", "Check publication, output and cleanup status.", release, nil),
 		tool("abort_release", "Request cancellation. Confirm ABORTED with get_release. Published files remain.", release, nil),
 		tool("submit_file", "Submit a file under an allowed root. Retry with the same key and arguments to check the original intake without rereading the file.", []string{"path", "idempotency_key"}, map[string]any{"expected_type": text, "expected_sha256": text}),
-		tool("submit_url", "Queue a direct HTTPS download. Retry with the same key and arguments to check the original intake without downloading again.", []string{"url", "expected_type", "idempotency_key"}, map[string]any{"expected_sha256": text}),
+		tool("submit_url", "Queue a direct HTTPS download. Release requires a matching expected_type. Retry with the same key and arguments to check the original intake without downloading again.", []string{"url", "idempotency_key"}, map[string]any{"expected_type": text, "expected_sha256": text}),
 	}
 }
 
@@ -158,7 +158,7 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			ExpectedType string  `json:"expected_type"`
 			Hash         *string `json:"expected_sha256"`
 		}
-		if api.DecodeObject(args, &p) != nil || p.URL == "" || p.Key == "" || p.ExpectedType == "" {
+		if api.DecodeObject(args, &p) != nil || p.URL == "" || p.Key == "" {
 			return nil, 0, errors.New("INVALID_ARGUMENT")
 		}
 		return call(ctx, c, "POST", "/v1/jobs/url", broker.Request{SourceKind: "url", URL: p.URL, IdempotencyKey: p.Key, ExpectedType: &p.ExpectedType, ExpectedSHA256: p.Hash})

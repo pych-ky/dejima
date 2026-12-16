@@ -14,6 +14,7 @@ import (
 
 	"filegate.local/filegate/internal/av"
 	updatecontrol "filegate.local/filegate/internal/update"
+	"filegate.local/filegate/internal/vmbridge"
 )
 
 const formatPolicy = "filegate-product-scan-v4"
@@ -99,6 +100,18 @@ func validDigest(value string) bool {
 	return err == nil && len(decoded) == 32 && hex.EncodeToString(decoded) == value
 }
 
+// Unknown bytes may be scanned, but cannot satisfy a completed structure check.
+func (o formatObject) validFormat(complete bool) bool {
+	switch o.Kind {
+	case "container":
+		return o.Format == "zip" || o.Format == "docx" || o.Format == "xlsx" || !complete && (o.Format == "gzip" || o.Format == "tar" || o.Format == "pdf")
+	case "regular_file":
+		return o.Format == "txt" || o.Format == "json" || o.Format == "pdf" || o.Format == "png" || o.Format == "jpeg" ||
+			o.Format == "ooxml-part" && o.ParentID != "" || o.Format == "unknown" && !complete
+	}
+	return false
+}
+
 // decodeReport reads and validates the report associated with a scan attempt.
 func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string, error) {
 	var report scanReport
@@ -123,15 +136,22 @@ func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string,
 		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 	}
 	r := report.Result
-	if r.SchemaVersion != 1 || r.RequiredChecksComplete || r.ArchiveEntryCount < 0 || r.ArchiveEntryCount > 10000 || r.ExtractedFileCount < 0 || r.ExtractedFileCount > 10000 || r.RequiredAVInputCount < 0 || r.RequiredAVInputCount > 10001 || r.ExtractedBytes < 0 || r.ExtractedBytes > 1<<30 || len(r.Manifest) > 10001 || len(r.Checks) > 21 || len(r.Reasons) > 1 {
+	if r.SchemaVersion != 1 || r.RequiredChecksComplete || r.ArchiveEntryCount < 0 || r.ArchiveEntryCount > 10000 || r.ExtractedFileCount < 0 || r.ExtractedFileCount > 10000 || r.RequiredAVInputCount < 0 || r.RequiredAVInputCount > 10001 || r.ExtractedBytes < 0 || r.ExtractedBytes > 1<<30 || len(r.Manifest) > 10001 || len(r.Reasons) > 1 {
 		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 	}
-	checkNames := map[string]bool{"header-match": true, "intervals": true, "coverage": true, "crc-stream": true, "deflate-end": true, "entry-kind": true, "tree": true, "path-rules": true, "zip-profile": true, "limits": true, "manifest": true, "decoder-boundary": true, "txt-encoding": true, "txt-controls": true, "txt-identification": true, "declared-type": true, "image-structure": true, "image-decode": true, "ooxml-package": true, "ooxml-xml": true, "ooxml-profile": true}
+	checkNames := vmbridge.FormatChecks()
+	if len(r.Checks) > len(checkNames) {
+		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+	}
 	for _, check := range r.Checks {
 		if !checkNames[check] {
 			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 		}
 		delete(checkNames, check)
+	}
+	if r.StructureChecksComplete && !checkNames["pdf-javascript-action"] ||
+		!checkNames["pdf-bookmarks-forward-only"] && checkNames["pdf-bookmarks-recounted"] {
+		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 	}
 	objects := make(map[string]formatObject, len(r.Manifest))
 	paths := make(map[string]bool, len(r.Manifest))
@@ -158,12 +178,18 @@ func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string,
 			}
 			extracted += o.ByteSize
 		}
+		if o.Format == "pdf" && r.StructureChecksComplete && (checkNames["pdf-structure"] || checkNames["pdf-passive"] || r.FormatChecksComplete && checkNames["declared-type"]) {
+			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		}
+		if o.Format == "json" && (checkNames["json-structure"] || checkNames["txt-encoding"] || checkNames["txt-controls"] || checkNames["txt-identification"] || r.FormatChecksComplete && checkNames["declared-type"]) {
+			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		}
 		if o.Kind == "verified_empty_directory" {
 			if i == 0 || o.AVRequired || o.AVExclusionReason != "VERIFIED_EMPTY_DIRECTORY" || o.Format != "" || o.SHA256 != "" || o.ByteSize != 0 || o.Path != "" {
 				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 			}
 		} else {
-			if !o.AVRequired || !validDigest(o.SHA256) || o.AVExclusionReason != "" || (i != 0 && !storedPattern.MatchString(o.Path)) || (o.Kind != "container" && o.Kind != "regular_file") || (o.Kind == "container" && o.Format != "zip" && o.Format != "docx" && o.Format != "xlsx") || (o.Kind == "regular_file" && o.Format != "txt" && o.Format != "png" && o.Format != "jpeg" && (o.Format != "ooxml-part" || i == 0)) {
+			if !o.AVRequired || !validDigest(o.SHA256) || o.AVExclusionReason != "" || (i != 0 && !storedPattern.MatchString(o.Path)) || !o.validFormat(r.StructureChecksComplete) {
 				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 			}
 			avCount++
@@ -176,12 +202,15 @@ func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string,
 		}
 		objects[o.ID] = o
 	}
-	if avCount != r.RequiredAVInputCount || extracted > r.ExtractedBytes || r.ExtractedFileCount > r.ArchiveEntryCount || avCount > r.ExtractedFileCount+1 {
+	if avCount != r.RequiredAVInputCount || extracted > r.ExtractedBytes || r.ExtractedFileCount > r.ArchiveEntryCount || avCount > r.ExtractedFileCount+1 || len(r.Manifest) > r.ArchiveEntryCount+1 {
+		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+	}
+	if r.StructureChecksComplete && (len(r.Manifest) == 0 || len(r.Manifest) != r.ArchiveEntryCount+1 || r.ExtractedFileCount != avCount-1 || extracted != r.ExtractedBytes) {
 		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 	}
 	switch r.StructureStatus {
 	case "ACCEPT_FORMAT_STRUCTURE":
-		if !report.ManifestComplete || !r.StructureChecksComplete || !r.FormatChecksComplete || len(r.Reasons) != 0 || len(r.ConfirmedRejections) != 0 || len(r.Manifest) == 0 || len(r.Manifest) != r.ArchiveEntryCount+1 || r.ExtractedFileCount != avCount-1 || extracted != r.ExtractedBytes {
+		if !report.ManifestComplete || !r.StructureChecksComplete || !r.FormatChecksComplete || len(r.Reasons) != 0 || len(r.ConfirmedRejections) != 0 {
 			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 		}
 	case "BLOCK":
@@ -194,8 +223,18 @@ func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string,
 			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 		}
 	case "HOLD":
-		allowed := map[string]bool{"UNSUPPORTED_FORMAT": true, "UNEXPECTED_ARTIFACT_TYPE": true, "LIMIT_EXCEEDED": true, "WORKSPACE_IO_ERROR": true, "SCAN_TIMEOUT": true, "ARCHIVE_CORRUPT": true, "ARCHIVE_ENTRY_TYPE_CONFLICT": true, "ARCHIVE_PROFILE_UNSUPPORTED": true, "ENCRYPTED_ARCHIVE": true, "DOCX_FIELD_REQUIRES_REVIEW": true, "XLSX_FORMULA_OR_CONNECTION": true, "ACTIVE_CONTENT_REQUIRES_REVIEW": true}
-		if report.ManifestComplete || r.StructureChecksComplete || r.FormatChecksComplete || len(r.ConfirmedRejections) != 0 || len(r.Reasons) != 1 || !allowed[r.Reasons[0]] {
+		if report.ManifestComplete || r.FormatChecksComplete || len(r.ConfirmedRejections) != 0 || len(r.Reasons) != 1 {
+			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		}
+		switch r.Reasons[0] {
+		case "UNSUPPORTED_FORMAT", "UNEXPECTED_ARTIFACT_TYPE", "EXPECTED_TYPE_REQUIRED":
+			// A metadata mismatch can follow successful content checks.
+		case "ENCRYPTED_PDF", "PDF_STRUCTURE_UNVERIFIED", "PDF_ACTIVE_CONTENT", "PDF_ATTACHMENTS",
+			"INVALID_JSON", "LIMIT_EXCEEDED", "WORKSPACE_IO_ERROR", "SCAN_TIMEOUT", "ARCHIVE_CORRUPT", "ARCHIVE_ENTRY_TYPE_CONFLICT", "ARCHIVE_SPECIAL_ENTRY", "ARCHIVE_PROFILE_UNSUPPORTED", "ENCRYPTED_ARCHIVE", "DOCX_FIELD_REQUIRES_REVIEW", "XLSX_FORMULA_OR_CONNECTION", "ACTIVE_CONTENT_REQUIRES_REVIEW", "SCAN_ONLY_FORMAT":
+			if r.StructureChecksComplete {
+				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			}
+		default:
 			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 		}
 	default:

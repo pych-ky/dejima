@@ -11,9 +11,10 @@ strong{color:#4055df;font-size:20px}h1{margin:.4em 0;font-size:clamp(21px,4vw,30
 p{color:#495674;margin:.5em 0}section{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}
 section b,article{background:white;border:1px solid #dae0f1;border-radius:12px;overflow:auto}
 section b{padding:10px 18px}table{border-collapse:collapse;text-align:left;width:100%;font-variant-numeric:tabular-nums}
-td,th{padding:13px;white-space:nowrap;border-bottom:1px solid #e9eefa}th{background:#edf0fc}
-td:nth-child(6){white-space:normal;overflow-wrap:anywhere;min-width:140px;font-size:13px}
+td,th{padding:12px 10px;white-space:nowrap;border-bottom:1px solid #e9eefa;vertical-align:top}th{background:#edf0fc}
+td:nth-child(n+4):nth-child(-n+6){white-space:normal;overflow-wrap:anywhere;min-width:126px;font-size:14px}
 code,small{display:block;color:#52607c}.PASS{color:#00654a}.BLOCK,.FAILED,.SKIPPED{color:#ac1839}.HOLD{color:#8f4c00}
+td:nth-child(7) small{white-space:normal;overflow-wrap:anywhere;max-width:160px}a{color:#3045c9;font-weight:600}
 h2{font-size:18px;margin-top:28px}aside{padding:14px 20px;border-left:4px solid #4055df;background:#eef1fd}
 aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 </style>
@@ -34,11 +35,15 @@ aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 {{if .Reasons}}<ul>{{range $reason,$n := .Reasons}}<li>{{$reason}}　{{$n}} 件</li>{{end}}</ul>{{end}}
 <h2>過去180日間の履歴</h2>
 {{if .Rows}}
+<p>ウイルス検査の結果は、実際に検査できた範囲に限ります。取り出しの可否は履歴に記録した時点のものです。</p>
+<p>合格後に保存したファイルは「開く」から確認できます。自動確認用のファイルは保存しません。</p>
 <article><table>
-<thead><tr><th>受付日時</th><th>区分</th><th>種類</th><th>サイズ</th><th>判定</th><th>理由</th><th>所要時間</th><th>照合用の番号</th></tr></thead>
+<thead><tr><th>受付日時・区分</th><th>拡張子・サイズ</th><th>判定</th><th>ウイルス検査</th><th>追加検査</th><th>未確認の範囲・理由</th><th>取り出し</th><th>照合用の番号</th></tr></thead>
 <tbody>{{range .Rows}}
-<tr><td>{{.Date}}</td><td>{{.Kind}}</td><td>{{.Ext}}</td><td>{{.Size}} B</td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small></td>
-<td>{{if .Detail}}{{.Explanation}}{{if ne .Explanation .Detail}}<small>{{.Detail}}</small>{{end}}{{else}}—{{end}}</td><td>{{.Duration}}</td>
+<tr><td>{{.Date}}<small>{{.Kind}}</small></td><td>{{.Ext}}<small>{{.Size}} B</small></td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small><small>所要時間　{{.Duration}}</small></td>
+<td>{{.Antivirus}}</td><td>{{.Additional}}</td>
+<td>{{.Unchecked}}{{if .Detail}}<div>{{.Explanation}}</div>{{if ne .Explanation .Detail}}<small>{{.Detail}}</small>{{end}}{{end}}</td>
+<td>{{.Release}}{{if .Output}}　<a href="dejima-files/{{.Output}}" target="_blank" rel="noopener noreferrer">開く</a>{{end}}{{with .DeliveryText}}<small>{{.}}</small>{{end}}</td>
 <td><code title="{{.ID}}">{{printf "%.12s" .ID}}</code><code title="{{.Hash}}">{{printf "%.12s" .Hash}}</code></td></tr>
 {{end}}</tbody></table></article>
 <p>ファイル名と取得先は記録しません。照合には受付番号と SHA-256 の先頭12文字を使えます。</p>

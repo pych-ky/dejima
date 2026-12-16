@@ -2,6 +2,7 @@
 package vmbridge
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -13,6 +14,22 @@ var (
 	jobID     = regexp.MustCompile(`^job_[0-9a-f]{32}$`)
 	attemptID = regexp.MustCompile(`^attempt_[0-9a-f]{32}$`)
 )
+
+var formatChecks = map[string]bool{
+	"header-match": true, "intervals": true, "coverage": true, "crc-stream": true, "deflate-end": true, "entry-kind": true,
+	"tree": true, "path-rules": true, "zip-profile": true, "limits": true, "manifest": true, "decoder-boundary": true,
+	"txt-encoding": true, "txt-controls": true, "txt-identification": true, "json-structure": true,
+	"pdf-structure": true, "pdf-passive": true, "declared-type": true,
+	"pdf-bookmarks-recounted": true, "pdf-bookmarks-forward-only": true, "pdf-legacy-tabs": true, "pdf-image-size-verified": true,
+	"pdf-javascript-action": true,
+	"image-structure":       true, "image-decode": true,
+	"ooxml-package": true, "ooxml-xml": true, "ooxml-profile": true,
+}
+
+// FormatChecks returns a fresh set so the broker can reject duplicate and unknown checks.
+func FormatChecks() map[string]bool {
+	return maps.Clone(formatChecks)
+}
 
 // request reads the request bound to the expected digest.
 func request(path, expected string) (object, error) {
@@ -67,7 +84,14 @@ func progress(value any) (object, error) {
 			return nil, errInvalid
 		}
 	} else {
-		if m["manifest_complete"] != true || !integer(m["format_target_count"], 1, 10001) || !integer(m["format_completed_count"], 1, 10001) || number(m["format_target_count"]) != number(m["format_completed_count"]) || !integer(m["av_input_count"], 1, number(m["format_target_count"])) || !integer(m["av_normal_result_count"], 0, number(m["av_input_count"])) {
+		if !integer(m["av_input_count"], 1, 10001) || !integer(m["av_normal_result_count"], 0, number(m["av_input_count"])) {
+			return nil, errInvalid
+		}
+		if m["manifest_complete"] == true {
+			if !integer(m["format_target_count"], number(m["av_input_count"]), 10001) || !integer(m["format_completed_count"], 1, 10001) || number(m["format_target_count"]) != number(m["format_completed_count"]) {
+				return nil, errInvalid
+			}
+		} else if m["format_target_count"] != nil || m["format_completed_count"] != nil {
 			return nil, errInvalid
 		}
 		if number(m["sequence"]) == 2 && (m["stage"] != "av" || number(m["av_normal_result_count"]) != 0) || number(m["sequence"]) == 3 && m["stage"] != "finalizing" {
@@ -83,7 +107,7 @@ func report(m, req object) error {
 		return errInvalid
 	}
 	r, ok := m["result"].(object)
-	if !ok || !fields(r, "schema_version structure_status structure_checks_complete format_checks_complete required_checks_complete reason_codes completed_checks archive_entry_count extracted_file_count required_av_input_count extracted_bytes manifest confirmed_rejections") || !integer(r["schema_version"], 1, 1) || !oneOf(r["structure_status"], "ACCEPT_FORMAT_STRUCTURE", "HOLD", "BLOCK") || r["required_checks_complete"] != false || !boolean(r["structure_checks_complete"]) || !boolean(r["format_checks_complete"]) || !integer(r["archive_entry_count"], 0, 10000) || !integer(r["extracted_file_count"], 0, 10000) || !integer(r["required_av_input_count"], 0, 10001) || !integer(r["extracted_bytes"], 0, 1<<30) || !array(r["manifest"], 10001) || !array(r["reason_codes"], 1) || !array(r["completed_checks"], 21) || !array(r["confirmed_rejections"], 1) {
+	if !ok || !fields(r, "schema_version structure_status structure_checks_complete format_checks_complete required_checks_complete reason_codes completed_checks archive_entry_count extracted_file_count required_av_input_count extracted_bytes manifest confirmed_rejections") || !integer(r["schema_version"], 1, 1) || !oneOf(r["structure_status"], "ACCEPT_FORMAT_STRUCTURE", "HOLD", "BLOCK") || r["required_checks_complete"] != false || !boolean(r["structure_checks_complete"]) || !boolean(r["format_checks_complete"]) || !integer(r["archive_entry_count"], 0, 10000) || !integer(r["extracted_file_count"], 0, 10000) || !integer(r["required_av_input_count"], 0, 10001) || !integer(r["extracted_bytes"], 0, 1<<30) || !array(r["manifest"], 10001) || !array(r["reason_codes"], 1) || !array(r["completed_checks"], len(formatChecks)) || !array(r["confirmed_rejections"], 1) {
 		return errInvalid
 	}
 	complete := r["structure_status"] == "ACCEPT_FORMAT_STRUCTURE" && r["structure_checks_complete"] == true && r["format_checks_complete"] == true

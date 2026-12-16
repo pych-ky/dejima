@@ -41,10 +41,17 @@ func (b *Broker) scanProgress(run *scanRun, body json.RawMessage) error {
 			return failure("REPORT_VALIDATION_FAILED", 503)
 		}
 	} else {
-		if !value.ManifestComplete || value.FormatTargetCount == nil || value.FormatCompletedCount == nil || value.AVInputCount == nil || value.AVNormalResultCount == nil ||
-			*value.FormatTargetCount < 1 || *value.FormatTargetCount > 10001 || *value.FormatCompletedCount != *value.FormatTargetCount ||
-			*value.AVInputCount < 1 || *value.AVInputCount > *value.FormatTargetCount || *value.AVNormalResultCount < 0 || *value.AVNormalResultCount > *value.AVInputCount ||
+		if value.AVInputCount == nil || value.AVNormalResultCount == nil ||
+			*value.AVInputCount < 1 || *value.AVInputCount > 10001 || *value.AVNormalResultCount < 0 || *value.AVNormalResultCount > *value.AVInputCount ||
 			value.Sequence == 2 && (value.Stage != "av" || *value.AVNormalResultCount != 0) || value.Sequence == 3 && value.Stage != "finalizing" {
+			return failure("REPORT_VALIDATION_FAILED", 503)
+		}
+		if value.ManifestComplete {
+			if value.FormatTargetCount == nil || value.FormatCompletedCount == nil || *value.FormatTargetCount < *value.AVInputCount ||
+				*value.FormatTargetCount > 10001 || *value.FormatCompletedCount != *value.FormatTargetCount {
+				return failure("REPORT_VALIDATION_FAILED", 503)
+			}
+		} else if value.FormatTargetCount != nil || value.FormatCompletedCount != nil {
 			return failure("REPORT_VALIDATION_FAILED", 503)
 		}
 	}
@@ -53,7 +60,8 @@ func (b *Broker) scanProgress(run *scanRun, body json.RawMessage) error {
 	if b.scanActive != run || run.progress == nil && value.Sequence != 1 || run.progress != nil && value.Sequence != run.progress.Sequence+1 {
 		return failure("REPORT_VALIDATION_FAILED", 503)
 	}
-	if run.progress != nil && run.progress.ManifestComplete && (*run.progress.FormatTargetCount != *value.FormatTargetCount || *run.progress.AVInputCount != *value.AVInputCount) {
+	if prev := run.progress; prev != nil && prev.Sequence == 2 && (prev.ManifestComplete != value.ManifestComplete ||
+		*prev.AVInputCount != *value.AVInputCount || prev.ManifestComplete && *prev.FormatTargetCount != *value.FormatTargetCount) {
 		return failure("REPORT_VALIDATION_FAILED", 503)
 	}
 	run.progress = &value
@@ -65,8 +73,8 @@ func (b *Broker) progressMatchesReport(run *scanRun, report scanReport) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p := run.progress
-	return p == nil || !p.ManifestComplete || report.ManifestComplete &&
-		*p.FormatTargetCount == len(report.Result.Manifest) && *p.AVInputCount == report.Result.RequiredAVInputCount &&
+	return p == nil || p.Sequence == 1 || p.ManifestComplete == report.ManifestComplete &&
+		(!p.ManifestComplete || *p.FormatTargetCount == len(report.Result.Manifest)) && *p.AVInputCount == report.Result.RequiredAVInputCount &&
 		(p.Sequence != 3 || *p.AVNormalResultCount == report.avValidation.NormalResultCount)
 }
 

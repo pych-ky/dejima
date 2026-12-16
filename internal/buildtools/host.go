@@ -40,7 +40,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		return nil, errors.New("native binary and replacement proof must be specified together")
 	}
 	// build-inspector extends build-guest; its replacements go through the same image installation and comparison.
-	options.GuestFixtures = options.GuestFixtures || options.Inspector || options.Antivirus
+	options.GuestFixtures = options.GuestFixtures || options.Inspector || options.Worker || options.Antivirus
 	repository, verification, err := buildPaths(options)
 	if err != nil {
 		return nil, err
@@ -312,6 +312,14 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			delete(guestInputs, name)
 			continue
 		}
+		if options.Worker && (name == "go.mod" || name == "go.sum") && pdfInspectorModules(oldSources, relative) {
+			if err := inspectorReaders(name, targetInputs); err != nil {
+				return nil, err
+			}
+			guestChanged = append(guestChanged, name)
+			delete(guestInputs, name)
+			continue
+		}
 		kind, err := guestChange(name, imageInputs[name], targetInputs, options)
 		if err != nil {
 			return nil, err
@@ -332,6 +340,9 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	}
 	if options.Inspector && (inspectorContractChange == nil || len(inspectorChanged) < 2) {
 		return nil, errors.New("build-inspector requires a changed ZIP inspector source and the approved ZIP contract")
+	}
+	if options.Worker && (len(inspectorChanged) == 0 || str(oldSources, zipContract) != zipContractV2) {
+		return nil, errors.New("build-worker requires changed inspector sources and the current ZIP contract")
 	}
 
 	staging, err := os.MkdirTemp(repository, "host-build-")
@@ -361,7 +372,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		record["baseline_sha256"] = artifacts[".build/"+target.name]
 		record["equal"] = record["sha256"] == record["baseline_sha256"]
-		if options.Antivirus || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || options.Inspector && inspectorReplaceable["/"+target.name] != "" {
+		if options.Antivirus || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || (options.Inspector || options.Worker) && inspectorReplaceable["/"+target.name] != "" {
 			repeat, err := buildRecord(target.name, "linux", filepath.Join(repository, target.module), target.pkg, filepath.Join(staging, target.name+"-repeat"))
 			if err != nil {
 				return nil, err
@@ -382,10 +393,10 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 	if len(guestChanged) != 0 && len(replacements) == 0 {
 		return nil, errors.New("changed guest sources did not change a replaceable binary")
 	}
+	if (options.Inspector || options.Worker) && replacements["/filegate-worker"] == "" {
+		return nil, errors.New("changed inspector sources did not change the worker")
+	}
 	if options.Inspector {
-		if replacements["/filegate-worker"] == "" {
-			return nil, errors.New("changed inspector sources did not change the worker")
-		}
 		contract := filepath.Join(staging, "zip32-v1.json")
 		if err = copyNew(filepath.Join(repository, zipContract), contract, 0400); err != nil {
 			return nil, err
@@ -469,6 +480,8 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		if options.Inspector {
 			allowed = append(allowed, zipContractImagePath)
+		}
+		if options.Inspector || options.Worker {
 			for path := range inspectorReplaceable {
 				if guestReplaceable[path] == "" {
 					allowed = append(allowed, path)
@@ -480,6 +493,10 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		sort.Strings(allowed)
 		guestReplacement = map[string]any{"allowlist": allowed, "changed_guest_sources": guestChanged, "parent_image_sha256": artifacts[".build/base.ext4"], "image_sha256": mustSHA(image), "comparison": comparison, "contract_change": false}
+		if options.Worker {
+			guestReplacement["mode"] = "build-worker"
+			guestReplacement["changed_inspector_sources"] = inspectorChanged
+		}
 		if options.Antivirus {
 			guestReplacement["mode"] = "build-av"
 			guestReplacement["contract_change"] = true

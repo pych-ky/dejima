@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,21 @@ type entry struct {
 	ID, Ext, Hash, Job, State, Detail string
 	Size, Created, Finished           int64
 	Probe                             bool
+	Inspection                        observation
+	Delivery, Output                  string
+	storedStamp, refreshedStamp       string
+}
+
+type observation struct {
+	Process, Result string
+	Scope           broker.ScanScope
+	Eligible        bool
+	ReleaseReason   string `json:",omitempty"`
+}
+
+// These temporary denials can be rechecked by the broker's normal release authorization.
+func (o observation) canRequestRelease() bool {
+	return o.Eligible || o.ReleaseReason == "QUOTA_EXCEEDED" || o.ReleaseReason == "UPDATE_CLOCK_UNCERTAIN"
 }
 
 var keyPattern = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -82,15 +98,18 @@ func run(args []string) error {
  id TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL,
  created INTEGER NOT NULL, job TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
  detail TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE)`); err != nil {
+ CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE, data BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
+ status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', stamp TEXT NOT NULL DEFAULT '')`); err != nil {
 		return err
 	}
 	t := trial{dir, db}
 	switch {
 	case len(args) == 2 && args[0] == "record":
 		return t.record(args[1], os.Stdin, false)
-	case len(args) == 3 && args[0] == "collect" && filepath.IsAbs(args[1]) && filepath.IsAbs(args[2]):
-		return t.collect(args[1], args[2])
+	case (len(args) == 3 || len(args) == 4 && args[3] == "--deliver") && args[0] == "collect" && filepath.IsAbs(args[1]) && filepath.IsAbs(args[2]):
+		return t.collect(args[1], args[2], len(args) == 4)
 	case len(args) == 1 && args[0] == "history":
 		return t.history(os.Stdout)
 	case len(args) == 1 && args[0] == "weekly":
@@ -183,11 +202,13 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 
 // entries lets the collector release the database before any service calls.
 func (t trial) entries(pending bool) ([]entry, error) {
-	query := "SELECT id,ext,bytes,digest,created,job,state,detail,finished,id IN (SELECT id FROM probes) FROM downloads"
+	query := `SELECT id,ext,bytes,digest,created,job,state,detail,finished,id IN (SELECT id FROM probes),observations.data,
+ coalesce(status,''),coalesce(output,''),coalesce(stamp,'')
+ FROM downloads LEFT JOIN observations USING(id) LEFT JOIN deliveries USING(id)`
 	if pending {
 		query += " WHERE finished=0"
 	}
-	rows, err := t.db.Query(query + " ORDER BY created, rowid")
+	rows, err := t.db.Query(query + " ORDER BY created, downloads.rowid")
 	if err != nil {
 		return nil, err
 	}
@@ -195,13 +216,36 @@ func (t trial) entries(pending bool) ([]entry, error) {
 	var results []entry
 	for rows.Next() {
 		var e entry
-		if err = rows.Scan(&e.ID, &e.Ext, &e.Size, &e.Hash, &e.Created, &e.Job, &e.State, &e.Detail, &e.Finished, &e.Probe); err != nil {
+		var data []byte
+		if err = rows.Scan(&e.ID, &e.Ext, &e.Size, &e.Hash, &e.Created, &e.Job, &e.State, &e.Detail, &e.Finished, &e.Probe, &data, &e.Delivery, &e.Output, &e.storedStamp); err != nil {
 			return nil, err
+		}
+		if data != nil && json.Unmarshal(data, &e.Inspection) != nil {
+			return nil, errors.New("invalid observation")
 		}
 		if !keyPattern.MatchString(e.ID) {
 			return nil, errors.New("invalid key")
 		}
 		results = append(results, e)
 	}
-	return results, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	// Release the database reader before hashing files whose metadata changed.
+	for i := range results {
+		e := &results[i]
+		if e.Output == "" {
+			continue
+		}
+		var stamp string
+		if e.Delivery == "READY" && !e.Probe && e.State == "PASS" && e.Inspection.canRequestRelease() && e.storedStamp != "" {
+			stamp = t.verifyOutput(*e, e.Output, e.storedStamp)
+		}
+		if stamp == "" {
+			e.Delivery, e.Output = "CHANGED", ""
+		} else if stamp != e.storedStamp {
+			e.refreshedStamp = stamp
+		}
+	}
+	return results, nil
 }

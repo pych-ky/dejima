@@ -1,3 +1,4 @@
+// Validate ZIP layouts and extract bounded, individually verified members.
 package inspect
 
 import (
@@ -5,9 +6,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
-	"hash/crc32"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -22,8 +21,10 @@ type entry struct {
 	crc, compressed, uncompressed, attrs uint32
 	local, data, end                     int64
 	directory                            bool
+	encrypted, missingType               bool
 	block                                string
 	stored                               string
+	index                                int
 }
 
 func u16(p []byte) uint16 { return binary.LittleEndian.Uint16(p) }
@@ -43,6 +44,7 @@ func readAt(r io.ReaderAt, offset, length, bound int64) ([]byte, error) {
 	return p, nil
 }
 
+// Register readable siblings before checking nested formats.
 func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, metadata Metadata) error {
 	entries, err := v.layout(r, size)
 	if err != nil {
@@ -69,12 +71,26 @@ func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, met
 			return fail("ARCHIVE_CORRUPT")
 		}
 	}
+	var incomplete error
 	for i := range entries {
 		e := &entries[i]
-		if e.directory {
+		if e.encrypted {
+			incomplete = fail("ENCRYPTED_ARCHIVE")
 			continue
 		}
-		if err := v.extract(r, e); err != nil {
+		if e.missingType && incomplete == nil {
+			incomplete = fail("ARCHIVE_ENTRY_TYPE_CONFLICT")
+		}
+		if e.directory {
+			v.emptyDirectory(parent)
+			continue
+		}
+		if err := v.extract(r, e, parent); err != nil {
+			// The verified layout still bounds the other entries if this stream is corrupt.
+			if v.formats && err == fail("ARCHIVE_CORRUPT") {
+				incomplete = err
+				continue
+			}
 			return err
 		}
 	}
@@ -82,37 +98,43 @@ func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, met
 		v.result.ConfirmedRejections = append(v.result.ConfirmedRejections, Rejection{ObjectID: parent, ReasonCode: block})
 		return fail(block)
 	}
-	if v.formats {
+	if v.formats && incomplete == nil {
 		for _, e := range entries {
 			if e.name == "[Content_Types].xml" && !e.directory {
-				if err := v.ooxml(entries, parent, metadata); err != nil {
+				err := v.ooxml(entries, parent, metadata)
+				if err == nil {
+					v.zipChecks()
+					return nil
+				}
+				if !isFormatError(err) {
 					return err
 				}
-				v.zipChecks()
-				return nil
+				// An unsupported document can still carry readable embedded archives.
+				incomplete = err
+				break
 			}
 		}
-		if err := matchingMetadata(metadata, "zip"); err != nil {
-			return err
+		if incomplete == nil {
+			v.match(metadata, "zip")
 		}
 	}
 	for _, e := range entries {
-		if e.directory {
-			v.result.Manifest = append(v.result.Manifest, Object{ID: v.id(), ParentID: parent, Kind: "verified_empty_directory", AVExclusionReason: "VERIFIED_EMPTY_DIRECTORY"})
+		if e.stored == "" {
 			continue
 		}
-		f, err := v.work.Open(e.stored)
+		err := v.checkMember(e.index, e.name, depth+1)
 		if err != nil {
-			return err
+			if !v.formats || !isFormatError(err) {
+				return err
+			}
+			// An unrecognized member must not hide later nested archives.
+			if incomplete == nil || incomplete == fail("UNSUPPORTED_FORMAT") {
+				incomplete = err
+			}
 		}
-		err = v.object(f, int64(e.uncompressed), Metadata{DisplayName: e.name}, parent, e.stored, depth+1)
-		closeErr := f.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
+	}
+	if incomplete != nil {
+		return incomplete
 	}
 	if depth == 0 {
 		v.zipChecks()
@@ -124,6 +146,7 @@ func (v *inspector) zipChecks() {
 	v.addChecks("header-match", "intervals", "coverage", "crc-stream", "deflate-end", "entry-kind", "tree", "path-rules", "zip-profile", "limits", "manifest", "decoder-boundary")
 }
 
+// Check archive bounds and member identities before reading payloads.
 func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 	end, err := readAt(r, size-22, 22, size)
 	if err != nil {
@@ -185,7 +208,11 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 		e.name = string(name)
 		cursor += 46 + nameSize + extraSize
 		if e.flags&0x2041 != 0 {
-			return nil, fail("ENCRYPTED_ARCHIVE")
+			if !v.formats || e.flags&0x2040 != 0 || (e.method != 0 && e.method != 8) {
+				return nil, fail("ENCRYPTED_ARCHIVE")
+			}
+			// Account for the ciphertext interval without opening it or authorizing release.
+			e.encrypted = true
 		}
 		mask := uint16(0x0808)
 		if e.method == 8 {
@@ -193,10 +220,13 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 		} else if e.method != 0 {
 			return nil, fail("ARCHIVE_PROFILE_UNSUPPORTED")
 		}
+		if e.encrypted {
+			mask |= 1
+		}
 		if e.flags & ^mask != 0 {
 			return nil, fail("ARCHIVE_PROFILE_UNSUPPORTED")
 		}
-		if e.needed != 20 && (e.method != 0 || e.flags&8 != 0 || e.needed != 10) {
+		if e.needed != 20 && (e.method != 0 || e.flags&8 != 0 && !e.encrypted || e.needed != 10) {
 			return nil, fail("ARCHIVE_PROFILE_UNSUPPORTED")
 		}
 		if e.flags&0x800 == 0 {
@@ -236,7 +266,9 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 		}
 		e.end = e.data + int64(e.compressed)
 		if e.flags&8 != 0 {
-			if u32(local[14:]) != 0 || u32(local[18:]) != 0 || u32(local[22:]) != 0 {
+			// Info-ZIP can repeat the final sizes in encrypted entries with a descriptor.
+			repeated := e.encrypted && u32(local[14:]) == e.crc && u32(local[18:]) == e.compressed && u32(local[22:]) == e.uncompressed
+			if !repeated && (u32(local[14:]) != 0 || u32(local[18:]) != 0 || u32(local[22:]) != 0) {
 				return nil, fail("ARCHIVE_CORRUPT")
 			}
 			// An unsigned descriptor is outside this profile, including when only 12 bytes remain.
@@ -259,7 +291,11 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 			return nil, fail("ARCHIVE_CORRUPT")
 		}
 		if err := e.kind(); err != nil {
-			return nil, err
+			// Some ZIP writers supply Unix permission bits without a file type.
+			if !v.formats || e.creator>>8 != 3 || e.attrs & ^uint32(0777<<16) != 0 || strings.HasSuffix(e.name, "/") {
+				return nil, err
+			}
+			e.missingType = true
 		}
 		if err := e.path(); err != nil {
 			if err.Error() == "UNSAFE_ARCHIVE_PATH" {
@@ -404,53 +440,12 @@ func tree(entries []entry) string {
 	return ""
 }
 
-type boundedReader struct {
-	r        *io.SectionReader
-	consumed int64
-}
-
-func (r *boundedReader) Read(p []byte) (int, error) {
-	n, err := r.r.Read(p)
-	r.consumed += int64(n)
-	return n, err
-}
-func (r *boundedReader) ReadByte() (byte, error) {
-	var p [1]byte
-	n, err := r.Read(p[:])
-	if n == 1 {
-		return p[0], nil
-	}
-	return 0, err
-}
-
-type budgetWriter struct {
-	v                 *inspector
-	output            io.Writer
-	count, compressed int64
-}
-
-func (w *budgetWriter) Write(p []byte) (int, error) {
-	n := int64(len(p))
-	if n > FileLimit-w.count || n > TotalLimit-w.v.result.ExtractedBytes || w.count+n > w.compressed*100 {
-		return 0, fail("LIMIT_EXCEEDED")
-	}
-	written, err := w.output.Write(p)
-	w.count += int64(written)
-	w.v.result.ExtractedBytes += int64(written)
-	return written, err
-}
-
-func (v *inspector) extract(r io.ReaderAt, e *entry) error {
+// Match a ZIP member's compressed length, size and CRC before registering it.
+func (v *inspector) extract(r io.ReaderAt, e *entry, parent string) error {
 	if int64(e.uncompressed) > FileLimit {
 		return fail("LIMIT_EXCEEDED")
 	}
-	stored := v.id() + ".data"
-	f, err := v.work.OpenFile(stored, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	bounded := &boundedReader{r: io.NewSectionReader(r, e.data, int64(e.compressed))}
+	bounded := archiveInput(r, e.data, int64(e.compressed))
 	var input io.Reader = bounded
 	var decoder io.ReadCloser
 	if e.method == 8 {
@@ -458,24 +453,14 @@ func (v *inspector) extract(r io.ReaderAt, e *entry) error {
 		defer decoder.Close()
 		input = decoder
 	}
-	checksum := crc32.NewIEEE()
-	writer := &budgetWriter{v: v, output: io.MultiWriter(f, checksum), compressed: int64(e.compressed)}
-	if _, err = copyContext(v.ctx, writer, input); err != nil {
-		if _, ok := err.(flate.CorruptInputError); ok || err == io.ErrUnexpectedEOF {
-			return fail("ARCHIVE_CORRUPT")
-		}
+	// Use the declared compressed size as the expansion limit baseline.
+	index, err := v.storeMember(parent, input, func() int64 { return int64(e.compressed) }, func(n int64, crc uint32) bool {
+		// Require exact compressed and uncompressed lengths and a matching CRC.
+		return bounded.consumed == int64(e.compressed) && n == int64(e.uncompressed) && crc == e.crc
+	})
+	if err != nil {
 		return err
 	}
-	if bounded.consumed != int64(e.compressed) || writer.count != int64(e.uncompressed) || checksum.Sum32() != e.crc {
-		return fail("ARCHIVE_CORRUPT")
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	e.stored = stored
-	v.result.ExtractedFileCount++
+	e.index, e.stored = index, v.result.Manifest[index].Path
 	return nil
 }

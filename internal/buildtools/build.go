@@ -43,6 +43,7 @@ type BuildOptions struct {
 	ParentRegistration     string
 	GuestFixtures          bool
 	Inspector              bool
+	Worker                 bool
 	Antivirus              bool
 	CheckInputs            bool
 }
