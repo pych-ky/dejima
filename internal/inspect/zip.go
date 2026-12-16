@@ -128,9 +128,7 @@ func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, met
 				return err
 			}
 			// An unrecognized member must not hide later nested archives.
-			if incomplete == nil || incomplete == fail("UNSUPPORTED_FORMAT") {
-				incomplete = err
-			}
+			incomplete = preferFormatError(incomplete, err)
 		}
 	}
 	if incomplete != nil {
