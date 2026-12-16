@@ -76,7 +76,7 @@
             <button id="clear-file" class="quiet" type="button" aria-label="選択を解除" hidden>×</button>
           </div>
           <div class="options">
-            <label>期待する形式<select id="file-type"><option value="">指定なし</option><option value="txt">TXT</option><option value="zip">ZIP</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
+            <label>期待する形式<select id="file-type"><option value="">指定なし</option><option value="txt">TXT</option><option value="json">JSON</option><option value="zip">ZIP</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="pdf">PDF</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
             <label>SHA-256 <span>任意</span><input id="file-hash" type="text" pattern="[0-9a-fA-F]{64}" title="16進数で64文字入力してください" placeholder="照合する値を入力" autocomplete="off" spellcheck="false" aria-label="ファイルの期待SHA-256"></label>
             <button id="file-submit" type="submit" disabled>検査を依頼</button>
           </div>
@@ -88,7 +88,7 @@
             <span class="hint">HTTPSのみ · 最大 250 MiB · ログインが必要なページは対象外です。</span>
           </div>
           <div class="options">
-            <label>期待する形式<select id="url-type" required><option value="zip">ZIP</option><option value="txt">TXT</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
+            <label>期待する形式<select id="url-type"><option value="">形式の指定なし（取り出し不可）</option><option value="zip">ZIP</option><option value="txt">TXT</option><option value="json">JSON</option><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="pdf">PDF</option><option value="docx">DOCX</option><option value="xlsx">XLSX</option></select></label>
             <label>SHA-256 <span>任意</span><input id="url-hash" type="text" pattern="[0-9a-fA-F]{64}" title="16進数で64文字入力してください" placeholder="照合する値を入力" autocomplete="off" spellcheck="false" aria-label="URLの期待SHA-256"></label>
             <button id="url-submit" type="submit">検査を依頼</button>
           </div>

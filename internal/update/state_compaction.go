@@ -43,11 +43,15 @@ type StateCompaction struct {
 	JournalLimitBytes   int64  `json:"journal_limit_bytes"`
 	ContentSHA256       string `json:"content_sha256"`
 	MainFileWithinLimit bool   `json:"main_file_within_limit"`
+	SnapshotsConverted  int64  `json:"snapshots_converted,omitempty"`
 }
+
+// SnapshotDeduplicator verifies the broker's per-attempt evidence before the offline transaction can commit.
+type SnapshotDeduplicator func(context.Context, *sql.Tx) (int64, error)
 
 // CompactState runs VACUUM in place on a stopped state.sqlite under broker.lock. It sets SQLite's process-wide heap
 // limit, so only the offline state-compact command calls it.
-func CompactState(directory string) (StateCompaction, error) {
+func CompactState(directory string, deduplicate SnapshotDeduplicator) (StateCompaction, error) {
 	result := StateCompaction{Schema: 1}
 	dir, err := replacementDirectory(directory)
 	if err != nil {
@@ -100,6 +104,7 @@ func CompactState(directory string) (StateCompaction, error) {
 	q.Set("mode", "rw")
 	q.Set("_busy_timeout", "0")
 	q.Set("_txlock", "exclusive")
+	q.Set("_foreign_keys", "on")
 	// The driver reads the schema while opening, so exclusive locking must already apply to take SQLite's EXCLUSIVE lock
 	// on that first read; set later, the first read opens the WAL in normal mode.
 	q.Set("_locking_mode", "EXCLUSIVE")
@@ -141,7 +146,7 @@ func CompactState(directory string) (StateCompaction, error) {
 	if err = conn.QueryRowContext(ctx, "PRAGMA locking_mode").Scan(&lockingMode); err != nil || lockingMode != "exclusive" {
 		return result, Error("STATE_SETTINGS_FAILED")
 	}
-	for setting, want := range map[string]int64{"busy_timeout": 0, "fullfsync": 1, "synchronous": 3, "temp_store": 2, "cache_spill": 0,
+	for setting, want := range map[string]int64{"busy_timeout": 0, "foreign_keys": 1, "fullfsync": 1, "synchronous": 3, "temp_store": 2, "cache_spill": 0,
 		"hard_heap_limit": compactionHeap, "max_page_count": compactionPages, "page_size": 4096} {
 		var got int64
 		if err = conn.QueryRowContext(ctx, "PRAGMA "+setting).Scan(&got); err != nil || got != want {
@@ -171,13 +176,11 @@ func CompactState(directory string) (StateCompaction, error) {
 		return result, Error("UNSAFE_JOURNAL_FILE")
 	}
 	result.OldBytes = main.Size
-	if main.Size <= compactionLimit && !journal {
+	if main.Size <= compactionLimit && !journal && deduplicate == nil {
 		return result, Error("COMPACTION_NOT_NEEDED")
 	}
-	// The rollback journal holds one sector-sized header and one 4104-byte record per overwritten original page.
-	result.JournalLimitBytes = 4096 + result.OldPages*(4096+8)
-	if result.JournalLimitBytes > compactionJournal {
-		return result, Error("STATE_COMPACTION_JOURNAL_BUDGET_EXCEEDED")
+	if err = result.boundJournal(); err != nil {
+		return result, err
 	}
 	if err = runtimeCapacity(directory, result.JournalLimitBytes); err != nil {
 		return result, err
@@ -186,7 +189,60 @@ func CompactState(directory string) (StateCompaction, error) {
 	if err = conn.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil || mode != "delete" {
 		return result, Error("STATE_IN_USE")
 	}
-	stopped, err := compactionVacuum(ctx, conn, directory, result.JournalLimitBytes)
+	if deduplicate != nil {
+		// Conversion and VACUUM use separate rollback journals. Recheck the budget and digest after conversion.
+		var converted StateCompaction
+		// Convert and verify the snapshots in one transaction.
+		stopped, err := compactionRun(ctx, directory, result.JournalLimitBytes, func(ctx context.Context) error {
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			result.SnapshotsConverted, err = deduplicate(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if result.SnapshotsConverted == 0 {
+				converted = result
+				return tx.Rollback()
+			}
+			before, err = compactionCheck(tx, &converted)
+			if err != nil {
+				return err
+			}
+			if err = converted.boundJournal(); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+		if stopped {
+			return result, Error("STATE_COMPACTION_STOPPED")
+		}
+		if err != nil {
+			var code Error
+			if errors.As(err, &code) {
+				return result, code
+			}
+			return result, Error("STATE_SNAPSHOT_CONVERSION_FAILED")
+		}
+		result.ContentSHA256 = before
+		if result.SnapshotsConverted == 0 && result.OldFreelistPages == 0 && main.Size <= compactionLimit && !journal {
+			result.Outcome = "UNCHANGED"
+			result.MainFileWithinLimit = true
+			result.NewPages, result.NewBytes = result.OldPages, result.OldBytes
+			return result, closeState()
+		}
+		result.JournalLimitBytes = converted.JournalLimitBytes
+		if err = runtimeCapacity(directory, result.JournalLimitBytes); err != nil {
+			return result, err
+		}
+	}
+	// Reclaim free pages under the current journal budget.
+	stopped, err := compactionRun(ctx, directory, result.JournalLimitBytes, func(ctx context.Context) error {
+		_, err := conn.ExecContext(ctx, "VACUUM")
+		return err
+	})
 	free, verifyErr := compactionVerify(ctx, conn, before, &result)
 	if err != nil {
 		if verifyErr != nil {
@@ -217,6 +273,15 @@ func CompactState(directory string) (StateCompaction, error) {
 		result.Outcome = "COMPACTED_RESOURCE_STOP_UNCONFIRMED"
 	}
 	return result, nil
+}
+
+// The rollback journal holds one sector-sized header and one 4104-byte record per overwritten original page.
+func (s *StateCompaction) boundJournal() error {
+	s.JournalLimitBytes = 4096 + s.OldPages*(4096+8)
+	if s.JournalLimitBytes > compactionJournal {
+		return Error("STATE_COMPACTION_JOURNAL_BUDGET_EXCEEDED")
+	}
+	return nil
 }
 
 // compactionCheck refuses work-in-progress, rowid-renumbering schemas and damaged state, then digests the content.
@@ -276,10 +341,9 @@ func compactionIntegrity(tx *sql.Tx) error {
 	return nil
 }
 
-// compactionVacuum checks free space every second and cancels VACUUM when the journal reservation no longer fits or
-// cannot be measured; the cancellation takes effect only before the final copy-back.
-func compactionVacuum(ctx context.Context, conn *sql.Conn, directory string, limit int64) (bool, error) {
-	vacuumCtx, cancel := context.WithCancel(ctx)
+// compactionRun cancels the operation when its journal reservation no longer fits or cannot be measured.
+func compactionRun(ctx context.Context, directory string, limit int64, run func(context.Context) error) (bool, error) {
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
 	stopped := make(chan bool, 1)
@@ -307,10 +371,10 @@ func compactionVacuum(ctx context.Context, conn *sql.Conn, directory string, lim
 			}
 		}
 	}()
-	// SQLite clears an earlier interrupt when a statement starts, so a stop already requested skips VACUUM itself.
-	err := vacuumCtx.Err()
+	// SQLite clears an earlier interrupt when a statement starts, so skip work after a stop request.
+	err := runCtx.Err()
 	if err == nil {
-		_, err = conn.ExecContext(vacuumCtx, "VACUUM")
+		err = run(runCtx)
 	}
 	close(done)
 	return <-stopped, err

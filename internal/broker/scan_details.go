@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 
 	"filegate.local/filegate/internal/av"
 )
@@ -15,7 +16,23 @@ type ScanDetails struct {
 	FormatCompletedCount *int          `json:"format_completed_count"`
 	AVInputCount         int           `json:"av_input_count"`
 	AVNormalResultCount  int           `json:"av_normal_result_count"`
+	Scope                *ScanScope    `json:"scope,omitempty"`
 	Versions             *ScanVersions `json:"versions,omitempty"`
+}
+
+// ScanScope counts only verified file results, excluding empty directories and scanner errors.
+type ScanScope struct {
+	Format                  string `json:"format"`
+	StructureComplete       bool   `json:"structure_complete"`
+	ExtractedFiles          int    `json:"extracted_files"`
+	CheckedFiles            int    `json:"checked_files"`
+	UnreadEntries           int    `json:"unread_entries"`
+	OriginalResult          string `json:"original_result"`
+	PDFBookmarksRecounted   bool   `json:"pdf_bookmarks_recounted,omitempty"`
+	PDFBookmarksForwardOnly bool   `json:"pdf_bookmarks_forward_only,omitempty"`
+	PDFLegacyTabs           bool   `json:"pdf_legacy_tabs,omitempty"`
+	PDFImageSizeVerified    bool   `json:"pdf_image_size_verified,omitempty"`
+	PDFJavaScriptAction     bool   `json:"pdf_javascript_action,omitempty"`
 }
 
 type ScanVersions struct {
@@ -40,6 +57,28 @@ func scanDetailsForReport(ctx context.Context, q queryer, run *scanRun, report s
 	r := report.Result
 	details := &ScanDetails{ManifestComplete: report.ManifestComplete, AVInputCount: r.RequiredAVInputCount,
 		AVNormalResultCount: report.avValidation.NormalResultCount}
+	if len(r.Manifest) > 0 {
+		original := r.Manifest[0]
+		scope := &ScanScope{Format: original.Format, StructureComplete: r.StructureChecksComplete,
+			ExtractedFiles: r.ExtractedFileCount, UnreadEntries: r.ArchiveEntryCount + 1 - len(r.Manifest), OriginalResult: "inconclusive",
+			PDFBookmarksRecounted:   slices.Contains(r.Checks, "pdf-bookmarks-recounted"),
+			PDFBookmarksForwardOnly: slices.Contains(r.Checks, "pdf-bookmarks-forward-only"),
+			PDFLegacyTabs:           slices.Contains(r.Checks, "pdf-legacy-tabs"),
+			PDFImageSizeVerified:    slices.Contains(r.Checks, "pdf-image-size-verified"),
+			PDFJavaScriptAction:     slices.Contains(r.Checks, "pdf-javascript-action")}
+		for _, object := range report.AV.Objects {
+			if !report.AV.BindingVerified || !object.InputVerified || !object.NormalResultPresent ||
+				(object.Status != "detected" && report.AV.ProcessStatus != "completed") {
+				continue
+			}
+			if object.ObjectID == original.ID {
+				scope.OriginalResult = object.Status
+			} else if object.Status == "clean" || object.Status == "detected" {
+				scope.CheckedFiles++
+			}
+		}
+		details.Scope = scope
+	}
 	if report.ManifestComplete && r.StructureStatus == "ACCEPT_FORMAT_STRUCTURE" && r.StructureChecksComplete && r.FormatChecksComplete {
 		count := len(r.Manifest)
 		details.FormatTargetCount, details.FormatCompletedCount = &count, &count
@@ -47,8 +86,7 @@ func scanDetailsForReport(ctx context.Context, q queryer, run *scanRun, report s
 	if run.definition == nil {
 		return details, nil
 	}
-	var body []byte
-	err := q.QueryRowContext(ctx, "SELECT data FROM scan_release_snapshots WHERE attempt_id=?", run.job.AttemptID).Scan(&body)
+	row, err := loadScanRelease(ctx, q, run.job.AttemptID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return details, nil
 	}
@@ -56,7 +94,7 @@ func scanDetailsForReport(ctx context.Context, q queryer, run *scanRun, report s
 		return nil, storageError()
 	}
 	// Versions are historical metadata of this attempt, so they are shown for every readable schema without requiring currentness.
-	snapshot, ok := decodeScanRelease(body, run.job.AttemptID)
+	snapshot, ok := row.decode(run.job.AttemptID)
 	if !ok || run.job.InputReceipt == nil || snapshot.Object != *run.job.InputReceipt || snapshot.Policy != report.PolicyDigest {
 		return details, nil
 	}

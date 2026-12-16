@@ -2,7 +2,10 @@
 package verification
 
 import (
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +25,80 @@ func init() {
 	Register("product-av-vm", runProductAVVM)
 }
 
+// Build a single-page PDF with an optional embedded JSON file.
+func vmPDF(attachment []byte) []byte {
+	objects := []string{
+		"<</Type/Catalog/Pages 2 0 R>>",
+		"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+		"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<<>>/Contents 4 0 R>>",
+		"<</Length 3>>\nstream\nq Q\nendstream",
+	}
+	if attachment != nil {
+		objects[0] = "<</Type/Catalog/Pages 2 0 R/Names<</EmbeddedFiles<</Names[(note.json) 5 0 R]>>>>>>"
+		objects = append(objects, "<</Type/Filespec/F(note.json)/EF<</F 6 0 R>>>>",
+			fmt.Sprintf("<</Type/EmbeddedFile/Length %d>>\nstream\n%s\nendstream", len(attachment), attachment))
+	}
+	return vmPDFBytes("1.7", objects)
+}
+
+// Exercise bookmark counts, tab order and a highly compressed image in one PDF.
+func vmOutlinePDF(pageExtra string) []byte {
+	var image bytes.Buffer
+	writer := zlib.NewWriter(&image)
+	_, err := writer.Write(make([]byte, 256*256))
+	Must(err)
+	Must(writer.Close())
+	content := "q 64 0 0 64 10 10 cm /Sample Do Q BT /F1 12 Tf 10 140 Td (JavaScript: const sum = 2 + 3;) Tj ET"
+	return vmPDFBytes("1.4", []string{
+		"<</Type/Catalog/Pages 2 0 R/Outlines 5 0 R>>",
+		"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+		"<</Type/Page/Parent 2 0 R/MediaBox[0 0 240 200]/Resources<</Font<</F1 8 0 R>>/XObject<</Sample 9 0 R>>>>/Contents 4 0 R/Tabs/S " + pageExtra + ">>",
+		fmt.Sprintf("<</Length %d>>\nstream\n%s\nendstream", len(content), content),
+		"<</Type/Outlines/First 6 0 R/Last 6 0 R>>",
+		"<</Title(Chapter)/Parent 5 0 R/First 7 0 R/Last 7 0 R>>",
+		"<</Title(Example)/Parent 6 0 R/Dest[3 0 R /Fit]>>",
+		"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+		fmt.Sprintf("<</Type/XObject/Subtype/Image/ColorSpace/DeviceGray/Width 256/Height 256/BitsPerComponent 8/Filter/FlateDecode/Length %d>>\nstream\n%s\nendstream", image.Len(), image.Bytes()),
+	})
+}
+
+// Write the cross-reference table from the actual offsets of the fixture objects.
+func vmPDFBytes(version string, objects []string) []byte {
+	var pdf, offsets bytes.Buffer
+	pdf.WriteString("%PDF-" + version + "\n")
+	for i, object := range objects {
+		fmt.Fprintf(&offsets, "%010d 00000 n \n", pdf.Len())
+		fmt.Fprintf(&pdf, "%d 0 obj\n%s\nendobj\n", i+1, object)
+	}
+	size, start := len(objects)+1, pdf.Len()
+	fmt.Fprintf(&pdf, "xref\n0 %d\n0000000000 65535 f \n%strailer\n<</Root 1 0 R/Size %d>>\nstartxref\n%d\n%%%%EOF\n", size, offsets.Bytes(), size, start)
+	return pdf.Bytes()
+}
+
+// Combine supported formats to check nested inspection in a single job.
+func vmMixedZIP(root string, pdf, document []byte) []byte {
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, item := range []struct {
+		name string
+		body []byte
+	}{
+		{"plain.pdf", pdf},
+		{"data.json", document},
+		{"word.docx", Read(filepath.Join(root, "inputs", "ooxml_docx_plain.bin"))},
+		{"picture.png", Read(filepath.Join(root, "inputs", "image_png_color_2_depth_8.bin"))},
+	} {
+		header := &zip.FileHeader{Name: item.name, Method: zip.Store}
+		header.SetMode(0600)
+		target, err := w.CreateHeader(header)
+		Must(err)
+		_, err = target.Write(item.body)
+		Must(err)
+	}
+	Must(w.Close())
+	return buf.Bytes()
+}
+
 // runVM checks the selected VM cases using the verified runtime.
 func runVM(h *Harness) {
 	s := newVMSuite(h)
@@ -30,6 +107,25 @@ func runVM(h *Harness) {
 	root := vmCorpus(h)
 	text := vmCorpusCases(h, root, "text_cases", []string{"ascii"})[0]
 	archive := vmCorpusCases(h, root, "cases", []string{"parent_path"})[0]
+	document, binary := []byte("{\"count\":5}\n"), []byte{0, 0xff, 0x80, 1}
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := writer.Write(document)
+	Must(err)
+	Must(writer.Close())
+	Write(filepath.Join(h.InputDirectory, "data.json"), document)
+	Write(filepath.Join(h.InputDirectory, "document.png"), document)
+	invalid := []byte(`{"count":1,"count":2}`)
+	Write(filepath.Join(h.InputDirectory, "invalid.json"), invalid)
+	Write(filepath.Join(h.InputDirectory, "data.bin.png"), binary)
+	Write(filepath.Join(h.InputDirectory, "data.unknown"), compressed.Bytes())
+	pdf, attached := vmPDF(nil), vmPDF(document)
+	Write(filepath.Join(h.InputDirectory, "plain.pdf"), pdf)
+	Write(filepath.Join(h.InputDirectory, "attached.pdf"), attached)
+	broken := vmOutlinePDF("/Annots[5 0 R]")
+	Write(filepath.Join(h.InputDirectory, "broken.pdf"), broken)
+	mixed := vmMixedZIP(root, vmOutlinePDF(""), document)
+	Write(filepath.Join(h.InputDirectory, "mixed.zip"), mixed)
 	h.Check("existing_fixture_expectations", Str(text, "expected", "text_validation") == "ACCEPT_TXT_STRUCTURE" && Str(archive, "expected", "zip_validation") == "BLOCK" && Str(archive, "expected", "reason") == "UNSAFE_ARCHIVE_PATH")
 	h.Check("gates_closed", GatesClosed(s.start()))
 	var blocked Object
@@ -38,13 +134,54 @@ func runVM(h *Harness) {
 		name, verdict string
 		code          int
 		input         Object
-	}{{"normal-txt", "HOLD", 10, text}, {"unsafe-zip", "BLOCK", 20, archive}} {
+	}{{"normal-txt", "HOLD", 10, text}, {"unsafe-zip", "BLOCK", 20, archive},
+		{"json", "HOLD", 10, vmEntryInput("data.json", "", document)},
+		{"renamed-json", "HOLD", 10, vmEntryInput("document.png", "", document)},
+		{"invalid-json", "HOLD", 10, vmEntryInput("invalid.json", "", invalid)},
+		{"pdf", "HOLD", 10, vmEntryInput("plain.pdf", "", pdf)},
+		{"attached-pdf", "HOLD", 10, vmEntryInput("attached.pdf", "", attached)},
+		{"broken-pdf", "HOLD", 10, vmEntryInput("broken.pdf", "", broken)},
+		{"mixed-zip", "HOLD", 10, vmEntryInput("mixed.zip", "", mixed)},
+		{"unknown-binary", "HOLD", 10, vmEntryInput("data.bin.png", "", binary)},
+		{"scan-only-gzip", "HOLD", 10, vmEntryInput("data.unknown", "", compressed.Bytes())}} {
 		fmt.Println(string(Encoded(Object{"event": "STARTING_CASE", "case": test.name})))
 		receipt, directory := s.submit(test.input, test.name)
 		code, job := vmWaitCLI(h, Str(receipt, "job_id"))
 		h.Check(test.name+"_terminal", code == test.code && Str(job, "phase") == "FINISHED" && Str(job, "verdict") == test.verdict)
 		vmAssertRunnerExit(h, job)
 		db := s.persist(test.name, receipt, job, directory, true)
+		manifest := List(ReadJSON(filepath.Join(directory, "output/report.json")), "result", "manifest")
+		h.Check(test.name+"_original_required_for_av", len(manifest) > 0 && Bool(manifest[0], "av_required") && Str(manifest[0], "sha256") == Str(test.input, "sha256") && Int(manifest[0], "byte_size") == Int(test.input, "bytes"))
+		scope := Map(job, "scan_details", "scope")
+		switch test.name {
+		case "json", "renamed-json":
+			h.Check(test.name+"_structure_verified", Str(scope, "format") == "json" && Bool(scope, "structure_complete") &&
+				Contains(Get(ReadJSON(filepath.Join(directory, "output/report.json")), "result", "completed_checks"), "json-structure"))
+			if test.name == "renamed-json" {
+				h.Check("renamed_json_extension_mismatch", Contains(Get(job, "reason_codes"), "UNSUPPORTED_FORMAT"))
+			}
+		case "invalid-json":
+			h.Check("duplicate_json_key_rejected", !Bool(scope, "structure_complete") && Contains(Get(job, "reason_codes"), "INVALID_JSON"))
+		case "pdf":
+			checks := Get(ReadJSON(filepath.Join(directory, "output/report.json")), "result", "completed_checks")
+			h.Check("pdf_structure_verified", Str(scope, "format") == "pdf" && Bool(scope, "structure_complete") &&
+				Contains(checks, "pdf-structure") && Contains(checks, "pdf-passive"))
+		case "attached-pdf":
+			h.Check("pdf_attachment_required_for_av", Str(scope, "format") == "pdf" && Contains(Get(job, "reason_codes"), "PDF_ATTACHMENTS") &&
+				len(manifest) == 2 && Bool(manifest[1], "av_required") && Str(manifest[1], "sha256") == Digest(document) && Int(job, "coverage", "required_av_input_count") == 2)
+		case "broken-pdf":
+			h.Check("invalid_annotation_still_rejected", !Bool(scope, "structure_complete") && Contains(Get(job, "reason_codes"), "PDF_STRUCTURE_UNVERIFIED"))
+		case "mixed-zip":
+			checks := Get(ReadJSON(filepath.Join(directory, "output/report.json")), "result", "completed_checks")
+			h.Check("pdf_display_settings_verified", Bool(scope, "pdf_bookmarks_recounted") && Bool(scope, "pdf_legacy_tabs") && Bool(scope, "pdf_image_size_verified"))
+			h.Check("mixed_format_checks_received", Bool(scope, "structure_complete") && len(manifest) == 8 &&
+				Contains(checks, "pdf-passive") && Contains(checks, "json-structure") && Contains(checks, "ooxml-profile") && Contains(checks, "image-decode"))
+		case "unknown-binary":
+			h.Check("binary_format_incomplete", Str(scope, "format") == "unknown" && Get(scope, "structure_complete") == false && Contains(Get(job, "reason_codes"), "UNSUPPORTED_FORMAT"))
+		case "scan-only-gzip":
+			h.Check("gzip_member_required_for_av", Str(scope, "format") == "gzip" && Contains(Get(job, "reason_codes"), "SCAN_ONLY_FORMAT") &&
+				len(manifest) == 2 && Str(manifest[1], "sha256") == Digest(document) && Bool(manifest[1], "av_required") && Int(job, "coverage", "required_av_input_count") == 2)
+		}
 		if test.verdict == "BLOCK" {
 			blocked = job
 			blockedDB = db
@@ -138,6 +275,7 @@ func runVMDocuments(h *Harness) {
 // runVMURL verifies URL intake using a local VM test network fixture.
 func runVMURL(h *Harness) {
 	info, stopNetwork := StartNetworkFixture(h)
+	expectedCounts := Object{"/ok": 2, "/hash": 1, "/broken": 1, "/status": 1}
 	// Stop the local network fixture and check its request counts.
 	defer func() {
 		if failure := recover(); failure != nil {
@@ -145,7 +283,7 @@ func runVMURL(h *Harness) {
 			defer func() { panic(failure) }()
 		}
 		stopNetwork()
-		h.Check("url_fixture_exact_counts", Equal(h.Record["tls_fixture_counts"], Object{"/ok": 1, "/hash": 1, "/broken": 1, "/status": 1}))
+		h.Check("url_fixture_exact_counts", Equal(h.Record["tls_fixture_counts"], expectedCounts))
 	}()
 	binary := filepath.Join(h.Out, "filegate-url")
 	source := filepath.Join(h.Root, "internal/acquire/network.go")
@@ -206,13 +344,23 @@ func runVMURL(h *Harness) {
 	}
 	code, replay = submit("ok", Str(info, "sha256"))
 	h.Check("url_replay_survives_restart", code == 0 && Bool(replay, "replayed") && Get(replay, "job_id") == Get(first, "job_id") && Equal(Get(replay, "input_receipt"), receipt) && Str(replay, "job", "verdict") == "HOLD")
+	code, unspecified := h.CLIInput([]byte("https://example.com/ok\n"), "submit", "url", "--url-stdin", "--idempotency-key", "url-no-type")
+	h.Check("url_no_type_receipt", code == 0 && Str(unspecified, "job_id") != "")
+	code, job = vmWaitCLI(h, Str(unspecified, "job_id"))
+	h.Check("url_no_type_scan_only", code == 10 && Str(job, "input_receipt", "sha256") == Str(info, "sha256") && Get(job, "release", "eligible") == false)
+	if suite != nil {
+		directory := filepath.Join(h.Data, "runtime", Str(job, "attempt_id"))
+		suite.directories = append(suite.directories, directory)
+		h.Check("url_no_type_original_required_for_av", Contains(Get(job, "reason_codes"), "EXPECTED_TYPE_REQUIRED") &&
+			Bool(job, "scan_details", "scope", "structure_complete") && Int(job, "coverage", "required_av_input_count") == 1)
+	}
 	h.Stop(false)
 	leaked := bytes.Contains(Read(filepath.Join(h.Data, "state.sqlite")), []byte("PRIVATE_URL_QUERY_MARKER"))
 	for _, body := range append(h.Logs, h.Responses...) {
 		leaked = leaked || bytes.Contains(body, []byte("PRIVATE_URL_QUERY_MARKER"))
 	}
 	h.Check("url_query_not_persisted_or_logged", !leaked)
-	h.Record["expected_fixture_counts"] = Object{"/ok": 1, "/hash": 1, "/broken": 1, "/status": 1}
+	h.Record["expected_fixture_counts"] = expectedCounts
 }
 
 // runProductAVVM verifies the product AV path with its recorded VM build.

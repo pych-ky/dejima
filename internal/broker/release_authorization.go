@@ -34,9 +34,8 @@ func decodeScanRelease(body []byte, attempt string) (scanReleaseSnapshot, bool) 
 
 // readScanRelease loads the stored scan authorization snapshot for an attempt.
 func (b *Broker) readScanRelease(attempt string) (scanReleaseSnapshot, error) {
-	var body []byte
-	err := b.db.QueryRow("SELECT data FROM scan_release_snapshots WHERE attempt_id=?", attempt).Scan(&body)
-	snapshot, ok := decodeScanRelease(body, attempt)
+	row, err := loadScanRelease(context.Background(), b.db, attempt)
+	snapshot, ok := row.decode(attempt)
 	if err != nil || !ok {
 		return snapshot, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 	}

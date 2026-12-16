@@ -343,7 +343,11 @@ func runVMCapacity(h *Harness) {
 			if name != "file-over" {
 				bytesValid = Int(result, "extracted_bytes") >= 1000<<20 && Int(result, "extracted_bytes") <= 1<<30
 			}
-			h.Check(name+"_bounded_incomplete_counts", Int(result, "extracted_file_count") == complete && Int(result, "required_av_input_count") == 1 && len(manifest) == 1 && bytesValid)
+			h.Check(name+"_bounded_incomplete_counts", Int(result, "extracted_file_count") == complete && Int(result, "required_av_input_count") == complete+1 && int64(len(manifest)) == complete+1 && bytesValid)
+			for i, item := range manifest[1:] {
+				h.Check(fmt.Sprintf("%s_verified_member_%d", name, i), Bool(item, "av_required") && Str(item, "parent_id") == Str(manifest[0], "object_id") &&
+					Str(item, "sha256") == Str(members[i], "sha256") && Int(item, "byte_size") == Int(members[i], "uncompressed_bytes"))
+			}
 		} else {
 			expected, observed := map[string]int{}, map[string]int{}
 			var total int64

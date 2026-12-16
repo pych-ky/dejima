@@ -60,7 +60,7 @@ type deliveryPlan struct {
 
 var deliveryDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var deliveryJobID = regexp.MustCompile(`^job_[0-9a-f]{32}$`)
-var deliveryTables = []string{"jobs", "attempts", "objects", "intakes", "reservations", "runtime_runs", "runtime_finalizations", "scan_definition_snapshots", "scan_release_snapshots", "scan_queue", "resource_pins", "releases", "release_publication_attempts", "release_authorizations", "release_destinations", "release_reservations", "release_tombstones", "update_attempts", "update_adoptions", "update_runtime", "update_waiters", "update_definition_caches", "update_retention"}
+var deliveryTables = []string{"jobs", "attempts", "objects", "intakes", "reservations", "runtime_runs", "runtime_finalizations", "scan_definition_snapshots", "scan_release_snapshots", "scan_release_bindings", "scan_release_environments", "scan_queue", "resource_pins", "releases", "release_publication_attempts", "release_authorizations", "release_destinations", "release_reservations", "release_tombstones", "update_attempts", "update_adoptions", "update_runtime", "update_waiters", "update_definition_caches", "update_retention"}
 var deliveryProtectedTables = []string{"update_attempts", "update_adoptions", "update_runtime", "update_waiters", "update_definition_caches", "update_retention"}
 
 // init registers the current delivery suite.
@@ -164,7 +164,12 @@ func deliveryBinary(h *Harness, label string, ref deliveryRef, entry string) {
 func deliveryRowSnapshot(h *Harness) Object {
 	result := Object{}
 	for _, table := range deliveryTables {
-		rows := h.Query("SELECT * FROM " + table + " ORDER BY rowid")
+		var rows [][]any
+		// Older installations have only inline scan snapshots.
+		if (table != "scan_release_bindings" && table != "scan_release_environments") ||
+			len(h.Query("SELECT name FROM sqlite_schema WHERE type='table' AND name=?", table)) != 0 {
+			rows = h.Query("SELECT * FROM " + table + " ORDER BY rowid")
+		}
 		groups := Object{}
 		for _, row := range rows {
 			if len(row) == 0 {
@@ -507,7 +512,15 @@ func deliveryScanProof(h *Harness, plan deliveryPlan, job, definition Object) Ob
 func deliveryCheckDelta(h *Harness, before, after Object, phase, job, attempt, release, destination string) {
 	allowed := map[string]string{}
 	if phase == "rescan" {
-		allowed = map[string]string{"jobs": job, "attempts": attempt, "runtime_runs": attempt, "runtime_finalizations": attempt, "scan_definition_snapshots": attempt, "scan_release_snapshots": attempt}
+		allowed = map[string]string{"jobs": job, "attempts": attempt, "runtime_runs": attempt, "runtime_finalizations": attempt, "scan_definition_snapshots": attempt, "scan_release_snapshots": attempt, "scan_release_bindings": attempt}
+		rows := h.Query("SELECT b.environment_sha256,e.data FROM scan_release_bindings b JOIN scan_release_environments e ON e.sha256=b.environment_sha256 WHERE b.attempt_id=?", attempt)
+		h.Check("scan_environment_bound", len(rows) == 1)
+		body, ok := rows[0][1].([]byte)
+		key := Digest(body)
+		h.Check("scan_environment_digest", ok && key == rows[0][0])
+		if Get(before, "scan_release_environments", "rows", key) == nil {
+			allowed["scan_release_environments"] = key
+		}
 	}
 	if phase == "release" {
 		allowed = map[string]string{"releases": release, "release_publication_attempts": release, "release_authorizations": release, "release_destinations": destination}

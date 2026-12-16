@@ -247,6 +247,21 @@ func runVMReport(h *Harness) {
 	s.decode("zero-byte-required", zero, true, true, nil)
 	s.decode("empty-directory-excluded", mixed, true, true, nil)
 	s.decode("detected", detected, true, true, nil)
+	// A format hold can carry verified clean results or detections, never format approval.
+	partial := func(source Object) Object {
+		v := vmClone(source)
+		v["manifest_complete"] = false
+		r := Map(v, "result")
+		r["structure_status"], r["structure_checks_complete"], r["format_checks_complete"] = "HOLD", false, false
+		r["reason_codes"], r["completed_checks"] = []string{"UNSUPPORTED_FORMAT"}, []string{}
+		return v
+	}
+	unknown := partial(plain)
+	Map(List(unknown, "result", "manifest")[0])["format"] = "unknown"
+	s.decode("unknown-with-verified-original", unknown, true, true, nil)
+	partialDetection := partial(detected)
+	Map(List(partialDetection, "result", "manifest")[2])["format"] = "unknown"
+	s.durable("detected-in-partial-archive", partialDetection, false)
 	for _, test := range []struct {
 		status string
 		exit   int
@@ -291,6 +306,18 @@ func runVMReport(h *Harness) {
 		source Object
 		mutate func(Object)
 	}{
+		{"unknown-format-approved", plain,
+			// Mark an approved input as an unknown format.
+			func(v Object) { Map(List(v, "result", "manifest")[0])["format"] = "unknown" }},
+		{"javascript-action-approved", plain,
+			// Report an executable PDF action on an approved input.
+			func(v Object) {
+				Map(List(v, "result", "manifest")[0])["format"] = "pdf"
+				Map(v, "result")["completed_checks"] = []string{"pdf-structure", "pdf-passive", "declared-type", "pdf-javascript-action"}
+			}},
+		{"unknown-original-mismatch", unknown,
+			// Change the recorded AV digest of an unknown original.
+			func(v Object) { Map(List(v, "av", "objects")[0])["sha256"] = strings.Repeat("0", 64) }},
 		{"old-report-version", plain,
 			// Use an older report version.
 			func(v Object) { v["schema_version"] = 1 }},
@@ -398,5 +425,5 @@ func runVMReport(h *Harness) {
 	h.Record["cases"] = s.cases
 	h.Record["scope"] = "synthetic report decoder and isolated durable database; no VM or scanner executed"
 	h.Record["product_profile_adopted"] = false
-	h.Check("exact_report_case_count", len(s.cases) == 44)
+	h.Check("exact_report_case_count", len(s.cases) == 49)
 }

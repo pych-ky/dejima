@@ -23,6 +23,18 @@ const reasonLabels = {
   UNSAFE_ARCHIVE_PATH: "危険なアーカイブパス", ARCHIVE_NAME_COLLISION: "アーカイブ内の名前の衝突", ARCHIVE_PATH_TYPE_CONFLICT: "アーカイブの階層の衝突", MALWARE_DETECTED: "マルウェア検知", UNEXPECTED_ARTIFACT_TYPE: "期待した形式と異なります", UNSUPPORTED_FORMAT: "対応範囲外の形式", DOCX_FIELD_REQUIRES_REVIEW: "文書のフィールド機能は確認が必要です", XLSX_FORMULA_OR_CONNECTION: "数式・接続を含む表計算ファイルは確認が必要です", ACTIVE_CONTENT_REQUIRES_REVIEW: "動作を伴う内容は確認が必要です", VM_STOP_FAILED: "終了処理失敗", INCOMPLETE_REQUIRED_CHECKS: "必須検査が未完了", INTERRUPTED: "検査中断", CANCELLED: "キャンセル", SCAN_TIMEOUT: "検査期限超過", RESULT_STALE: "再検査が必要",
   REVALIDATION_REQUIRED: "再検査が必要", INPUT_MISSING: "原本を利用できません", UPDATE_CLOCK_UNCERTAIN: "時刻の確認待ち", RELEASE_ABORT_REQUESTED: "取り出し中止を要求済み", RELEASE_ALREADY_PUBLISHED: "公開済みのため中止できません", RELEASE_ABORTED: "取り出しは中止済み", RELEASE_OUTPUT_UNVERIFIED: "公開後の最終確認ができません", RECOVERY_REQUIRED: "復旧時の照合が必要",
   AV_INTERNAL_LIMITS_NOT_FULLY_OBSERVABLE: "ウイルス検査の内部処理はすべてを確認できるわけではありません",
+  ENCRYPTED_ARCHIVE: "暗号化された部分は検査できません", ARCHIVE_CORRUPT: "圧縮ファイルが壊れているため中身の検査が不完全です",
+  ARCHIVE_PROFILE_UNSUPPORTED: "圧縮ファイルの構造や圧縮方式に対応していません", ARCHIVE_ENTRY_TYPE_CONFLICT: "圧縮ファイル内に種類を確認できない項目があります",
+  ARCHIVE_SPECIAL_ENTRY: "リンクなどの特殊な項目は展開しません",
+  LIMIT_EXCEEDED: "検査の上限を超えています", SCANNER_ERROR: "ウイルス検査を完了できませんでした",
+  EXPECTED_TYPE_REQUIRED: "形式の指定なし（取り出し不可）", WORKSPACE_IO_ERROR: "検査用ファイルを読み書きできません",
+  INVALID_JSON: "JSONの書式に誤りがあるか、項目名が重複しています",
+  ENCRYPTED_PDF: "PDFが暗号化されているため、内容を確認できません",
+  PDF_STRUCTURE_UNVERIFIED: "PDFの内部構造を最後まで確認できません",
+  PDF_ACTIVE_CONTENT: "PDFに自動処理や入力フォームなどがあるため、取り出せません",
+  PDF_ATTACHMENTS: "添付ファイルなどを含むPDFは取り出せません",
+  SCAN_ONLY_FORMAT: "この形式はウイルス検査の対象ですが、取り出しには対応していません",
+  VM_START_FAILED: "検査用の仮想マシンを起動できませんでした", REPORT_VALIDATION_FAILED: "検査結果を確認できませんでした",
   DATABASE_STALE: "ウイルス定義の更新が必要です", DEFINITION_UPDATE: "ウイルス定義の更新待ち",
   VM_SLOT_BUSY: "ほかの処理が仮想マシンを使っています。空き次第、自動で検査を始めます",
   UPDATE_COOLDOWN: "次の更新まで待つ必要があります", UPDATE_STATE_UNKNOWN: "更新状態を確認できません",
@@ -124,10 +136,15 @@ async function api(path, options = {}) {
   return value;
 }
 
+// Distinguish a name or type mismatch from an unreadable file.
+function verdictReasons(job) {
+  return (job.reason_codes || []).map(/* Explain a metadata mismatch while retaining the code. */ code => code === "UNSUPPORTED_FORMAT" && job.scan_details?.scope?.structure_complete ? "拡張子か申告された形式が取り出しの条件に合いません / " + code : code);
+}
+
 // Compare only list fields so progress and evidence updates stay in the detail pane.
 function jobSummary(job) {
   const {job_id, created_at, phase, verdict} = job;
-  const codes = [...(job.reason_codes || []), ...(job.execution_errors || [])];
+  const codes = [...verdictReasons(job), ...(job.execution_errors || [])];
   if (job.wait_reason) codes.push(job.wait_reason);
   if (terminal(job)) codes.push(...(job.release?.reason_codes || []));
   return {job_id, created_at, phase, verdict, name: jobName(job), size: job.input_receipt?.byte_size, codes};
@@ -196,7 +213,8 @@ function renderDetail(job, history, destinations) {
   const title = node("div", undefined, "detail-title");
   title.append(node("bdi", jobName(job)), badge(job.verdict));
   body.append(title, node("p", (phases[job.phase] || job.phase) + " · " + sizeText(job.input_receipt?.byte_size) + " · " + dateText(job.created_at) + " 受付", "detail-meta"));
-  reasons(body, "判定の理由", job.reason_codes);
+  if (terminal(job)) renderInspection(body, job);
+  reasons(body, "判定の理由", verdictReasons(job));
   reasons(body, "確認済みの拒否根拠", (job.confirmed_rejections || []).map(/* Read a confirmed rejection code. */ item => item.reason_code));
   reasons(body, "実行時の異常", job.execution_errors);
   const progress = job.progress;
@@ -204,6 +222,7 @@ function renderDetail(job, history, destinations) {
     const stages = {format: "形式・構造の検査対象を確認中", av: "ウイルス検査中", finalizing: "結果の照合・終了確認"};
     body.append(node("h3", "現在の工程"), node("p", stages[progress.stage] || "確認中"));
     if (progress.manifest_complete) body.append(node("p", "形式・構造の必須検査完了 " + progress.format_completed_count + " 件／対象 " + progress.format_target_count + " 件"), node("p", "ウイルス検査の対象 " + progress.av_input_count + " 件／通常結果 " + progress.av_normal_result_count + " 件"));
+    else if (progress.av_input_count) body.append(node("p", "形式・構造の検査は未完了です。ウイルス検査の対象 " + progress.av_input_count + " 件"));
     else body.append(node("p", "総対象は列挙完了後に表示します。"));
   }
   if (job.wait_reason) reasons(body, "待機理由", [job.wait_reason]);
@@ -215,6 +234,31 @@ function renderDetail(job, history, destinations) {
   $("delete-dialog").close();
   for (const item of body.querySelectorAll("details")) item.open = $(item.id)?.open ?? false;
   $("detail").replaceChildren(body);
+}
+
+// Show coverage independently of the release verdict.
+function renderInspection(body, job) {
+  const av = job.coverage || {};
+  const scope = job.scan_details?.scope;
+  let result = {not_started: "未実施", timed_out: "時間切れ", failed: "検査失敗"}[av.av_process_status] || "判定不能";
+  if (av.av_result === "detected") result = scope?.original_result === "detected" ? "原本で検出" : "検出あり";
+  else if (av.av_process_status === "completed" && av.av_result === "clean") result = "検査した範囲で検出なし";
+  else if (av.av_process_status === "completed" && ["clean", "hold"].includes(scope?.original_result)) result = "原本を検査しましたが、全体は判定できません";
+  const items = [["ウイルス検査", result]];
+  if (scope) {
+    const format = {unknown: "形式不明", txt: "テキスト"}[scope.format] || scope.format.toUpperCase();
+    items.push(["追加検査", format + (scope.structure_complete ? "（構造を確認済み）" : "（構造は未確認）")]);
+    if (scope.pdf_bookmarks_recounted) items.push(["PDFのしおり", "件数が未記入か0のため、数え直しました"]);
+    if (scope.pdf_bookmarks_forward_only) items.push(["しおりの注意点", "一部のしおりは前の項目や親の項目に戻れない可能性があります"]);
+    if (scope.pdf_legacy_tabs) items.push(["PDFのTabキー", "PDFのバージョンが古いため、移動順を個別に確認しました"]);
+    if (scope.pdf_image_size_verified) items.push(["展開すると100倍を超えるPDF内の画像", "寸法とデータ量が一致し、合計1 MiB以内でした"]);
+    if (scope.pdf_javascript_action) items.push(["PDFのJavaScript", "実行設定があります。検査中にコードは実行していません"]);
+    if (scope.extracted_files) items.push(["展開分のウイルス検査", scope.checked_files + " / " + scope.extracted_files + " 件"]);
+    if (scope.checked_files < scope.extracted_files) items.push(["展開分の判定不能", (scope.extracted_files - scope.checked_files) + " 件"]);
+    if (scope.unread_entries) items.push(["未展開", scope.unread_entries + " 件"]);
+  } else items.push(["追加検査", "未記録"]);
+  items.push(["取り出し", job.release?.eligible ? "可" : "不可"]);
+  body.append(facts(items));
 }
 
 // Show recorded inspection limits, input identity and version information.

@@ -1,9 +1,8 @@
+// Validate Office packages and their XML parts without following external references.
 package inspect
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"path"
@@ -279,55 +278,38 @@ type officePart struct {
 
 var worksheetPart = regexp.MustCompile("^xl/worksheets/sheet[1-9][0-9]*[.]xml$")
 
+// Validate Office parts against the package type and mark their manifest entries.
 func (v *inspector) ooxml(entries []entry, parent string, metadata Metadata) error {
-	manifestStart, avStart := len(v.result.Manifest), v.result.RequiredAVInputCount
-	boundContainer := false
-	defer func() {
-		if !boundContainer {
-			v.result.Manifest = v.result.Manifest[:manifestStart]
-			v.result.RequiredAVInputCount = avStart
-		}
-	}()
 	parts := map[string]officePart{}
 	nodes, xmlBytes := 0, int64(0)
 	var parseErr error
 	for _, e := range entries {
 		if e.directory {
-			v.result.Manifest = append(v.result.Manifest, Object{ID: v.id(), ParentID: parent, Kind: "verified_empty_directory", AVExclusionReason: "VERIFIED_EMPTY_DIRECTORY"})
 			continue
+		}
+		xmlBytes += int64(e.uncompressed)
+		if e.uncompressed > 8<<20 || xmlBytes > 16<<20 {
+			return fail("LIMIT_EXCEEDED")
 		}
 		f, err := v.work.Open(e.stored)
 		if err != nil {
 			return err
 		}
-		h := sha256.New()
-		_, err = copyContext(v.ctx, h, f)
-		if err == nil {
-			v.result.Manifest = append(v.result.Manifest, Object{ID: v.id(), ParentID: parent, Kind: "regular_file", Format: "ooxml-part", SHA256: hex.EncodeToString(h.Sum(nil)), ByteSize: int64(e.uncompressed), AVRequired: true, Path: e.stored})
-			v.result.RequiredAVInputCount++
-		}
-		var n *officeNode
-		if err == nil {
-			xmlBytes += int64(e.uncompressed)
-			if e.uncompressed > 8<<20 || xmlBytes > 16<<20 {
-				f.Close()
-				return fail("LIMIT_EXCEEDED")
-			}
-			body := make([]byte, e.uncompressed)
-			if _, err = f.ReadAt(body, 0); err == nil {
-				n, err = v.officeXML(body, &nodes)
-			}
-			if err != nil {
-				parseErr = err
-				err = nil
-			}
-		}
+		body := make([]byte, e.uncompressed)
+		_, err = io.ReadFull(f, body)
 		closeErr := f.Close()
 		if err != nil {
 			return err
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+		n, err := v.officeXML(body, &nodes)
+		if err != nil {
+			if err != fail("UNSUPPORTED_FORMAT") {
+				return err
+			}
+			parseErr = err
 		}
 		parts[e.name] = officePart{e, n}
 	}
@@ -357,7 +339,11 @@ func (v *inspector) ooxml(entries []entry, parent string, metadata Metadata) err
 			v.result.Manifest[i].Format = format
 		}
 	}
-	boundContainer = true
+	for _, e := range entries {
+		if !e.directory {
+			v.result.Manifest[e.index].Format = "ooxml-part"
+		}
+	}
 	for _, e := range entries {
 		if n := parts[e.name].xml; n != nil {
 			if reason := officeFeatures(n, format); reason != "" {
@@ -367,9 +353,6 @@ func (v *inspector) ooxml(entries []entry, parent string, metadata Metadata) err
 	}
 	if parseErr != nil {
 		return parseErr
-	}
-	if err := matchingMetadata(metadata, format); err != nil {
-		return err
 	}
 	if !officeTypes(types, parts, format) {
 		return fail("UNSUPPORTED_FORMAT")
@@ -411,7 +394,8 @@ func (v *inspector) ooxml(entries []entry, parent string, metadata Metadata) err
 	} else if !officeWorkbook(parts) {
 		return fail("UNSUPPORTED_FORMAT")
 	}
-	v.addChecks("ooxml-package", "ooxml-xml", "ooxml-profile", "declared-type")
+	v.addChecks("ooxml-package", "ooxml-xml", "ooxml-profile")
+	v.match(metadata, format)
 	return nil
 }
 

@@ -166,7 +166,7 @@ type releasePath struct {
 	ok   bool
 }
 
-// displaySnapshot is a strict decode of one stored snapshot row and the SHA-256 of exactly those bytes.
+// displaySnapshot is a strict decode of a snapshot and the digest of all its stored inputs.
 type displaySnapshot struct {
 	digest   string
 	snapshot scanReleaseSnapshot
@@ -194,20 +194,22 @@ func (v *releaseView) snapshot(b *Broker, attempt string) (scanReleaseSnapshot, 
 	if d, ok := v.snapshots[attempt]; ok {
 		return d.snapshot, nil
 	}
-	rows, err := b.db.Query("SELECT data FROM scan_release_snapshots WHERE attempt_id=?", attempt)
+	rows, err := b.db.Query(scanReleaseQuery, attempt)
 	if err != nil {
 		return scanReleaseSnapshot{}, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 	}
 	// The row's bytes are borrowed until Close, so they are hashed and strictly decoded before it.
-	var body sql.RawBytes
+	var body, environment sql.RawBytes
+	var row storedScanRelease
 	var d displaySnapshot
-	ok := rows.Next() && rows.Scan(&body) == nil
+	ok := rows.Next() && rows.Scan(&body, &row.environmentSHA, &row.snapshotSHA, &environment) == nil
 	if ok {
-		d.digest = releaseDigest(body)
+		row.body, row.environment = body, environment
+		d.digest = releaseDigest(encode([]string{releaseDigest(body), row.environmentSHA, row.snapshotSHA, releaseDigest(environment)}))
 		if previous, found := b.displaySnapshots[attempt]; found && previous.digest == d.digest {
 			d.snapshot = previous.snapshot
 		} else {
-			d.snapshot, ok = decodeScanRelease(body, attempt)
+			d.snapshot, ok = row.decode(attempt)
 		}
 	}
 	if rows.Close() != nil || !ok {

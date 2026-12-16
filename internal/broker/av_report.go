@@ -82,7 +82,7 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 			return invalid()
 		}
 	}
-	if r.StructureStatus != "ACCEPT_FORMAT_STRUCTURE" || !r.StructureChecksComplete || !r.FormatChecksComplete || r.RequiredAVInputCount < 1 || r.RequiredAVInputCount > 10001 || a.RequiredInputCount != r.RequiredAVInputCount || len(a.Objects) != a.RequiredInputCount {
+	if r.RequiredAVInputCount < 1 || r.RequiredAVInputCount > 10001 || a.RequiredInputCount != r.RequiredAVInputCount || len(a.Objects) != a.RequiredInputCount {
 		return invalid()
 	}
 	required := make(map[string]formatObject, r.RequiredAVInputCount)

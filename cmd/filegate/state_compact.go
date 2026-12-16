@@ -1,4 +1,4 @@
-// CLI entry for compacting update state.
+// Offline database compaction and optional scan snapshot conversion.
 package main
 
 import (
@@ -6,15 +6,19 @@ import (
 	"errors"
 	"os"
 
+	"filegate.local/filegate/internal/broker"
 	"filegate.local/filegate/internal/update"
 )
 
-// compactState compacts update state and prints the result.
+// compactState enables snapshot deduplication only on request.
 func compactState(data string, args []string) int {
-	if len(args) != 0 {
+	var deduplicate update.SnapshotDeduplicator
+	if len(args) == 1 && args[0] == "--deduplicate-snapshots" {
+		deduplicate = broker.DeduplicateScanReleases
+	} else if len(args) != 0 {
 		return failure("INVALID_ARGUMENT")
 	}
-	result, err := update.CompactState(data)
+	result, err := update.CompactState(data, deduplicate)
 	if err != nil {
 		var code update.Error
 		if errors.As(err, &code) {

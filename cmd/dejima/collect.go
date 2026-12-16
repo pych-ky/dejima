@@ -16,7 +16,7 @@ import (
 )
 
 // collect serializes collectors without blocking new recordings during service calls.
-func (t trial) collect(binary, data string) error {
+func (t trial) collect(binary, data string, deliver bool) error {
 	dir, err := os.Open(t.dir)
 	if err != nil {
 		return err
@@ -49,8 +49,7 @@ func (t trial) collect(binary, data string) error {
 			}
 		}
 		if e != prev {
-			_, err = t.db.Exec("UPDATE downloads SET job=?,state=?,detail=?,finished=? WHERE id=? AND finished=0", e.Job, e.State, e.Detail, e.Finished, e.ID)
-			if err != nil {
+			if err = t.save(e, deliver); err != nil {
 				return err
 			}
 		}
@@ -87,7 +86,41 @@ func (t trial) collect(binary, data string) error {
 	if _, err = t.db.Exec("DELETE FROM downloads WHERE finished>0 AND finished<?", now.AddDate(0, 0, -180).Unix()); err != nil {
 		return err
 	}
-	return errors.Join(probeErr, t.report())
+	if deliver {
+		err = t.deliver(binary, data)
+	}
+	return errors.Join(probeErr, err, t.report())
+}
+
+// Commit the verdict and its inspection evidence together.
+func (t trial) save(e entry, deliver bool) error {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE downloads SET job=?,state=?,detail=?,finished=? WHERE id=? AND finished=0", e.Job, e.State, e.Detail, e.Finished, e.ID); err != nil {
+		return err
+	}
+	if e.Finished != 0 {
+		if e.Job == "" {
+			e.Inspection.Process = "not_started"
+		}
+		data, err := json.Marshal(e.Inspection)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO observations(id,data) VALUES(?,?)", e.ID, data); err != nil {
+			return err
+		}
+		// Queue only newly completed downloads, never past verdicts or daily probes.
+		if deliver && !e.Probe && e.State == "PASS" && e.Inspection.canRequestRelease() {
+			if _, err = tx.Exec("INSERT INTO deliveries(id,status) VALUES(?, 'PENDING')", e.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // dailyCheck exercises the same local copy, submission and verdict path even on idle days.
@@ -188,6 +221,12 @@ func (e *entry) poll(binary, data, path string) {
 		e.finish("FAILED", "INPUT_MISMATCH")
 		return
 	}
+	// A replayed intake receipt omits current release eligibility. Inspect the verified job before saving a PASS.
+	if e.Job == "" && job.Verdict == "PASS" {
+		e.Job = job.JobID
+		e.poll(binary, data, path)
+		return
+	}
 	e.Job = job.JobID
 	if !job.Terminal() {
 		e.State, e.Detail = job.Phase, job.WaitReason
@@ -196,32 +235,53 @@ func (e *entry) poll(binary, data, path string) {
 	e.finishJob(job)
 }
 
+// CLI errors may be plain codes or API errors carrying an intake or release receipt.
+func commandError[T any](out []byte) (string, *T) {
+	var response struct{ Error json.RawMessage }
+	var failure struct {
+		Code    string
+		Receipt *T
+	}
+	if json.Unmarshal(out, &response) != nil {
+		return "", nil
+	}
+	if json.Unmarshal(response.Error, &failure) == nil {
+		return failure.Code, failure.Receipt
+	}
+	var code string
+	_ = json.Unmarshal(response.Error, &code)
+	return code, nil
+}
+
 // pollError distinguishes failed intakes from temporary admission errors.
 func (e *entry) pollError(out []byte) {
-	var response struct{ Error json.RawMessage }
-	var failure broker.Error
-	if json.Unmarshal(out, &response) == nil && json.Unmarshal(response.Error, &failure) != nil {
-		_ = json.Unmarshal(response.Error, &failure.Code)
-	}
+	code, r := commandError[broker.Receipt](out)
 	// A conflict returns the other request's receipt.
-	if r := failure.Receipt; e.Job == "" && failure.Code != "IDEMPOTENCY_CONFLICT" && r != nil &&
+	if e.Job == "" && code != "IDEMPOTENCY_CONFLICT" && r != nil &&
 		r.JobID != "" && r.JobID == r.Job.JobID && (r.Job.Phase == "FAILED" || r.Job.Phase == "CANCELLED") {
 		e.Job = r.JobID
 		e.finishJob(r.Job)
 		return
 	}
-	switch failure.Code {
+	switch code {
 	case "NOT_FOUND", "IDEMPOTENCY_CONFLICT", "INTAKE_TERMINAL_WITHOUT_INPUT", "KEY_EXPIRED", "INVALID_REQUEST", "LIMIT_EXCEEDED", "INPUT_HASH_MISMATCH":
-		e.finish("FAILED", failure.Code)
+		e.finish("FAILED", code)
 	case "":
 		e.Detail = "SERVICE_UNAVAILABLE"
 	default:
-		e.Detail = failure.Code
+		e.Detail = code
 	}
 }
 
 // finishJob preserves a confirmed rejection even if shutdown failed or was cancelled.
 func (e *entry) finishJob(job broker.Job) {
+	e.Inspection = observation{Process: job.Coverage.AVProcessStatus, Result: job.Coverage.AVResult, Eligible: job.Verdict == "PASS" && job.Release.Eligible}
+	if job.Verdict == "PASS" && !job.Release.Eligible {
+		e.Inspection.ReleaseReason = strings.Join(job.Release.ReasonCodes, ", ")
+	}
+	if job.ScanDetails != nil && job.ScanDetails.Scope != nil {
+		e.Inspection.Scope = *job.ScanDetails.Scope
+	}
 	reason := strings.Join(job.ReasonCodes, ", ")
 	switch {
 	case job.Verdict == "BLOCK":

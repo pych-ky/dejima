@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -70,18 +71,22 @@ func (f failure) Error() string { return f.reason }
 func fail(reason string) error  { return failure{reason} }
 
 type inspector struct {
-	ctx      context.Context
-	result   Result
-	work     *os.Root
-	sequence int
-	formats  bool
+	ctx           context.Context
+	result        Result
+	work          *os.Root
+	sequence      int
+	formats       bool
+	metadataErr   error
+	pdfImageBytes int64
 }
 
 func newInspector(ctx context.Context) *inspector {
 	return &inspector{ctx: ctx, result: Result{SchemaVersion: 1, StructureStatus: "HOLD", Reasons: []string{}, Checks: []string{}, Manifest: []Object{}, ConfirmedRejections: []Rejection{}}}
 }
 
+// Preserve registered antivirus inputs even when format or metadata checks fail.
 func (v *inspector) finish(err error, status string) Result {
+	v.orderManifest()
 	if err == nil && v.work != nil {
 		var dir *os.File
 		dir, err = v.work.Open(".")
@@ -92,6 +97,13 @@ func (v *inspector) finish(err error, status string) Result {
 				err = closeErr
 			}
 		}
+	}
+	if err == nil && v.pdfImageBytes > 0 {
+		v.addChecks("pdf-image-size-verified")
+	}
+	if err == nil && v.metadataErr != nil {
+		v.result.StructureChecksComplete = true
+		err = v.metadataErr
 	}
 	if err != nil {
 		var f failure
@@ -111,7 +123,34 @@ func (v *inspector) finish(err error, status string) Result {
 	v.result.StructureStatus = status
 	v.result.StructureChecksComplete = true
 	v.result.FormatChecksComplete = v.formats
+	if status == "ACCEPT_FORMAT_STRUCTURE" {
+		v.addChecks("declared-type")
+	}
 	return v.result
+}
+
+// ZIP registers siblings before parsing them. Report each container followed by its contents.
+func (v *inspector) orderManifest() {
+	objects := v.result.Manifest
+	if len(objects) < 3 {
+		return
+	}
+	children := make(map[string][]int)
+	for i := 1; i < len(objects); i++ {
+		parent := objects[i].ParentID
+		children[parent] = append(children[parent], i)
+	}
+	ordered := make([]Object, 0, len(objects))
+	var visit func(int)
+	// Visit each container before its descendants in manifest order.
+	visit = func(i int) {
+		ordered = append(ordered, objects[i])
+		for _, child := range children[objects[i].ID] {
+			visit(child)
+		}
+	}
+	visit(0)
+	v.result.Manifest = ordered
 }
 
 func (v *inspector) id() string {
@@ -135,12 +174,15 @@ func Inspect(ctx context.Context, inputPath string, metadata Metadata, workdir s
 	if !st.Mode().IsRegular() {
 		return v.finish(fail("UNSUPPORTED_FORMAT"), "")
 	}
+	if err = v.original(f, st.Size()); err != nil {
+		return v.finish(err, "")
+	}
 	v.work, err = os.OpenRoot(workdir)
 	if err != nil {
 		return v.finish(err, "")
 	}
 	defer v.work.Close()
-	err = v.object(f, st.Size(), metadata, "", "", 0)
+	err = v.check(f, metadata, 0, 0)
 	return v.finish(err, "ACCEPT_FORMAT_STRUCTURE")
 }
 
@@ -153,10 +195,13 @@ func ValidateZIP(ctx context.Context, r io.ReaderAt, size int64, workdir string)
 		return v.finish(err, "")
 	}
 	defer v.work.Close()
-	err = v.object(r, size, Metadata{ExpectedType: "zip"}, "", "", 0)
+	if err = v.original(r, size); err == nil {
+		err = v.check(r, Metadata{ExpectedType: "zip"}, 0, 0)
+	}
 	return v.finish(err, "ACCEPT_ZIP_STRUCTURE")
 }
 
+// ValidateTXT checks a declared text file independently of content detection.
 func ValidateTXT(ctx context.Context, r io.Reader, size int64, metadata Metadata) Result {
 	v := newInspector(ctx)
 	v.formats = true
@@ -167,7 +212,7 @@ func ValidateTXT(ctx context.Context, r io.Reader, size int64, metadata Metadata
 		return v.finish(err, "")
 	}
 	h := sha256.New()
-	err := text(ctx, io.TeeReader(r, h), size)
+	_, err := text(ctx, io.TeeReader(r, h), size)
 	if err == nil {
 		v.result.Manifest = append(v.result.Manifest, Object{ID: v.id(), Kind: "regular_file", Format: "txt", SHA256: hex.EncodeToString(h.Sum(nil)), ByteSize: size, AVRequired: true})
 		v.result.RequiredAVInputCount = 1
@@ -176,10 +221,46 @@ func ValidateTXT(ctx context.Context, r io.Reader, size int64, metadata Metadata
 	return v.finish(err, "ACCEPT_TXT_STRUCTURE")
 }
 
-func (v *inspector) object(r io.ReaderAt, size int64, metadata Metadata, parent, stored string, depth int) error {
+// Bind the original before any optional parsing or extraction.
+func (v *inspector) original(r io.ReaderAt, size int64) error {
 	if size < 0 || size > InputLimit {
 		return fail("LIMIT_EXCEEDED")
 	}
+	h := sha256.New()
+	n, err := copyContext(v.ctx, h, io.NewSectionReader(r, 0, size))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fail("WORKSPACE_IO_ERROR")
+	}
+	v.register("", "", size, h.Sum(nil))
+	return nil
+}
+
+// Add a required antivirus input before checking its format.
+func (v *inspector) register(parent, stored string, size int64, digest []byte) int {
+	index := len(v.result.Manifest)
+	o := Object{ID: v.id(), ParentID: parent, Kind: "regular_file", SHA256: hex.EncodeToString(digest), ByteSize: size, AVRequired: true, Path: stored}
+	if v.formats {
+		o.Format = "unknown"
+	}
+	v.result.Manifest = append(v.result.Manifest, o)
+	v.result.RequiredAVInputCount++
+	return index
+}
+
+// Metadata remains mandatory for release, but cannot veto content checks.
+func (v *inspector) match(metadata Metadata, format string) {
+	if v.metadataErr == nil {
+		v.metadataErr = matchingMetadata(metadata, format)
+	}
+}
+
+// Select the format checks from the contents of a registered file.
+func (v *inspector) check(r io.ReaderAt, metadata Metadata, index, depth int) error {
+	o := &v.result.Manifest[index]
+	size, parent := o.ByteSize, o.ParentID
 	prefix := make([]byte, min(size, 8))
 	if _, err := r.ReadAt(prefix, 0); err != nil && err != io.EOF {
 		return err
@@ -204,51 +285,78 @@ func (v *inspector) object(r io.ReaderAt, size int64, metadata Metadata, parent,
 	format := "txt"
 	if zip {
 		kind, format = "container", "zip"
+	} else if v.formats && bytes.HasPrefix(prefix, []byte{0x1f, 0x8b}) {
+		kind, format = "container", "gzip"
 	} else if v.formats && bytes.Equal(prefix, []byte("\x89PNG\r\n\x1a\n")) {
 		format = "png"
 	} else if v.formats && bytes.HasPrefix(prefix, []byte{0xff, 0xd8}) {
 		format = "jpeg"
-	}
-	if !zip && v.formats || parent == "" && !v.formats {
-		if err := matchingMetadata(metadata, format); err != nil {
+	} else if v.formats && bytes.HasPrefix(prefix, []byte("%PDF-")) {
+		format = "pdf"
+	} else if v.formats && size >= 512 {
+		var magic [8]byte
+		if _, err := r.ReadAt(magic[:], 257); err != nil {
 			return err
 		}
+		if string(magic[:]) == "ustar\x0000" || string(magic[:]) == "ustar  \x00" {
+			kind, format = "container", "tar"
+		}
 	}
-	h := sha256.New()
-	n, err := copyContext(v.ctx, h, io.NewSectionReader(r, 0, size))
-	if err != nil {
-		return err
+	o.Kind = kind
+	if format != "txt" {
+		o.Format = format
 	}
-	if n != size {
-		return fail("WORKSPACE_IO_ERROR")
-	}
-	id := v.id()
-	object := Object{ID: id, ParentID: parent, Kind: kind, SHA256: hex.EncodeToString(h.Sum(nil)), ByteSize: size, AVRequired: true, Path: stored}
-	if zip || v.formats {
-		object.Format = format
-	}
-	v.result.Manifest = append(v.result.Manifest, object)
-	v.result.RequiredAVInputCount++
-	if zip {
+	if kind == "container" {
 		if depth > 3 {
 			return fail("LIMIT_EXCEEDED")
 		}
-		return v.zip(r, size, id, depth, metadata)
+		if !zip {
+			return v.streamArchive(r, *o, depth)
+		}
+		return v.zip(r, size, o.ID, depth, metadata)
 	}
-	if v.formats {
-		checks := []string{"txt-encoding", "txt-controls", "txt-identification", "declared-type"}
-		if format == "png" || format == "jpeg" {
-			if err := validateImage(v.ctx, r, size, format); err != nil {
-				return err
+	if !v.formats {
+		return nil
+	}
+	if format == "pdf" {
+		if err := v.pdf(r, index, depth); err != nil {
+			return err
+		}
+		v.addChecks("pdf-structure", "pdf-passive")
+	} else if format == "png" || format == "jpeg" {
+		if err := validateImage(v.ctx, r, size, format); err != nil {
+			return err
+		}
+		v.addChecks("image-structure", "image-decode")
+	} else {
+		ext := strings.ToLower(path.Ext(metadata.DisplayName))
+		media, _, _ := mime.ParseMediaType(metadata.DeclaredMediaType)
+		if ext == ".json" || metadata.ExpectedType == "json" || media == "application/json" {
+			format = "json"
+		}
+		first, err := text(v.ctx, io.NewSectionReader(r, 0, size), size)
+		if err != nil {
+			if err == fail("UNSUPPORTED_FORMAT") && metadata.ExpectedType != "" && metadata.ExpectedType != "unspecified" && metadata.ExpectedType != format {
+				return fail("UNEXPECTED_ARTIFACT_TYPE")
 			}
-			checks = []string{"image-structure", "image-decode", "declared-type"}
-		} else {
-			if err := text(v.ctx, io.NewSectionReader(r, 0, size), size); err != nil {
+			return err
+		}
+		v.addChecks("txt-encoding", "txt-controls", "txt-identification")
+		if format == "json" || first == '{' || first == '[' {
+			// A bracket can also begin ordinary text. An explicit JSON declaration always requires a valid document.
+			err = validateJSON(v.ctx, io.NewSectionReader(r, 0, size))
+			if err == nil {
+				v.addChecks("json-structure")
+				if ext != ".txt" && metadata.ExpectedType != "txt" && media != "text/plain" {
+					format = "json"
+				}
+			} else if format == "json" || err != fail("INVALID_JSON") {
 				return err
 			}
 		}
-		v.addChecks(checks...)
+		o.Format = format
 	}
+	v.match(metadata, format)
 	return nil
 }
 
@@ -264,7 +372,11 @@ func (v *inspector) addChecks(checks ...string) {
 	}
 }
 
+// Check the declared type and filename against the detected format.
 func matchingMetadata(m Metadata, format string) error {
+	if m.ExpectedType == "unspecified" {
+		return fail("EXPECTED_TYPE_REQUIRED")
+	}
 	if m.ExpectedType != "" && m.ExpectedType != format {
 		return fail("UNEXPECTED_ARTIFACT_TYPE")
 	}
@@ -279,53 +391,96 @@ func matchingMetadata(m Metadata, format string) error {
 	if err != nil {
 		return fail("UNSUPPORTED_FORMAT")
 	}
-	if media != "application/octet-stream" && media != map[string]string{"txt": "text/plain", "zip": "application/zip", "png": "image/png", "jpeg": "image/jpeg",
-		"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	if media != "application/octet-stream" && media != map[string]string{"txt": "text/plain", "json": "application/json", "zip": "application/zip", "png": "image/png", "jpeg": "image/jpeg",
+		"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 		"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}[format] {
 		return fail("UNSUPPORTED_FORMAT")
 	}
 	for name, value := range params {
-		if format != "txt" || name != "charset" || !strings.EqualFold(value, "utf-8") {
+		if (format != "txt" && format != "json") || name != "charset" || !strings.EqualFold(value, "utf-8") {
 			return fail("UNSUPPORTED_FORMAT")
 		}
 	}
 	return nil
 }
 
-func text(ctx context.Context, input io.Reader, size int64) error {
-	r := bufio.NewReader(io.LimitReader(input, size+1))
-	prefix, err := r.Peek(512)
-	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
-		return err
-	}
-	probe := bytes.TrimPrefix(prefix, []byte{0xef, 0xbb, 0xbf})
-	if bytes.HasPrefix(probe, []byte("#!")) {
-		return fail("UNSUPPORTED_FORMAT")
-	}
-	if len(probe) != 0 && !strings.HasPrefix(http.DetectContentType(probe), "text/plain") {
-		return fail("UNSUPPORTED_FORMAT")
-	}
-	var n int64
+// Read exactly one value. The strict decoder retains names in open objects to reject duplicate keys.
+func validateJSON(ctx context.Context, r io.Reader) error {
+	d := jsontext.NewDecoder(r)
+	var names int64
+	complete := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		kind, count := d.StackIndex(d.StackDepth())
+		token, err := d.ReadToken()
+		if complete && err == io.EOF {
+			return ctx.Err()
+		}
+		if err != nil {
+			var syntax *jsontext.SyntacticError
+			if err == io.EOF || err == io.ErrUnexpectedEOF || errors.As(err, &syntax) {
+				return fail("INVALID_JSON")
+			}
+			return err
+		}
+		if complete {
+			return fail("INVALID_JSON")
+		}
+		if kind == '{' && count%2 == 0 {
+			if token.Kind() == '}' {
+				names -= count / 2
+			} else {
+				names++
+				if names > 1<<20 {
+					return fail("LIMIT_EXCEEDED")
+				}
+			}
+		}
+		complete = d.StackDepth() == 0
+	}
+}
+
+// Validate plain text and return the first non-space rune for JSON detection.
+func text(ctx context.Context, input io.Reader, size int64) (rune, error) {
+	r := bufio.NewReader(io.LimitReader(input, size+1))
+	prefix, err := r.Peek(512)
+	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+		return 0, err
+	}
+	probe := bytes.TrimPrefix(prefix, []byte{0xef, 0xbb, 0xbf})
+	if bytes.HasPrefix(probe, []byte("#!")) {
+		return 0, fail("UNSUPPORTED_FORMAT")
+	}
+	if len(probe) != 0 && !strings.HasPrefix(http.DetectContentType(probe), "text/plain") {
+		return 0, fail("UNSUPPORTED_FORMAT")
+	}
+	var n int64
+	var first rune
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 		c, width, err := r.ReadRune()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 		n += int64(width)
 		if n > size || (c == utf8.RuneError && width == 1) || (c < 32 && c != '\t' && c != '\n' && c != '\r') || c == 127 {
-			return fail("UNSUPPORTED_FORMAT")
+			return 0, fail("UNSUPPORTED_FORMAT")
+		}
+		if first == 0 && c > ' ' {
+			first = c
 		}
 	}
 	if n != size {
-		return fail("WORKSPACE_IO_ERROR")
+		return 0, fail("WORKSPACE_IO_ERROR")
 	}
-	return nil
+	return first, nil
 }
 
 func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {

@@ -163,9 +163,6 @@ func command(c *http.Client, data string, args []string) int {
 		if !*urlStdin || *key == "" {
 			return failure("INVALID_ARGUMENT")
 		}
-		if *expected == "" {
-			return failure("EXPECTED_TYPE_REQUIRED")
-		}
 		source, err := readURL(ctx, os.Stdin)
 		if err != nil {
 			return failure(err.Error())
@@ -256,9 +253,6 @@ func submitMetadata(ctx context.Context, c *http.Client, data, kind string, meta
 	r := broker.Request{IdempotencyKey: metadata.Key, ExpectedType: metadata.ExpectedType, ExpectedSHA256: metadata.ExpectedHash}
 	switch kind {
 	case "url":
-		if r.ExpectedType == nil || *r.ExpectedType == "" {
-			return failure("EXPECTED_TYPE_REQUIRED")
-		}
 		r.SourceKind, r.URL = "url", metadata.Source
 		return emit(call(ctx, c, "POST", "/v1/jobs/url", r))
 	case "file":

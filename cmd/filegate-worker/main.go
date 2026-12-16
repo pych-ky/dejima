@@ -1,3 +1,4 @@
+// Run content inspection and antivirus checks inside the isolated guest.
 package main
 
 import (
@@ -37,6 +38,7 @@ func environment() bool {
 	return strings.Contains(string(status), "NoNewPrivs:\t1\n") && strings.Contains(string(status), "CapEff:\t0000000000000000\n")
 }
 
+// Report the format and antivirus results for the same input.
 func main() {
 	if !environment() {
 		fmt.Fprintln(os.Stderr, "WORKER_ENVIRONMENT_INVALID")
@@ -82,16 +84,21 @@ func main() {
 		progress = os.NewFile(3, "scan-progress")
 		defer progress.Close()
 	}
+	// Report AV input counts even when format checks leave the manifest incomplete.
 	emit := func(sequence int, stage string, result *inspect.Result, normal int) {
 		if progress == nil {
 			return
 		}
 		var target, completed, inputs, results *int
+		complete := result != nil && result.StructureChecksComplete && result.FormatChecksComplete
 		if result != nil {
-			count := len(result.Manifest)
-			target, completed, inputs, results = &count, &count, &result.RequiredAVInputCount, &normal
+			inputs, results = &result.RequiredAVInputCount, &normal
+			if complete {
+				count := len(result.Manifest)
+				target, completed = &count, &count
+			}
 		}
-		value := map[string]any{"schema_version": 1, "sequence": sequence, "stage": stage, "manifest_complete": result != nil, "format_target_count": target, "format_completed_count": completed, "av_input_count": inputs, "av_normal_result_count": results}
+		value := map[string]any{"schema_version": 1, "sequence": sequence, "stage": stage, "manifest_complete": complete, "format_target_count": target, "format_completed_count": completed, "av_input_count": inputs, "av_normal_result_count": results}
 		if json.NewEncoder(progress).Encode(value) != nil {
 			os.Exit(2)
 		}
@@ -103,7 +110,10 @@ func main() {
 			os.Exit(2)
 		}
 		emit(1, "format", nil, 0)
-		result = inspect.Inspect(ctx, *input, meta, *work)
+		// Reserve time for the original even if a decoder exhausts its budget.
+		parse, stop := context.WithTimeout(ctx, 120*time.Second)
+		result = inspect.Inspect(parse, *input, meta, *work)
+		stop()
 	case "zip-contract", "txt-contract":
 		f, err := os.Open(*input)
 		if err != nil {
@@ -124,12 +134,11 @@ func main() {
 	}
 	var output any = result
 	if *mode == "scan" {
-		complete := result.StructureStatus == "ACCEPT_FORMAT_STRUCTURE" && result.StructureChecksComplete && result.FormatChecksComplete
-		if complete {
+		if result.RequiredAVInputCount > 0 {
 			emit(2, "av", &result, 0)
 		}
 		avResult := av.Run(ctx, result)
-		if complete {
+		if result.RequiredAVInputCount > 0 {
 			emit(3, "finalizing", &result, avResult.NormalResultCount)
 		}
 		output = struct {
