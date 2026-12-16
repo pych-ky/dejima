@@ -15,13 +15,36 @@ import (
 
 // Identify member failures that still allow inspection of the remaining entries.
 func isFormatError(err error) bool {
+	return formatErrorPriority(err) > 0
+}
+
+// Failed checks and unread entries take priority over release restrictions.
+func formatErrorPriority(err error) int {
 	switch err {
-	case fail("SCAN_ONLY_FORMAT"), fail("UNSUPPORTED_FORMAT"), fail("INVALID_JSON"), fail("DOCX_FIELD_REQUIRES_REVIEW"), fail("XLSX_FORMULA_OR_CONNECTION"), fail("ACTIVE_CONTENT_REQUIRES_REVIEW"),
+	case fail("UNSUPPORTED_FORMAT"):
+		return 1
+	case fail("SCAN_ONLY_FORMAT"):
+		return 2
+	case fail("DOCX_FIELD_REQUIRES_REVIEW"), fail("XLSX_FORMULA_OR_CONNECTION"), fail("ACTIVE_CONTENT_REQUIRES_REVIEW"):
+		return 3
+	case fail("ARCHIVE_ENTRY_TYPE_CONFLICT"):
+		return 4
+	case fail("ARCHIVE_SPECIAL_ENTRY"):
+		return 5
+	case fail("INVALID_JSON"),
 		fail("ENCRYPTED_PDF"), fail("PDF_STRUCTURE_UNVERIFIED"), fail("PDF_ACTIVE_CONTENT"), fail("PDF_ATTACHMENTS"),
-		fail("ARCHIVE_CORRUPT"), fail("ARCHIVE_PROFILE_UNSUPPORTED"), fail("ARCHIVE_ENTRY_TYPE_CONFLICT"), fail("ARCHIVE_SPECIAL_ENTRY"), fail("ENCRYPTED_ARCHIVE"):
-		return true
+		fail("ARCHIVE_CORRUPT"), fail("ARCHIVE_PROFILE_UNSUPPORTED"), fail("ENCRYPTED_ARCHIVE"):
+		return 6
 	}
-	return false
+	return 0
+}
+
+// A report carries one reason for the entire archive, including nested members.
+func preferFormatError(current, next error) error {
+	if formatErrorPriority(next) > formatErrorPriority(current) {
+		return next
+	}
+	return current
 }
 
 // Inspect a stored member using its original name only as metadata.
@@ -164,7 +187,7 @@ func (v *inspector) streamArchive(r io.ReaderAt, container Object, depth int) er
 				continue
 			}
 			if header.Typeflag != tar.TypeReg {
-				incomplete = fail("ARCHIVE_SPECIAL_ENTRY")
+				incomplete = preferFormatError(incomplete, fail("ARCHIVE_SPECIAL_ENTRY"))
 				continue
 			}
 			e := entry{name: strings.TrimPrefix(header.Name, "./")}
@@ -188,9 +211,7 @@ func (v *inspector) streamArchive(r io.ReaderAt, container Object, depth int) er
 			if !isFormatError(err) {
 				return err
 			}
-			if err != fail("UNSUPPORTED_FORMAT") && err != fail("SCAN_ONLY_FORMAT") {
-				incomplete = err
-			}
+			incomplete = preferFormatError(incomplete, err)
 		}
 	}
 	return incomplete
