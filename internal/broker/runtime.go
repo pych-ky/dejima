@@ -113,6 +113,7 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 		b.finishScan(run, nil, "VM_START_FAILED", true)
 		return
 	}
+	run.scanPossible = true
 	defer output.Close()
 	defer input.Close()
 	defer run.stop()
@@ -191,10 +192,13 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 				reason = run.stopReason
 			}
 		case <-stopExpiry:
-			b.finishScan(run, nil, "VM_STOP_FAILED", false)
+			run.stopFailure = "RUNNER_STOP_TIMEOUT"
+			b.finishScan(run, nil, reason, false)
 			return
 		case <-deadline.C:
-			reason = "SCAN_TIMEOUT"
+			if reason == "" {
+				reason = "SCAN_TIMEOUT"
+			}
 			run.stop()
 		case <-monitor.C:
 			b.mu.Lock()
@@ -295,7 +299,31 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 	}
 	summary, e := readRuntimeSummary(run)
 	if e != nil {
-		b.finishScan(run, nil, "VM_STOP_FAILED", false)
+		run.stopFailure = "INVALID_STOP_EVIDENCE"
+		if summary.JobID == run.job.JobID && summary.AttemptID == run.job.AttemptID {
+			switch {
+			case summary.Termination.StopFailed && (summary.Termination.ReasonCode == "NATIVE_IPC_UNAVAILABLE" || summary.Termination.ReasonCode == "SLOT_ACQUISITION_FAILED"):
+				run.stopFailure = summary.Termination.ReasonCode
+			case summary.Termination.StopFailed || !summary.Termination.AllExited:
+				run.stopFailure = "EXIT_UNCONFIRMED"
+			case !summary.Termination.IdentityVerified:
+				run.stopFailure = "IDENTITY_UNCONFIRMED"
+			case !summary.RawReclaimed || summary.ReservationChargeBytes != 0:
+				run.stopFailure = "CLEANUP_UNCONFIRMED"
+			case !summary.VMSlotFinalized:
+				run.stopFailure = "SLOT_UNCONFIRMED"
+			}
+		}
+		// The producer has exited. The pinned recovery runner must reacquire both locks and prove cleanup.
+		if run.job.ParallelScan {
+			startupLock.Close()
+			slot.Close()
+			if b.recoverRuntime(run) == nil {
+				b.finishScan(run, report, reason, true)
+				return
+			}
+		}
+		b.finishScan(run, nil, reason, false)
 		return
 	}
 	if reason == "INTERRUPTED" && !runnerFailed && seenFinished && summary.Passed && summary.ReportAccepted {
@@ -367,8 +395,9 @@ func readRuntimeSummaryKeeping(run *scanRun, normal *[]byte) (runtimeSummary, er
 	if !reasons[summary.Termination.ReasonCode] || (summary.ReportAccepted && (summary.ReportSHA256 == nil || !validDigest(*summary.ReportSHA256))) {
 		return summary, failure("VM_STOP_FAILED", 503)
 	}
+	var complete cleanupComplete
 	if summary.RecoveryEvidence != nil {
-		if _, err = requiredFields(fields["recovery_evidence"], "path", "sha256"); err != nil || validateRecoveryEvidence(run, summary) != nil {
+		if _, err = requiredFields(fields["recovery_evidence"], "path", "sha256"); err != nil || validateRecoveryEvidence(run, summary, &complete) != nil {
 			return summary, failure("VM_STOP_FAILED", 503)
 		}
 	}
@@ -402,16 +431,12 @@ func readRuntimeSummaryKeeping(run *scanRun, normal *[]byte) (runtimeSummary, er
 			return summary, failure("VM_STOP_FAILED", 503)
 		}
 		if native.Kind == "recovered_native_guardian" || native.Kind == "recovered_native_group" {
-			var complete struct {
-				Kind string `json:"kind"`
-			}
-			completion, e := readPrivate(filepath.Join(run.directory, "output", "cleanup-complete.json"), 64<<10)
 			expected := "native_guardian"
 			valid := native.GuardianResultVerified
 			if native.Kind == "recovered_native_group" {
 				expected, valid = "native_stopped_group", native.ProcessGroupEmpty && !native.GuardianResultVerified
 			}
-			if summary.RecoveryEvidence == nil || native.Terminal != nil || !valid || e != nil || json.Unmarshal(completion, &complete) != nil || complete.Kind != expected {
+			if summary.RecoveryEvidence == nil || native.Terminal != nil || !valid || complete.Kind != expected {
 				return summary, failure("VM_STOP_FAILED", 503)
 			}
 		} else if !native.GuardianResultVerified || native.Terminal == nil || !native.Terminal.AllExited {
@@ -427,14 +452,14 @@ func readRuntimeSummaryKeeping(run *scanRun, normal *[]byte) (runtimeSummary, er
 		}
 	} else {
 		_, startedErr := os.Lstat(filepath.Join(run.directory, "output", "vm-started.json"))
-		previousBoot := false
-		if summary.RecoveryEvidence != nil {
-			var complete cleanupComplete
-			completion, e := readPrivate(filepath.Join(run.directory, "output", "cleanup-complete.json"), 64<<10)
-			previousBoot = e == nil && strictJSON(completion, &complete) == nil && complete.Kind == "native_previous_boot"
-		}
+		previousBoot := complete.Kind == "native_previous_boot"
 		if summary.Passed || summary.ReportAccepted || summary.ReportSHA256 != nil || (!os.IsNotExist(startedErr) && !previousBoot) {
 			return summary, failure("VM_STOP_FAILED", 503)
+		}
+		// A missing report alone cannot prove that the VM never started.
+		switch complete.Kind {
+		case "resources_unstarted", "prepare_unstarted", "native_prelaunch", "native_unstarted":
+			run.scanPossible = false
 		}
 	}
 	if normal != nil && os.IsNotExist(recoveryErr) {
@@ -455,7 +480,7 @@ func (b *Broker) finishScan(run *scanRun, report *scanReport, reason string, cle
 // finishScanLocked settles the scan result and releases resources only when cleanup is confirmed.
 func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason string, clean bool) error {
 	var releaseSnapshot *scanReleaseSnapshot
-	if clean && reason == "" && run.definition != nil && report != nil && completeScanReport(*report) {
+	if clean && run.stopFailure == "" && reason == "" && run.definition != nil && report != nil && completeScanReport(*report) {
 		verified, err := b.validateScanRelease(run, *report)
 		if err != nil {
 			reason = "REPORT_VALIDATION_FAILED"
@@ -468,6 +493,7 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 		var err error
 		reportBytes, controlBytes, err = runtimeCharges(run.directory)
 		if err != nil {
+			run.stopFailure = "RUNTIME_ACCOUNTING_FAILED"
 			clean = false
 		}
 	}
@@ -490,9 +516,17 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 	}
 	if !clean {
 		b.recoveryBlocked = true
-		reason = "VM_STOP_FAILED"
 	}
 	wasTerminal := j.Terminal()
+	if run.stopFailure != "" {
+		j.StopFailure = run.stopFailure
+	}
+	if !clean || run.stopFailure != "" {
+		if reason != "" && reason != "VM_STOP_FAILED" && !wasTerminal {
+			j.ExecutionErrors = append(j.ExecutionErrors, reason)
+		}
+		reason = "VM_STOP_FAILED"
+	}
 	if !wasTerminal && releaseSnapshot != nil && clean && reason == "" && cancelled == 0 {
 		finished, clockErr := updatecontrol.ReadClock()
 		if clockErr != nil || finished.Boot != releaseSnapshot.Captured.Boot || finished.UTC < releaseSnapshot.Captured.UTC || finished.ContinuousNS < releaseSnapshot.Captured.ContinuousNS {
@@ -509,18 +543,13 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 			j.FinishedAt = time.Unix(releaseSnapshot.Finished.UTC, 0).UTC().Format(time.RFC3339Nano)
 		}
 		j.Release.Eligible = false
+		if run.scanPossible && j.ScanDetails == nil {
+			j.Coverage.AVProcessStatus = "unknown"
+		}
 		if j.Verdict != "BLOCK" {
 			j.Verdict = "HOLD"
-			j.ReasonCodes = []string{"INCOMPLETE_REQUIRED_CHECKS"}
-			if report != nil && report.Result.StructureStatus == "HOLD" {
-				j.ReasonCodes = append(j.ReasonCodes, report.Result.Reasons...)
-			}
-		}
-		if report != nil {
-			for _, code := range report.AV.ReasonCodes {
-				if !slices.Contains(j.ReasonCodes, code) {
-					j.ReasonCodes = append(j.ReasonCodes, code)
-				}
+			if len(j.ReasonCodes) == 0 {
+				j.ReasonCodes = []string{"INCOMPLETE_REQUIRED_CHECKS"}
 			}
 		}
 		if j.Verdict != "BLOCK" && releaseSnapshot != nil && clean && reason == "" && cancelled == 0 {
@@ -574,6 +603,15 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 		if _, err = tx.Exec("DELETE FROM scan_queue WHERE job_id=?", j.JobID); err != nil {
 			return storageError()
 		}
+		if retry := j.retryReason(); retry != "" && cancelled == 0 && b.config.VM != nil && b.admission(tx, 0) == nil {
+			j.Retry = &ScanRetry{AttemptID: j.AttemptID, Reason: retry, StopFailure: j.StopFailure, VMUnstarted: !run.scanPossible && j.ScanDetails == nil}
+			if j.ScanDetails != nil {
+				j.Retry.Diagnostics = j.ScanDetails.Diagnostics
+			}
+			if _, err = b.queueRescan(ctx, tx, j); err != nil {
+				return err
+			}
+		}
 	} else if _, err = tx.Exec("UPDATE runtime_runs SET state='STOP_FAILED' WHERE attempt_id=?", j.AttemptID); err != nil {
 		return storageError()
 	}
@@ -581,6 +619,34 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 		return storageError()
 	}
 	return nil
+}
+
+// Only transient failures of parallel scans may reuse the verified stored input once.
+func (j Job) retryReason() string {
+	if !j.ParallelScan || j.Retry != nil || !j.RuntimeCleanupComplete || j.InputReceipt == nil || !j.InputReceipt.ContentAvailable ||
+		j.Verdict != "HOLD" || j.Phase == "CANCELLED" || len(j.ConfirmedRejections) != 0 || j.Coverage.AVResult == "detected" {
+		return ""
+	}
+	for _, code := range slices.Concat(j.ReasonCodes, j.ExecutionErrors) {
+		switch code {
+		case "INPUT_HASH_MISMATCH", "REPORT_VALIDATION_FAILED", "BROKEN_MEDIA", "ENCRYPTED_ARCHIVE", "ENCRYPTED_PDF",
+			"HEURISTIC_ALERT", "AV_LIMIT_REACHED", "AV_RECURSION_LIMIT", "ACTIVE_CONTENT_REQUIRES_REVIEW", "DEFINITION_VERSION_UNAVAILABLE":
+			return ""
+		}
+	}
+	if slices.Contains(j.ExecutionErrors, "VM_STOP_FAILED") {
+		return "VM_STOP_FAILED"
+	}
+	if slices.Contains(j.ReasonCodes, "AV_TIME_LIMIT") {
+		return "AV_TIME_LIMIT"
+	}
+	if j.Coverage.AVProcessStatus == "timed_out" || slices.Contains(j.ExecutionErrors, "SCAN_TIMEOUT") {
+		return "SCAN_TIMEOUT"
+	}
+	if (j.Coverage.AVProcessStatus == "failed" || j.Coverage.AVProcessStatus == "not_started") && slices.Contains(j.ReasonCodes, "SCANNER_ERROR") {
+		return "SCANNER_ERROR"
+	}
+	return ""
 }
 
 // pendingRuntime totals the outstanding scan runtime reservations.
@@ -635,6 +701,7 @@ func (b *Broker) recoverScans() error {
 		}
 		run := &scanRun{job: j, directory: r.directory}
 		handled, e := b.recoverStartup(run, r.state)
+		run.scanPossible = !handled || e != nil
 		if !handled {
 			e = b.validateScanRequest(run)
 			if e == nil {

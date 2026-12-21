@@ -30,7 +30,7 @@ type trial struct {
 type entry struct {
 	ID, Ext, Hash, Job, State, Detail string
 	Size, Created, Finished           int64
-	Probe                             bool
+	Probe, LegacyProbe                bool
 	Inspection                        observation
 	Delivery, Output                  string
 	storedStamp, refreshedStamp       string
@@ -40,7 +40,13 @@ type observation struct {
 	Process, Result string
 	Scope           broker.ScanScope
 	Eligible        bool
-	ReleaseReason   string `json:",omitempty"`
+	ReleaseReason   string                  `json:",omitempty"`
+	AttemptID       string                  `json:",omitempty"`
+	EngineResult    string                  `json:",omitempty"`
+	Versions        *broker.ScanVersions    `json:",omitempty"`
+	Diagnostics     *broker.ScanDiagnostics `json:",omitempty"`
+	StopFailure     string                  `json:",omitempty"`
+	Retry           *broker.ScanRetry       `json:",omitempty"`
 }
 
 // These temporary denials can be rechecked by the broker's normal release authorization.
@@ -98,14 +104,28 @@ func run(args []string) error {
  id TEXT PRIMARY KEY, ext TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL,
  created INTEGER NOT NULL, job TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
  detail TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE, suite INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS observations(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE, data BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
  status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', stamp TEXT NOT NULL DEFAULT '')`); err != nil {
 		return err
 	}
+	var hasSuite bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('probes') WHERE name='suite')").Scan(&hasSuite); err != nil {
+		return err
+	}
+	if !hasSuite {
+		// Concurrent recorders may open the old database together.
+		if _, err = db.Exec("ALTER TABLE probes ADD COLUMN suite INTEGER NOT NULL DEFAULT 1"); err != nil {
+			if _, check := db.Exec("SELECT suite FROM probes LIMIT 0"); check != nil {
+				return err
+			}
+		}
+	}
 	t := trial{dir, db}
 	switch {
+	case len(args) == 1 && args[0] == "record":
+		return t.record("other", os.Stdin, false)
 	case len(args) == 2 && args[0] == "record":
 		return t.record(args[1], os.Stdin, false)
 	case (len(args) == 3 || len(args) == 4 && args[3] == "--deliver") && args[0] == "collect" && filepath.IsAbs(args[1]) && filepath.IsAbs(args[2]):
@@ -115,7 +135,7 @@ func run(args []string) error {
 	case len(args) == 1 && args[0] == "weekly":
 		return t.weekly(os.Stdout)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: dejima record EXT < FILE | dejima history | dejima weekly")
+		fmt.Fprintln(os.Stderr, "usage: dejima record [EXT] < FILE | dejima history | dejima weekly")
 		return errors.New("usage")
 	}
 }
@@ -135,58 +155,86 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 		return err
 	}
 	e := entry{ID: hex.EncodeToString(key[:]), Ext: ext, Size: info.Size(), Created: time.Now().Unix(), State: "QUEUED"}
-	queued := false
-	if e.Size > broker.MaxInputBytes {
-		e.State, e.Detail, e.Finished = "SKIPPED", "LIMIT_EXCEEDED", e.Created
+	// Serialize space reservations for pending copies without holding a database write lock during I/O.
+	pending := filepath.Join(t.dir, "pending")
+	if e.Size > broker.MaxParallelBytes {
+		e.Detail = "LIMIT_EXCEEDED"
 	} else {
-		path := filepath.Join(t.dir, "pending", e.ID)
-		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		dir, err := os.Open(pending)
 		if err != nil {
 			return err
 		}
-		// Discard the copy if writing or queue admission fails.
-		defer func() {
-			if !queued {
-				os.Remove(path)
-			}
-		}()
-		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(src, e.Size+1))
-		if err == nil {
-			err = out.Sync()
+		defer dir.Close()
+		if err = unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
+			return err
 		}
-		closeErr := out.Close()
-		after, statErr := src.Stat()
-		if err != nil || closeErr != nil || statErr != nil || n != e.Size || after.Size() != n || !after.ModTime().Equal(info.ModTime()) {
-			return errors.New("incomplete copy")
+		var room bool
+		if err = t.db.QueryRow(`SELECT count(*)<1000 AND coalesce(sum(bytes),0)+?<=?
+ FROM downloads WHERE finished=0 AND job=''`, e.Size, 20*broker.MaxInputBytes).Scan(&room); err != nil {
+			return err
 		}
+		var stats unix.Statfs_t
+		switch {
+		case !room:
+			e.Detail = "QUEUE_FULL"
+		case unix.Fstatfs(int(dir.Fd()), &stats) != nil:
+			e.Detail = "RESOURCE_MONITOR_FAILED"
+		case int64(stats.Bavail)*int64(stats.Bsize) < e.Size+broker.SafetyMargin:
+			e.Detail = "QUOTA_EXCEEDED"
+		}
+	}
+	queued := false
+	var out *os.File
+	if e.Detail == "" {
+		path := filepath.Join(pending, e.ID)
+		out, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			e.Detail = "COPY_FAILED"
+		} else {
+			// Discard the copy if writing or queue admission fails.
+			defer func() {
+				if !queued {
+					os.Remove(path)
+				}
+			}()
+		}
+	}
+	// Fingerprint even an unadmitted file, without buffering it or treating a prefix as a scan.
+	h := sha256.New()
+	var dst io.Writer = h
+	if out != nil {
+		dst = io.MultiWriter(out, h)
+	}
+	n, copyErr := io.Copy(dst, io.NewSectionReader(src, 0, e.Size))
+	if out != nil {
+		copyErr = errors.Join(copyErr, out.Sync(), out.Close())
+	}
+	after, statErr := src.Stat()
+	if copyErr != nil || statErr != nil || n != e.Size || after.Size() != n || !after.ModTime().Equal(info.ModTime()) {
+		e.Detail = "COPY_FAILED"
+	} else {
 		e.Hash = hex.EncodeToString(h.Sum(nil))
 	}
-	// A single admission statement bounds the backlog even during concurrent downloads.
+	if e.Detail != "" {
+		e.State, e.Finished = "SKIPPED", time.Now().Unix()
+		e.Inspection.Process = "not_started"
+	}
 	tx, err := t.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO downloads(id,ext,bytes,digest,created,state,detail,finished)
- SELECT ?,?,?,?,?,?,?,? WHERE ?!=0 OR (SELECT count(*)<1000 AND coalesce(sum(bytes),0)+?<=?
- FROM downloads WHERE finished=0 AND job='')`,
-		e.ID, e.Ext, e.Size, e.Hash, e.Created, e.State, e.Detail, e.Finished, e.Finished, e.Size, 20*broker.MaxInputBytes)
-	if err != nil {
+	if _, err = tx.Exec(`INSERT INTO downloads(id,ext,bytes,digest,created,state,detail,finished)
+ VALUES(?,?,?,?,?,?,?,?)`, e.ID, e.Ext, e.Size, e.Hash, e.Created, e.State, e.Detail, e.Finished); err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		if _, err = tx.Exec(`INSERT INTO downloads(id,ext,bytes,digest,created,state,detail,finished) VALUES(?,?,?,?,?,'SKIPPED','QUEUE_FULL',?)`, e.ID, e.Ext, e.Size, e.Hash, e.Created, e.Created); err != nil {
+	if e.Finished != 0 {
+		if err = writeObservation(tx, e); err != nil {
 			return err
 		}
-		e.State, e.Detail = "SKIPPED", "QUEUE_FULL"
 	}
 	if probe {
-		if _, err = tx.Exec("INSERT INTO probes(id) VALUES(?)", e.ID); err != nil {
+		if _, err = tx.Exec("INSERT INTO probes(id,suite) VALUES(?,?)", e.ID, probeSuite); err != nil {
 			return err
 		}
 	}
@@ -202,9 +250,9 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 
 // entries lets the collector release the database before any service calls.
 func (t trial) entries(pending bool) ([]entry, error) {
-	query := `SELECT id,ext,bytes,digest,created,job,state,detail,finished,id IN (SELECT id FROM probes),observations.data,
+	query := `SELECT id,ext,bytes,digest,created,job,state,detail,finished,suite IS NOT NULL,coalesce(suite=1,0),observations.data,
  coalesce(status,''),coalesce(output,''),coalesce(stamp,'')
- FROM downloads LEFT JOIN observations USING(id) LEFT JOIN deliveries USING(id)`
+ FROM downloads LEFT JOIN probes USING(id) LEFT JOIN observations USING(id) LEFT JOIN deliveries USING(id)`
 	if pending {
 		query += " WHERE finished=0"
 	}
@@ -217,7 +265,7 @@ func (t trial) entries(pending bool) ([]entry, error) {
 	for rows.Next() {
 		var e entry
 		var data []byte
-		if err = rows.Scan(&e.ID, &e.Ext, &e.Size, &e.Hash, &e.Created, &e.Job, &e.State, &e.Detail, &e.Finished, &e.Probe, &data, &e.Delivery, &e.Output, &e.storedStamp); err != nil {
+		if err = rows.Scan(&e.ID, &e.Ext, &e.Size, &e.Hash, &e.Created, &e.Job, &e.State, &e.Detail, &e.Finished, &e.Probe, &e.LegacyProbe, &data, &e.Delivery, &e.Output, &e.storedStamp); err != nil {
 			return nil, err
 		}
 		if data != nil && json.Unmarshal(data, &e.Inspection) != nil {

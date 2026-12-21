@@ -13,6 +13,7 @@ import (
 )
 
 type intakeMetadata struct {
+	ParallelScan bool    `json:"parallel_scan,omitempty"`
 	Source       string  `json:"source"`
 	Key          string  `json:"idempotency_key"`
 	ExpectedType *string `json:"expected_type,omitempty"`

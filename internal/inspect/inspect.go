@@ -20,11 +20,17 @@ import (
 )
 
 const (
-	InputLimit = int64(250 << 20)
-	FileLimit  = int64(100 << 20)
-	TotalLimit = int64(1 << 30)
-	EntryLimit = 10000
+	InputLimit   = int64(250 << 20)
+	AVInputLimit = int64(512 << 20)
+	FileLimit    = int64(100 << 20)
+	TotalLimit   = int64(1 << 30)
+	EntryLimit   = 10000
 )
+
+// Large members are AV-only. A TAR stream may supply more AV inputs but can never authorize release.
+func ValidMemberSize(size int64, format string, structureComplete bool) bool {
+	return size <= FileLimit || !structureComplete && size <= AVInputLimit && (format == "unknown" || format == "tar")
+}
 
 type Metadata struct {
 	DisplayName       string `json:"display_name,omitempty"`
@@ -223,7 +229,7 @@ func ValidateTXT(ctx context.Context, r io.Reader, size int64, metadata Metadata
 
 // Bind the original before any optional parsing or extraction.
 func (v *inspector) original(r io.ReaderAt, size int64) error {
-	if size < 0 || size > InputLimit {
+	if size < 0 || size > AVInputLimit {
 		return fail("LIMIT_EXCEEDED")
 	}
 	h := sha256.New()
@@ -235,6 +241,10 @@ func (v *inspector) original(r io.ReaderAt, size int64) error {
 		return fail("WORKSPACE_IO_ERROR")
 	}
 	v.register("", "", size, h.Sum(nil))
+	// Large originals go to the scanner intact, without entering the format parsers.
+	if size > InputLimit {
+		return fail("LIMIT_EXCEEDED")
+	}
 	return nil
 }
 
@@ -301,6 +311,9 @@ func (v *inspector) check(r io.ReaderAt, metadata Metadata, index, depth int) er
 		if string(magic[:]) == "ustar\x0000" || string(magic[:]) == "ustar  \x00" {
 			kind, format = "container", "tar"
 		}
+	}
+	if parent != "" && size > FileLimit && format != "tar" {
+		return fail("LIMIT_EXCEEDED")
 	}
 	o.Kind = kind
 	if format != "txt" {

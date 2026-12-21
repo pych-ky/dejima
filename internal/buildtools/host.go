@@ -282,6 +282,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		maps.Copy(guestInputs, inputs)
 	}
 	// build-guest accepts only changed sources that no guest binary other than a replaceable one reads.
+	upgradeProfile := options.Worker && workerProfileUpgrade(oldSources, relative, avFixture)
 	guestChanged, inspectorChanged := []string{}, []string{}
 	var acceptedContract, inspectorContractChange map[string]any
 	for _, row := range changed {
@@ -304,6 +305,11 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			if acceptedContract, err = hostBudgetAccountingDelta(filepath.Join(baseline, filepath.FromSlash(name)), oldSHA, filepath.Join(repository, filepath.FromSlash(name)), newSHA); err != nil {
 				return nil, err
 			}
+			delete(guestInputs, name)
+			continue
+		}
+		if upgradeProfile && (name == "experiments/vm/product_linux.go" || name == "experiments/vm/product_definitions_linux.go") {
+			guestChanged = append(guestChanged, name)
 			delete(guestInputs, name)
 			continue
 		}
@@ -372,7 +378,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		record["baseline_sha256"] = artifacts[".build/"+target.name]
 		record["equal"] = record["sha256"] == record["baseline_sha256"]
-		if options.Antivirus || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || (options.Inspector || options.Worker) && inspectorReplaceable["/"+target.name] != "" {
+		if options.Antivirus || upgradeProfile && target.name == "vm-guest" || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || (options.Inspector || options.Worker) && inspectorReplaceable["/"+target.name] != "" {
 			repeat, err := buildRecord(target.name, "linux", filepath.Join(repository, target.module), target.pkg, filepath.Join(staging, target.name+"-repeat"))
 			if err != nil {
 				return nil, err
@@ -409,6 +415,14 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 
 	updates := map[string]any{}
 	renamed := map[string]string{}
+	if upgradeProfile {
+		if replacements["/vm-guest"] == "" {
+			return nil, errors.New("scanner profile upgrade requires the matching VM guest")
+		}
+		if err = replaceAVProfile(repository, staging, old, updates, replacements); err != nil {
+			return nil, err
+		}
+	}
 	if options.Antivirus {
 		if err = upgradeAntivirus(options, repository, staging, old, updates, replacements, renamed, pinned); err != nil {
 			return nil, err
@@ -488,6 +502,9 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 				}
 			}
 		}
+		if upgradeProfile {
+			allowed = append(allowed, "/vm-guest", "/av/product-profile-fixture.json")
+		}
 		if options.Antivirus {
 			allowed = slices.Collect(maps.Keys(replacedPaths))
 		}
@@ -495,6 +512,9 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		guestReplacement = map[string]any{"allowlist": allowed, "changed_guest_sources": guestChanged, "parent_image_sha256": artifacts[".build/base.ext4"], "image_sha256": mustSHA(image), "comparison": comparison, "contract_change": false}
 		if options.Worker {
 			guestReplacement["mode"] = "build-worker"
+			if upgradeProfile {
+				guestReplacement["scanner_profile"] = av.CurrentRevision()
+			}
 			guestReplacement["changed_inspector_sources"] = inspectorChanged
 		}
 		if options.Antivirus {
@@ -694,6 +714,29 @@ func antivirusInput(name, before, after string) bool {
 	return false
 }
 
+// Only the profile may change in the existing set of harmless fixtures.
+func replaceAVProfile(repository, staging string, old, updates map[string]any, files map[string]string) error {
+	profile := filepath.Join(staging, "av")
+	fixture, err := GenerateAVFixtures(repository, profile, filepath.Join(repository, observationSpecification))
+	if err != nil {
+		return err
+	}
+	previous, _ := nested(old, "av_fixture")
+	original, _ := nested(previous, "files_sha256")
+	hashes := fixture["files_sha256"].(map[string]string)
+	if len(original) != len(hashes) {
+		return errors.New("AV fixture set changed")
+	}
+	for name, hash := range hashes {
+		if name != "product-profile-fixture.json" && original[name] != hash {
+			return fmt.Errorf("AV fixture changed: %s", name)
+		}
+	}
+	files["/av/product-profile-fixture.json"] = filepath.Join(profile, "product-profile-fixture.json")
+	updates["av_fixture"] = fixture
+	return nil
+}
+
 // upgradeAntivirus binds the scanner packages and the separately built update libraries to the same release.
 func upgradeAntivirus(options BuildOptions, repository, staging string, old, updates map[string]any, files, renamed, pins map[string]string) error {
 	root := filepath.Join(repository, "experiments/av")
@@ -720,24 +763,9 @@ func upgradeAntivirus(options BuildOptions, repository, staging string, old, upd
 	for _, name := range []string{"image-v1.json", "zip32-v1.json"} {
 		files["/contracts/"+name] = filepath.Join(repository, "experiments/contracts", name)
 	}
-	profile := filepath.Join(staging, "av")
-	fixture, err := GenerateAVFixtures(repository, profile, filepath.Join(repository, observationSpecification))
-	if err != nil {
+	if err = replaceAVProfile(repository, staging, old, updates, files); err != nil {
 		return err
 	}
-	previous, _ := nested(old, "av_fixture")
-	original, _ := nested(previous, "files_sha256")
-	hashes := fixture["files_sha256"].(map[string]string)
-	if len(original) != len(hashes) {
-		return errors.New("AV fixture set changed")
-	}
-	for name, hash := range hashes {
-		if name != "product-profile-fixture.json" && original[name] != hash {
-			return fmt.Errorf("AV fixture changed: %s", name)
-		}
-	}
-	files["/av/product-profile-fixture.json"] = filepath.Join(profile, "product-profile-fixture.json")
-	updates["av_fixture"] = fixture
 	config := filepath.Join(staging, "fixed-adapter.json")
 	if err = saveNewJSON(config, binding); err != nil {
 		return err

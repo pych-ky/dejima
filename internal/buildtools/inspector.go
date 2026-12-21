@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"filegate.local/filegate/internal/av"
 )
 
 // build-inspector may replace only the guest binaries that compile the ZIP inspector and the installed ZIP contract.
@@ -22,6 +24,19 @@ func pdfInspectorModules(before map[string]any, after map[string]string) bool {
 		after["go.sum"] == "fb0d3f48f1bb83423d6164cae7f59fdaac4072bb01290c3f28a50304be926a22"
 }
 
+// Pin both sides of the VM input size and definition profile change.
+func workerProfileUpgrade(before map[string]any, after map[string]string, fixture map[string]any) bool {
+	const input = "experiments/vm/product_linux.go"
+	const definitions = "experiments/vm/product_definitions_linux.go"
+	var revision av.Revision
+	body, err := json.Marshal(fixture["source_profile"])
+	return err == nil && json.Unmarshal(body, &revision) == nil && revision == av.PreviousProfile() &&
+		before[input] == "e616763fbade02781531151a1bcb37f06e2d0fd6261a470e293c2f08b2373dbf" &&
+		after[input] == "eca765b59caa4f194d1ed0b669ee5fb3b2b83a79f833e763c5c3d5ca63378ad1" &&
+		before[definitions] == "72fc7050c631bd77a07e54e6c38509310cce5a02603ce7322a7709a880716698" &&
+		after[definitions] == "8223afd3e91536ff43e85036f30fbb72572d511bfce0379a43cd0f61ae28bd8a"
+}
+
 // The reviewed ZIP32 Profile 2 contract keeps the Profile 1 file name and installed path; both byte versions are pinned.
 const (
 	zipContract          = "experiments/contracts/zip32-v1.json"
@@ -35,7 +50,8 @@ const (
 func guestChange(name string, imageInput bool, targetInputs map[string]map[string]bool, options BuildOptions) (string, error) {
 	if options.Worker && !imageInput {
 		switch name {
-		case "cmd/filegate-worker/main.go", "internal/inspect/inspect.go", "internal/inspect/archive.go", "internal/inspect/zip.go", "internal/inspect/ooxml.go", "internal/inspect/pdf.go", "internal/av/scan.go":
+		case "cmd/filegate-worker/main.go", "internal/inspect/inspect.go", "internal/inspect/archive.go", "internal/inspect/zip.go", "internal/inspect/ooxml.go", "internal/inspect/pdf.go",
+			"internal/av/scan.go", "internal/av/normalize.go", "internal/av/types.go", "internal/av/profile.go", "internal/av/revision.go":
 			return "inspector", inspectorReaders(name, targetInputs)
 		}
 	}

@@ -306,6 +306,7 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	defer runner.Close()
 	slot, e := r.AcquireSlot(o.out, lock, resources)
 	if e != nil {
+		Map(summary, "termination")["reason_code"] = "SLOT_ACQUISITION_FAILED"
 		return e
 	}
 	if e = CaptureSlot(o.out, slot, req); e != nil {
@@ -482,6 +483,9 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	allowed := map[string]bool{"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true, "HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true, "WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true, "INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true}
 	if !allowed[reason] {
 		reason = "INCOMPLETE_REQUIRED_CHECKS"
+	}
+	if !verified && Str(native, "error") == "NATIVE_IPC_UNAVAILABLE" && !Bool(native, "qemu_started") {
+		reason = "NATIVE_IPC_UNAVAILABLE"
 	}
 	summary["termination"] = Object{"all_exited": Bool(Map(native, "terminal"), "all_exited"), "identity_verified": verified, "stop_failed": !verified, "reason_code": reason}
 	if kind == "native_guardian" {

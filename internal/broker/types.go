@@ -1,13 +1,18 @@
 // Job, intake and coverage contracts returned by the broker.
 package broker
 
-import "fmt"
+import (
+	"fmt"
+
+	"filegate.local/filegate/internal/inspect"
+)
 
 const (
-	MaxInputBytes  int64 = 250 << 20
-	OriginalBudget int64 = 5 << 30
-	SafetyMargin   int64 = 2 << 30
-	Stage0Passed         = true
+	MaxInputBytes          = inspect.InputLimit
+	MaxParallelBytes       = inspect.AVInputLimit
+	OriginalBudget   int64 = 5 << 30
+	SafetyMargin     int64 = 2 << 30
+	Stage0Passed           = true
 )
 
 type Config struct {
@@ -43,6 +48,7 @@ type RejectionEvidence struct {
 }
 
 type Request struct {
+	ParallelScan      bool    `json:"parallel_scan,omitempty"`
 	URL               string  `json:"url,omitempty"`
 	IdempotencyKey    string  `json:"idempotency_key"`
 	SourceKind        string  `json:"source_kind"`
@@ -52,6 +58,14 @@ type Request struct {
 	DeclaredMediaType *string `json:"declared_media_type,omitempty"`
 	ExpectedType      *string `json:"expected_type,omitempty"`
 	ExpectedSHA256    *string `json:"expected_sha256,omitempty"`
+}
+
+// Use the same upper bound for reserving space and copying the upload.
+func (r Request) inputLimit() int64 {
+	if r.ParallelScan {
+		return MaxParallelBytes
+	}
+	return MaxInputBytes
 }
 
 type InputReceipt struct {
@@ -72,7 +86,18 @@ type JobPage struct {
 	NextCursor    string `json:"next_cursor,omitempty"`
 }
 
+type ScanRetry struct {
+	AttemptID   string           `json:"attempt_id"`
+	Reason      string           `json:"reason"`
+	StopFailure string           `json:"stop_failure,omitempty"`
+	VMUnstarted bool             `json:"vm_unstarted,omitempty"`
+	Diagnostics *ScanDiagnostics `json:"diagnostics,omitempty"`
+}
+
 type Job struct {
+	ParallelScan           bool                `json:"parallel_scan,omitempty"`
+	Retry                  *ScanRetry          `json:"retry,omitempty"`
+	StopFailure            string              `json:"stop_failure,omitempty"`
 	SchemaVersion          string              `json:"schema_version"`
 	JobID                  string              `json:"job_id"`
 	DisplayName            string              `json:"display_name,omitempty"`

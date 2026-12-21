@@ -54,7 +54,7 @@ func inputs(format inspect.Result) ([]ObjectResult, []string, error) {
 			}
 			continue
 		}
-		if !validDigest(object.SHA256) || object.ByteSize < 0 || object.ByteSize > inspect.InputLimit || object.AVExclusionReason != "" {
+		if !validDigest(object.SHA256) || object.ByteSize < 0 || object.ByteSize > inspect.AVInputLimit || object.AVExclusionReason != "" {
 			return nil, nil, invalid
 		}
 		path := "/job/input/object"
@@ -63,7 +63,7 @@ func inputs(format inspect.Result) ([]ObjectResult, []string, error) {
 				return nil, nil, invalid
 			}
 		} else {
-			if !storedName.MatchString(object.Path) || names[object.Path] || object.ByteSize > inspect.FileLimit {
+			if !storedName.MatchString(object.Path) || names[object.Path] || !inspect.ValidMemberSize(object.ByteSize, object.Format, format.StructureChecksComplete) {
 				return nil, nil, invalid
 			}
 			names[object.Path] = true
@@ -99,40 +99,51 @@ func Run(ctx context.Context, format inspect.Result) Result {
 		return pending
 	}
 	result := Result{SchemaVersion: 1, ProfileID: ProfileID, ProcessStatus: "failed", AVResult: "inconclusive", Binding: binding, RequiredInputCount: len(objects), Objects: objects, ReasonCodes: []string{}, ConfirmedDetections: []Detection{}}
-	if !environment() || ctx.Err() != nil || verifyRuntime(ctx, profile, binding) != nil {
+	// Preserve a deadline failure even when the scanner has no exit code.
+	beforeStart := func(err error) Result {
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.ProcessStatus = "timed_out"
+		}
 		finalize(&result)
 		return result
+	}
+	if !environment() || ctx.Err() != nil || verifyRuntime(ctx, profile, binding) != nil {
+		return beforeStart(ctx.Err())
 	}
 	verified := make([]string, 0, len(paths))
 	for index, object := range objects {
 		if err := hashFile(ctx, paths[index], object.ByteSize, object.SHA256, false); err != nil {
-			if index == 0 {
-				finalize(&result)
-				return result
-			}
 			// Keep failed members in the report, never in the scanner's input list.
 			objects[index].verificationFailure = verificationReason(err)
+			if errors.Is(err, hashMismatch) {
+				markError(&objects[index], "INPUT_HASH_MISMATCH")
+			}
+			if index == 0 || ctx.Err() != nil {
+				return beforeStart(ctx.Err())
+			}
 			continue
 		}
 		verified = append(verified, paths[index])
 	}
 	if os.Mkdir(work, 0700) != nil {
-		finalize(&result)
-		return result
+		return beforeStart(ctx.Err())
 	}
 	list, err := os.OpenFile(work+"/inputs.list", os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
-		finalize(&result)
-		return result
+		return beforeStart(ctx.Err())
 	}
 	_, writeErr := io.WriteString(list, strings.Join(verified, "\n")+"\n")
 	syncErr, closeErr := list.Sync(), list.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
-		finalize(&result)
-		return result
+		return beforeStart(ctx.Err())
 	}
 	defer func() { os.Remove(work + "/inputs.list"); os.Remove(work) }()
-	execution, cancel := context.WithCancel(ctx)
+	// The VM's five-minute clock starts before the worker. Leave time to recheck inputs and send a partial report.
+	limit := 4 * time.Minute
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)-time.Minute)
+	}
+	execution, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	stdout, stderr := newCapture(StdoutLimit, cancel), newCapture(StderrLimit, cancel)
 	command := exec.CommandContext(execution, scanner, arguments(profile, work)...)
@@ -140,19 +151,21 @@ func Run(ctx context.Context, format inspect.Result) Result {
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "LANG=C", "HOME=" + work, "TMPDIR=" + work, "TMP=" + work, "TEMP=" + work}
 	command.Stdout, command.Stderr = stdout, stderr
 	command.WaitDelay = 2 * time.Second
-	if command.Start() != nil {
-		finalize(&result)
-		return result
+	if err := command.Start(); err != nil {
+		return beforeStart(err)
 	}
 	waitErr := command.Wait()
 	exit := command.ProcessState.ExitCode()
 	result.ExitCode = &exit
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(execution.Err(), context.DeadlineExceeded) {
 		result.ProcessStatus = "timed_out"
 	} else if (waitErr == nil && exit == 0) || (exit == 1 && !stdout.overflow && !stderr.overflow && ctx.Err() == nil) {
 		result.ProcessStatus = "completed"
 	}
 	result.BindingVerified = verifyRuntime(ctx, profile, binding) == nil
+	if result.BindingVerified {
+		result.DefinitionVersions = definitionVersions(profile)
+	}
 	for index, object := range result.Objects {
 		if object.verificationFailure != "" {
 			continue

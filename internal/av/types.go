@@ -2,10 +2,10 @@
 package av
 
 const (
-	ProfileID           = "filegate-standard-av-1.4.7-limited-v2"
+	ProfileID           = "filegate-standard-av-1.4.7-limited-v3"
 	ProfilePath         = "/av/product-profile.json"
 	ManifestPath        = "/av/scan-manifest.json"
-	ConfigurationSHA256 = "08eaa97d240dde9866c14e709bbf937dbff04c068e28676e690146b150ae7477"
+	ConfigurationSHA256 = "cdb75bf0da0b591b08725c2dc51999860db6f5ef708145559d7e52117b8324ed"
 	BinarySHA256        = "5baeaa9e23e114297a6a646d7d512cb4c34641f419085aa80c79bcf9ab4122ee"
 )
 
@@ -13,6 +13,12 @@ type Definition struct {
 	Name     string `json:"name"`
 	SHA256   string `json:"sha256"`
 	ByteSize int64  `json:"byte_size"`
+}
+
+type DefinitionVersions struct {
+	Main     uint32 `json:"main"`
+	Daily    uint32 `json:"daily"`
+	Bytecode uint32 `json:"bytecode"`
 }
 
 // Profile is installed by the trusted image builder, never supplied by an input.
@@ -44,6 +50,7 @@ type ObjectResult struct {
 	Status              string `json:"status"`
 	ReasonCode          string `json:"reason_code"`
 	SignatureSHA256     string `json:"signature_sha256"`
+	SignatureName       string `json:"signature_name"`
 	InputVerified       bool   `json:"input_verified"`
 	NormalResultPresent bool   `json:"normal_result_present"`
 	verificationFailure string
@@ -57,24 +64,32 @@ type Detection struct {
 	SignatureSHA256 string `json:"signature_sha256"`
 }
 
+type TIFFWarning struct {
+	Field uint32 `json:"field"`
+	End   uint64 `json:"end"`
+	Size  uint64 `json:"size"`
+}
+
 type Result struct {
-	SchemaVersion       int            `json:"schema_version"`
-	ProfileID           string         `json:"profile_id"`
-	ProcessStatus       string         `json:"process_status"`
-	AVResult            string         `json:"av_result"`
-	ResultsComplete     bool           `json:"results_complete"`
-	BindingVerified     bool           `json:"binding_verified"`
-	Binding             *Binding       `json:"binding"`
-	RequiredInputCount  int            `json:"required_input_count"`
-	NormalResultCount   int            `json:"normal_result_count"`
-	ExitCode            *int           `json:"exit_code"`
-	StdoutBytes         int64          `json:"stdout_bytes"`
-	StdoutSHA256        string         `json:"stdout_sha256"`
-	StderrBytes         int64          `json:"stderr_bytes"`
-	StderrSHA256        string         `json:"stderr_sha256"`
-	ReasonCodes         []string       `json:"reason_codes"`
-	Objects             []ObjectResult `json:"objects"`
-	ConfirmedDetections []Detection    `json:"confirmed_detections"`
+	SchemaVersion       int                 `json:"schema_version"`
+	ProfileID           string              `json:"profile_id"`
+	ProcessStatus       string              `json:"process_status"`
+	AVResult            string              `json:"av_result"`
+	ResultsComplete     bool                `json:"results_complete"`
+	BindingVerified     bool                `json:"binding_verified"`
+	Binding             *Binding            `json:"binding"`
+	DefinitionVersions  *DefinitionVersions `json:"definition_versions"`
+	RequiredInputCount  int                 `json:"required_input_count"`
+	NormalResultCount   int                 `json:"normal_result_count"`
+	ExitCode            *int                `json:"exit_code"`
+	StdoutBytes         int64               `json:"stdout_bytes"`
+	StdoutSHA256        string              `json:"stdout_sha256"`
+	StderrBytes         int64               `json:"stderr_bytes"`
+	StderrSHA256        string              `json:"stderr_sha256"`
+	TIFFWarnings        []TIFFWarning       `json:"tiff_warnings,omitempty"`
+	ReasonCodes         []string            `json:"reason_codes"`
+	Objects             []ObjectResult      `json:"objects"`
+	ConfirmedDetections []Detection         `json:"confirmed_detections"`
 }
 
 func NotStarted(reason string) Result {

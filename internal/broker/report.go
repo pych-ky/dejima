@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"filegate.local/filegate/internal/av"
+	"filegate.local/filegate/internal/inspect"
 	updatecontrol "filegate.local/filegate/internal/update"
 	"filegate.local/filegate/internal/vmbridge"
 )
@@ -170,7 +171,7 @@ func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string,
 			}
 		} else {
 			parent, exists := objects[o.ParentID]
-			if !exists || parent.Kind != "container" || o.ByteSize > 100<<20 {
+			if !exists || parent.Kind != "container" || !inspect.ValidMemberSize(o.ByteSize, o.Format, r.StructureChecksComplete) {
 				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 			}
 			if o.Format == "ooxml-part" && parent.Format != "docx" && parent.Format != "xlsx" {

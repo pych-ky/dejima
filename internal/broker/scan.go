@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,14 +23,16 @@ const rawReservation int64 = 4 << 30
 const controlReservation int64 = 64 << 20
 
 type scanRun struct {
-	job        Job
-	directory  string
-	stopped    chan struct{}
-	accepted   chan struct{}
-	stopOnce   sync.Once
-	stopReason string
-	definition *updatecontrol.ScanDefinition
-	progress   *ScanProgress
+	job          Job
+	directory    string
+	scanPossible bool
+	stopped      chan struct{}
+	accepted     chan struct{}
+	stopOnce     sync.Once
+	stopReason   string
+	stopFailure  string
+	definition   *updatecontrol.ScanDefinition
+	progress     *ScanProgress
 }
 
 // stop requests that the scan finish as interrupted.
@@ -374,10 +377,17 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 	j.Coverage.RequiredAVInputCount = report.Result.RequiredAVInputCount
 	j.Coverage.ProfileID = report.AV.ProfileID
 	j.Coverage.AVProcessStatus = report.AV.ProcessStatus
+	// A failed adapter can return a report without ever launching the engine.
+	if report.AV.ExitCode == nil {
+		j.Coverage.AVProcessStatus = "not_started"
+		if report.AV.ProcessStatus == "timed_out" {
+			j.ExecutionErrors = append(j.ExecutionErrors, "SCAN_TIMEOUT")
+		}
+	}
 	j.Coverage.AVResult = report.AV.AVResult
 	// The engine saw only the submitted bytes. A failed extraction leaves the overall result open.
 	if j.Coverage.AVResult == "clean" && len(report.Result.Reasons) > 0 {
-		if j.ScanDetails.Scope != nil && j.ScanDetails.Scope.UnreadEntries > 0 {
+		if scope := j.ScanDetails.Scope; scope != nil && (scope.UnreadEntries > 0 || scope.LargeMembers > 0) {
 			j.Coverage.AVResult = "inconclusive"
 		}
 		switch report.Result.Reasons[0] {
@@ -400,6 +410,14 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 		j.ReasonCodes = append([]string(nil), report.Result.Reasons...)
 		if len(report.avValidation.ConfirmedRejections) != 0 {
 			j.ReasonCodes = append(j.ReasonCodes, "MALWARE_DETECTED")
+		}
+	} else {
+		j.ReasonCodes = append([]string{"INCOMPLETE_REQUIRED_CHECKS"}, report.Result.Reasons...)
+	}
+	// Recovery may finish this attempt without a live report.
+	for _, code := range report.AV.ReasonCodes {
+		if !slices.Contains(j.ReasonCodes, code) {
+			j.ReasonCodes = append(j.ReasonCodes, code)
 		}
 	}
 	if writeJobAndAttempt(ctx, tx, j) != nil {

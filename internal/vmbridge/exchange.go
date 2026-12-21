@@ -263,7 +263,7 @@ func (x *exchange) transfer(source *os.File, before unix.Stat_t, header []byte, 
 
 // workspaceError classifies the workspace observation as an error.
 func (x *exchange) workspaceError(m object) bool {
-	if !fields(m, "event reason job_id attempt_id input_sha256 byte_size policy_digest workspace") || m["reason"] != "WORKSPACE_IO_ERROR" || m["job_id"] != x.request["job_id"] || m["attempt_id"] != x.request["attempt_id"] || m["input_sha256"] != x.request["expected_sha256"] || !integer(m["byte_size"], 0, inputLimit) || m["byte_size"] != x.request["byte_size"] || m["policy_digest"] != x.request["policy_digest"] {
+	if !fields(m, "event reason job_id attempt_id input_sha256 byte_size policy_digest workspace") || m["reason"] != "WORKSPACE_IO_ERROR" || m["job_id"] != x.request["job_id"] || m["attempt_id"] != x.request["attempt_id"] || m["input_sha256"] != x.request["expected_sha256"] || !integer(m["byte_size"], 0, InputLimit) || m["byte_size"] != x.request["byte_size"] || m["policy_digest"] != x.request["policy_digest"] {
 		return false
 	}
 	w, ok := m["workspace"].(object)

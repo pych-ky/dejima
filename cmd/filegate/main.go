@@ -250,7 +250,7 @@ func command(c *http.Client, data string, args []string) int {
 
 // submitMetadata delivers a file, URL or upload using already-validated descriptor metadata.
 func submitMetadata(ctx context.Context, c *http.Client, data, kind string, metadata intakeMetadata) int {
-	r := broker.Request{IdempotencyKey: metadata.Key, ExpectedType: metadata.ExpectedType, ExpectedSHA256: metadata.ExpectedHash}
+	r := broker.Request{IdempotencyKey: metadata.Key, ExpectedType: metadata.ExpectedType, ExpectedSHA256: metadata.ExpectedHash, ParallelScan: metadata.ParallelScan}
 	switch kind {
 	case "url":
 		r.SourceKind, r.URL = "url", metadata.Source
