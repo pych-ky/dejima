@@ -77,7 +77,7 @@ func (b *Broker) originalDeletionJob(ctx context.Context, jobID string) (Job, er
 		return j, err
 	}
 	if j.JobID != jobID || j.InputReceipt == nil || !identifier(j.InputReceipt.ObjectID) || !strings.HasPrefix(j.InputReceipt.ObjectID, "object_") ||
-		!validDigest(j.InputReceipt.SHA256) || j.InputReceipt.ByteSize < 0 || j.InputReceipt.ByteSize > MaxInputBytes {
+		!validDigest(j.InputReceipt.SHA256) || j.InputReceipt.ByteSize < 0 || j.InputReceipt.ByteSize > MaxParallelBytes {
 		return j, failure("INPUT_MISSING", 409)
 	}
 	if !j.Terminal() || !j.RuntimeCleanupComplete || b.active[jobID] != nil || b.scanActive != nil && b.scanActive.job.JobID == jobID {

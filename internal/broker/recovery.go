@@ -20,11 +20,11 @@ func (b *Broker) verifyObject(path, digest string, size int64) error {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() != size || size < 0 || size > MaxInputBytes {
+	if err != nil || info.Size() != size || size < 0 || size > MaxParallelBytes {
 		return failure("INPUT_HASH_MISMATCH", 409)
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, MaxInputBytes+1))
+	n, err := io.Copy(h, io.LimitReader(f, MaxParallelBytes+1))
 	if err != nil || n != size || hex.EncodeToString(h.Sum(nil)) != digest {
 		return failure("INPUT_HASH_MISMATCH", 409)
 	}
@@ -305,6 +305,18 @@ func (b *Broker) Rescan(ctx context.Context, id string) (Job, error) {
 	if err = b.admission(tx, 0); err != nil {
 		return Job{}, err
 	}
+	j.Retry = nil
+	j, err = b.queueRescan(ctx, tx, j)
+	if err != nil || tx.Commit() != nil {
+		return Job{}, storageError()
+	}
+	b.wakeScan()
+	return j, nil
+}
+
+// The old attempt and the single replacement queue entry commit atomically.
+func (b *Broker) queueRescan(ctx context.Context, tx *sql.Tx, j Job) (Job, error) {
+	j.StopFailure, j.Progress, j.NextAllowedAt = "", nil, nil
 	j.AttemptID = newID("attempt")
 	j.UpdateID, j.WaitReason = "", ""
 	j.Phase = "FINISHED"
@@ -323,16 +335,15 @@ func (b *Broker) Rescan(ctx context.Context, id string) (Job, error) {
 		j.ReasonCodes = []string{}
 		j.FinishedAt = ""
 		j.RuntimeCleanupComplete = false
-		if _, err = tx.Exec("INSERT INTO scan_queue(job_id,attempt_id) VALUES(?,?)", id, j.AttemptID); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO scan_queue(job_id,attempt_id) VALUES(?,?)", j.JobID, j.AttemptID); err != nil {
 			return Job{}, storageError()
 		}
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO attempts(id,job_id,data) VALUES(?,?,?)", j.AttemptID, id, encode(j)); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO attempts(id,job_id,data) VALUES(?,?,?)", j.AttemptID, j.JobID, encode(j)); err != nil {
 		return Job{}, storageError()
 	}
-	if writeJob(ctx, tx, j) != nil || tx.Commit() != nil {
+	if writeJob(ctx, tx, j) != nil {
 		return Job{}, storageError()
 	}
-	b.wakeScan()
 	return j, nil
 }

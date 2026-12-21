@@ -37,7 +37,7 @@ func validStart(start startRequest) bool {
 	if start.Fixture != "product-inspect" {
 		return start.Size >= 0 && start.Size <= 1024*1024 && len(start.SHA256) == 64 && start.JobID == "probe-job" && start.AttemptID == "probe-attempt" && start.Policy == "stage0-synthetic-only" && len(start.Metadata) == 0 && isFixture(start.Fixture)
 	}
-	if start.Size < 0 || start.Size > 250*1024*1024 || start.Policy != productPolicy || !regexp.MustCompile(`^job_[0-9a-f]{32}$`).MatchString(start.JobID) || !regexp.MustCompile(`^attempt_[0-9a-f]{32}$`).MatchString(start.AttemptID) || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(start.SHA256) || len(start.Metadata) == 0 || len(start.Metadata) > 16384 {
+	if start.Size < 0 || start.Size > 512*1024*1024 || start.Policy != productPolicy || !regexp.MustCompile(`^job_[0-9a-f]{32}$`).MatchString(start.JobID) || !regexp.MustCompile(`^attempt_[0-9a-f]{32}$`).MatchString(start.AttemptID) || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(start.SHA256) || len(start.Metadata) == 0 || len(start.Metadata) > 16384 {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(start.Metadata))

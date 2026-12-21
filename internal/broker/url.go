@@ -33,13 +33,22 @@ func (b *Broker) startNextURLLocked() {
 	go func() { b.acquireInput(ctx, next.request, nil, next.job, next.objectID, run) }()
 }
 
+// Only live parallel uploads can exceed the ordinary reservation.
+func (b *Broker) reservedInputBytes(count int64) int64 {
+	reserved := count * MaxInputBytes
+	for _, run := range b.active {
+		reserved += run.extra
+	}
+	return reserved
+}
+
 // pendingInputs totals the bytes reserved for pending input acquisition.
 func (b *Broker) pendingInputs(q queryer) (int64, error) {
 	var count int64
 	if q.QueryRowContext(context.Background(), "SELECT count(*) FROM reservations").Scan(&count) != nil {
 		return 0, storageError()
 	}
-	pending := count * MaxInputBytes
+	pending := b.reservedInputBytes(count)
 	for id, run := range b.active {
 		var owned int
 		if q.QueryRowContext(context.Background(), "SELECT count(*) FROM reservations WHERE job_id=?", id).Scan(&owned) != nil {

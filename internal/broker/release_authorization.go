@@ -16,7 +16,7 @@ import (
 // completeScanReport checks that the scan completed every check required for release.
 func completeScanReport(report scanReport) bool {
 	r, a := report.Result, report.AV
-	return report.ReportComplete && report.ManifestComplete && r.StructureStatus == "ACCEPT_FORMAT_STRUCTURE" &&
+	return report.Input.ByteSize <= MaxInputBytes && report.ReportComplete && report.ManifestComplete && r.StructureStatus == "ACCEPT_FORMAT_STRUCTURE" &&
 		r.StructureChecksComplete && r.FormatChecksComplete && len(r.Manifest) != 0 && len(r.Reasons) == 0 &&
 		len(r.ConfirmedRejections) == 0 && a.ProcessStatus == "completed" && a.AVResult == "clean" && a.ResultsComplete &&
 		a.BindingVerified && a.Binding != nil && !a.Binding.FixtureDefinitionsOnly && a.ExitCode != nil && *a.ExitCode == 0 &&

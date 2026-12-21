@@ -14,13 +14,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"filegate.local/filegate/internal/inspect"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	requestLimit = 16384
 	reportLimit  = 32 << 20
-	inputLimit   = 250 << 20
+	InputLimit   = inspect.AVInputLimit
 	policy       = "filegate-product-scan-v4"
 )
 

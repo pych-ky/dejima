@@ -128,13 +128,12 @@ func readRuntimeEvidence(run *scanRun, path, digest string, limit int64) ([]byte
 }
 
 // validateRecoveryEvidence verifies that saved recovery proof matches the current scan attempt.
-func validateRecoveryEvidence(run *scanRun, summary runtimeSummary) error {
+func validateRecoveryEvidence(run *scanRun, summary runtimeSummary, complete *cleanupComplete) error {
 	if summary.RecoveryEvidence.Path != "cleanup-complete.json" || run.job.InputReceipt == nil {
 		return failure("VM_STOP_FAILED", 503)
 	}
 	body, err := readRuntimeEvidence(run, "cleanup-complete.json", summary.RecoveryEvidence.SHA256, 64<<10)
-	var complete cleanupComplete
-	if err != nil || strictJSON(body, &complete) != nil {
+	if err != nil || strictJSON(body, complete) != nil {
 		return failure("VM_STOP_FAILED", 503)
 	}
 	if _, err = requiredFields(body, "schema", "job_id", "attempt_id", "input_sha256", "byte_size", "kind", "cleanup_intent_sha256", "stop_proof_sha256", "raw_reclaimed", "external_directories_reclaimed"); err != nil {

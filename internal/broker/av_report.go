@@ -15,14 +15,34 @@ type avReportValidation struct {
 
 // validateAVFields checks the required fields of the antivirus result.
 func validateAVFields(body json.RawMessage) error {
-	names := []string{"schema_version", "profile_id", "process_status", "av_result", "results_complete", "binding_verified", "binding", "required_input_count", "normal_result_count", "exit_code", "stdout_bytes", "stdout_sha256", "stderr_bytes", "stderr_sha256", "reason_codes", "objects", "confirmed_detections"}
+	names := []string{"schema_version", "profile_id", "process_status", "av_result", "results_complete", "binding_verified", "binding", "definition_versions", "required_input_count", "normal_result_count", "exit_code", "stdout_bytes", "stdout_sha256", "stderr_bytes", "stderr_sha256", "reason_codes", "objects", "confirmed_detections"}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || len(fields) != len(names) {
+	if json.Unmarshal(body, &fields) != nil {
+		return failure("REPORT_VALIDATION_FAILED", 409)
+	}
+	if raw, ok := fields["tiff_warnings"]; ok {
+		var warnings []json.RawMessage
+		if json.Unmarshal(raw, &warnings) != nil || len(warnings) == 0 || len(warnings) > 10001 {
+			return failure("REPORT_VALIDATION_FAILED", 409)
+		}
+		for _, warning := range warnings {
+			if _, err := requiredFields(warning, "field", "end", "size"); err != nil {
+				return failure("REPORT_VALIDATION_FAILED", 409)
+			}
+		}
+		delete(fields, "tiff_warnings")
+	}
+	if len(fields) != len(names) {
 		return failure("REPORT_VALIDATION_FAILED", 409)
 	}
 	for _, name := range names {
 		value, ok := fields[name]
-		if !ok || (bytes.Equal(value, []byte("null")) && name != "binding" && name != "exit_code") {
+		if !ok || (bytes.Equal(value, []byte("null")) && name != "binding" && name != "exit_code" && name != "definition_versions") {
+			return failure("REPORT_VALIDATION_FAILED", 409)
+		}
+	}
+	if !bytes.Equal(fields["definition_versions"], []byte("null")) {
+		if _, err := requiredFields(fields["definition_versions"], "main", "daily", "bytecode"); err != nil {
 			return failure("REPORT_VALIDATION_FAILED", 409)
 		}
 	}
@@ -45,7 +65,7 @@ func validateAVFields(body json.RawMessage) error {
 					return failure("REPORT_VALIDATION_FAILED", 409)
 				}
 			case "objects":
-				_, err = requiredFields(value, "object_id", "sha256", "byte_size", "status", "reason_code", "signature_sha256", "input_verified", "normal_result_present")
+				_, err = requiredFields(value, "object_id", "sha256", "byte_size", "status", "reason_code", "signature_sha256", "signature_name", "input_verified", "normal_result_present")
 			case "confirmed_detections":
 				_, err = requiredFields(value, "object_id", "sha256", "byte_size", "reason_code", "signature_sha256")
 			}
@@ -64,7 +84,13 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 		return avReportValidation{}, failure("REPORT_VALIDATION_FAILED", 409)
 	}
 	validated := avReportValidation{ConfirmedRejections: []formatRejection{}}
+	if v := a.DefinitionVersions; v != nil && (!a.BindingVerified || a.Binding == nil || a.Binding.FixtureDefinitionsOnly || v.Main == 0 || v.Daily == 0 || v.Bytecode == 0) {
+		return invalid()
+	}
 	if a.SchemaVersion != 1 || a.ProfileID != av.ProfileID || a.ReasonCodes == nil || a.Objects == nil || a.ConfirmedDetections == nil {
+		return invalid()
+	}
+	if len(a.TIFFWarnings) != 0 && !a.ValidTIFFWarnings() {
 		return invalid()
 	}
 	if a.ProcessStatus == "not_started" {
@@ -98,7 +124,7 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 		return invalid()
 	}
 	if a.ExitCode == nil {
-		if a.ProcessStatus != "failed" || a.BindingVerified || a.StdoutBytes != 0 || a.StdoutSHA256 != "" || a.StderrBytes != 0 || a.StderrSHA256 != "" {
+		if a.BindingVerified || a.StdoutBytes != 0 || a.StdoutSHA256 != "" || a.StderrBytes != 0 || a.StderrSHA256 != "" {
 			return invalid()
 		}
 	} else {
@@ -110,31 +136,30 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 	reasons := make(map[string]bool)
 	switch a.ProcessStatus {
 	case "completed":
-		if a.ExitCode == nil || (*a.ExitCode != 0 && *a.ExitCode != 1) || !a.BindingVerified || a.StdoutBytes > 4<<20 || a.StderrBytes != 0 {
+		if a.ExitCode == nil || (*a.ExitCode != 0 && *a.ExitCode != 1) || !a.BindingVerified || a.StdoutBytes > 4<<20 || a.StderrBytes != 0 && len(a.TIFFWarnings) == 0 {
 			return invalid()
 		}
 	case "failed":
 		reasons["SCANNER_ERROR"] = true
 	case "timed_out":
-		if a.ExitCode == nil {
-			return invalid()
-		}
 		reasons["SCAN_TIMEOUT"] = true
 	default:
 		return invalid()
 	}
-	if !a.BindingVerified {
+	if !a.BindingVerified && a.ExitCode != nil {
 		reasons["SCANNER_ERROR"] = true
+	} else if a.BindingVerified && !a.Binding.FixtureDefinitionsOnly && a.DefinitionVersions == nil {
+		reasons["DEFINITION_VERSION_UNAVAILABLE"] = true
 	}
 	complete, allClean, found := true, true, false
 	detections := make(map[string]av.Detection)
 	for _, object := range a.Objects {
 		input, exists := required[object.ObjectID]
-		if !exists || object.SHA256 != input.SHA256 || object.ByteSize != input.ByteSize {
+		if !exists || object.SHA256 != input.SHA256 || object.ByteSize != input.ByteSize || !object.ValidSignature() {
 			return invalid()
 		}
 		delete(required, object.ObjectID)
-		if a.ExitCode == nil && (object.Status != "pending" || object.InputVerified || object.NormalResultPresent) {
+		if a.ExitCode == nil && (object.InputVerified || object.NormalResultPresent || object.Status != "pending" && object.ReasonCode != "INPUT_HASH_MISMATCH") {
 			return invalid()
 		}
 		if object.NormalResultPresent {
@@ -165,7 +190,7 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 				detections[object.ObjectID] = av.Detection{ObjectID: object.ObjectID, SHA256: object.SHA256, ByteSize: object.ByteSize, ReasonCode: object.ReasonCode, SignatureSHA256: object.SignatureSHA256}
 			}
 		case "hold":
-			if (object.ReasonCode != "LIMIT_EXCEEDED" && object.ReasonCode != "ENCRYPTED_ARCHIVE" && object.ReasonCode != "ACTIVE_CONTENT_REQUIRES_REVIEW" && object.ReasonCode != "SCANNER_ERROR") || !validDigest(object.SignatureSHA256) || !object.NormalResultPresent || !object.InputVerified {
+			if !validDigest(object.SignatureSHA256) || !object.NormalResultPresent || !object.InputVerified {
 				return invalid()
 			}
 			found, complete = true, false

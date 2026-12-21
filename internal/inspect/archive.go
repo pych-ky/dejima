@@ -35,6 +35,8 @@ func formatErrorPriority(err error) int {
 		fail("ENCRYPTED_PDF"), fail("PDF_STRUCTURE_UNVERIFIED"), fail("PDF_ACTIVE_CONTENT"), fail("PDF_ATTACHMENTS"),
 		fail("ARCHIVE_CORRUPT"), fail("ARCHIVE_PROFILE_UNSUPPORTED"), fail("ENCRYPTED_ARCHIVE"):
 		return 6
+	case fail("LIMIT_EXCEEDED"):
+		return 7
 	}
 	return 0
 }
@@ -94,6 +96,7 @@ func (r *boundedReader) ReadByte() (byte, error) {
 type budgetWriter struct {
 	v          *inspector
 	output     io.Writer
+	limit      int64
 	count      int64
 	compressed func() int64
 }
@@ -101,7 +104,7 @@ type budgetWriter struct {
 // Enforce the member, total and expansion limits before writing each chunk.
 func (w *budgetWriter) Write(p []byte) (int, error) {
 	n := int64(len(p))
-	if n > FileLimit-w.count || n > TotalLimit-w.v.result.ExtractedBytes || w.count+n > w.compressed()*100 {
+	if n > w.limit-w.count || n > TotalLimit-w.v.result.ExtractedBytes || w.count+n > w.compressed()*100 {
 		return 0, fail("LIMIT_EXCEEDED")
 	}
 	written, err := w.output.Write(p)
@@ -111,7 +114,7 @@ func (w *budgetWriter) Write(p []byte) (int, error) {
 }
 
 // Register the extracted file only after verifying its stream and closing the copy.
-func (v *inspector) storeMember(parent string, input io.Reader, compressed func() int64, verify func(int64, uint32) bool) (int, error) {
+func (v *inspector) storeMember(parent string, input io.Reader, limit int64, compressed func() int64, verify func(int64, uint32) bool) (int, error) {
 	stored := v.id() + ".data"
 	f, err := v.work.OpenFile(stored, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -119,7 +122,7 @@ func (v *inspector) storeMember(parent string, input io.Reader, compressed func(
 	}
 	defer f.Close()
 	checksum, digest := crc32.NewIEEE(), sha256.New()
-	writer := &budgetWriter{v: v, output: io.MultiWriter(f, checksum, digest), compressed: compressed}
+	writer := &budgetWriter{v: v, output: io.MultiWriter(f, checksum, digest), limit: limit, compressed: compressed}
 	if _, err = copyContext(v.ctx, writer, input); err != nil {
 		if _, ok := err.(flate.CorruptInputError); ok || err == io.ErrUnexpectedEOF || err == gzip.ErrChecksum || err == tar.ErrHeader {
 			return 0, fail("ARCHIVE_CORRUPT")
@@ -179,7 +182,7 @@ func (v *inspector) streamArchive(r io.ReaderAt, container Object, depth int) er
 			stream.Multistream(false)
 			member = stream
 		} else {
-			if header.Size > FileLimit || len(header.Name) > 1024 {
+			if header.Size > AVInputLimit || len(header.Name) > 1024 {
 				return fail("LIMIT_EXCEEDED")
 			}
 			if header.Typeflag == tar.TypeDir && header.Size == 0 {
@@ -200,7 +203,7 @@ func (v *inspector) streamArchive(r io.ReaderAt, container Object, depth int) er
 			name, member = header.Name, archive
 		}
 		// Measure expansion against the bytes consumed by this member alone.
-		index, err := v.storeMember(container.ID, member, func() int64 { return source.consumed - start }, nil)
+		index, err := v.storeMember(container.ID, member, AVInputLimit, func() int64 { return source.consumed - start }, nil)
 		if stream != nil {
 			stream.Close()
 		}

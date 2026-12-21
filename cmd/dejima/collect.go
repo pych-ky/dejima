@@ -2,7 +2,9 @@
 package main
 
 import (
+	"archive/zip"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -43,7 +45,7 @@ func (t trial) collect(binary, data string, deliver bool) error {
 				}
 				remaining--
 			}
-			e.poll(binary, data, path)
+			e.poll(binary, data, path, true)
 			if e.Job == "" && (e.Detail == "RESOURCE_BUSY" || e.Detail == "SERVICE_UNAVAILABLE") {
 				remaining = 0
 			}
@@ -103,14 +105,10 @@ func (t trial) save(e entry, deliver bool) error {
 		return err
 	}
 	if e.Finished != 0 {
-		if e.Job == "" {
+		if e.Job == "" && (e.Detail == "COPY_MISSING" || e.Detail == "LIMIT_EXCEEDED" || e.Detail == "INVALID_REQUEST") {
 			e.Inspection.Process = "not_started"
 		}
-		data, err := json.Marshal(e.Inspection)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec("INSERT INTO observations(id,data) VALUES(?,?)", e.ID, data); err != nil {
+		if err = writeObservation(tx, e); err != nil {
 			return err
 		}
 		// Queue only newly completed downloads, never past verdicts or daily probes.
@@ -123,11 +121,35 @@ func (t trial) save(e entry, deliver bool) error {
 	return tx.Commit()
 }
 
+// Record the inspection or the reason it never started in the same transaction as the verdict.
+func writeObservation(tx *sql.Tx, e entry) error {
+	data, err := json.Marshal(e.Inspection)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT INTO observations(id,data) VALUES(?,?)", e.ID, data)
+	return err
+}
+
+const probeSuite = 2
+
+var probeTypes = []string{"txt", "other", "zip", "tiff"}
+
 // dailyCheck exercises the same local copy, submission and verdict path even on idle days.
 func (t trial) dailyCheck(now time.Time) error {
+	for _, ext := range probeTypes {
+		if err := t.dailyProbe(now, ext); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Queue each probe type once per local day and suite version.
+func (t trial) dailyProbe(now time.Time, ext string) error {
 	var done bool
 	err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM probes JOIN downloads USING(id)
- WHERE created>=?)`, midnight(now).Unix()).Scan(&done)
+ WHERE created>=? AND ext=? AND suite=?)`, midnight(now).Unix(), ext, probeSuite).Scan(&done)
 	if err != nil || done {
 		return err
 	}
@@ -139,13 +161,28 @@ func (t trial) dailyCheck(now time.Time) error {
 	if err = os.Remove(f.Name()); err != nil {
 		return err
 	}
-	if _, err = f.WriteString("dejima daily check " + now.Format(time.DateOnly) + "\n"); err != nil {
+	body := "dejima daily check " + now.Format(time.DateOnly) + "\n"
+	switch ext {
+	case "other":
+		_, err = f.WriteString("\x00\x81\xee\x00" + body)
+	case "tiff":
+		// The missing five-byte description triggers both a media alert and a warning on stderr.
+		_, err = f.Write([]byte{'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 14, 1, 2, 0, 5, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0})
+	case "zip":
+		writer := zip.NewWriter(f)
+		item, createErr := writer.Create("check.txt")
+		if createErr != nil {
+			return createErr
+		}
+		_, err = item.Write([]byte(body))
+		err = errors.Join(err, writer.Close())
+	default:
+		_, err = f.WriteString(body)
+	}
+	if err != nil {
 		return err
 	}
-	if _, err = f.Seek(0, 0); err != nil {
-		return err
-	}
-	return t.record("txt", f, true)
+	return t.record(ext, f, true)
 }
 
 // finish freezes a historical observation, never a release authorization.
@@ -154,7 +191,7 @@ func (e *entry) finish(state, detail string) {
 }
 
 // poll reuses the same submission key if the previous reply was lost.
-func (e *entry) poll(binary, data, path string) {
+func (e *entry) poll(binary, data, path string, parallel bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
 	defer cancel()
 	args := []string{"--data-dir", data}
@@ -181,7 +218,7 @@ func (e *entry) poll(binary, data, path string) {
 			return
 		}
 		cmd.Stdin = f
-		meta, _ := json.Marshal(map[string]string{"source": "download." + e.Ext, "idempotency_key": "trial_" + e.ID, "expected_sha256": e.Hash})
+		meta, _ := json.Marshal(map[string]any{"source": "download." + e.Ext, "idempotency_key": "trial_" + e.ID, "expected_sha256": e.Hash, "parallel_scan": parallel})
 		r, w, err := os.Pipe()
 		if err != nil {
 			e.Detail = "PIPE_UNAVAILABLE"
@@ -198,7 +235,13 @@ func (e *entry) poll(binary, data, path string) {
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		e.pollError(out)
+		code, receipt := commandError[broker.Receipt](out)
+		// A pre-upgrade submission may have lost its reply. Let the broker match the original metadata.
+		if e.Job == "" && parallel && code == "IDEMPOTENCY_CONFLICT" && receipt != nil && !receipt.Job.ParallelScan {
+			e.poll(binary, data, path, false)
+			return
+		}
+		e.pollError(code, receipt)
 		return
 	}
 	var job broker.Job
@@ -224,12 +267,16 @@ func (e *entry) poll(binary, data, path string) {
 	// A replayed intake receipt omits current release eligibility. Inspect the verified job before saving a PASS.
 	if e.Job == "" && job.Verdict == "PASS" {
 		e.Job = job.JobID
-		e.poll(binary, data, path)
+		e.poll(binary, data, path, parallel)
 		return
 	}
 	e.Job = job.JobID
 	if !job.Terminal() {
 		e.State, e.Detail = job.Phase, job.WaitReason
+		return
+	}
+	if !job.RuntimeCleanupComplete && job.Verdict != "BLOCK" {
+		e.State, e.Detail = "RECOVERY_REQUIRED", strings.Join(job.ReasonCodes, ", ")
 		return
 	}
 	e.finishJob(job)
@@ -254,8 +301,7 @@ func commandError[T any](out []byte) (string, *T) {
 }
 
 // pollError distinguishes failed intakes from temporary admission errors.
-func (e *entry) pollError(out []byte) {
-	code, r := commandError[broker.Receipt](out)
+func (e *entry) pollError(code string, r *broker.Receipt) {
 	// A conflict returns the other request's receipt.
 	if e.Job == "" && code != "IDEMPOTENCY_CONFLICT" && r != nil &&
 		r.JobID != "" && r.JobID == r.Job.JobID && (r.Job.Phase == "FAILED" || r.Job.Phase == "CANCELLED") {
@@ -275,12 +321,16 @@ func (e *entry) pollError(out []byte) {
 
 // finishJob preserves a confirmed rejection even if shutdown failed or was cancelled.
 func (e *entry) finishJob(job broker.Job) {
-	e.Inspection = observation{Process: job.Coverage.AVProcessStatus, Result: job.Coverage.AVResult, Eligible: job.Verdict == "PASS" && job.Release.Eligible}
+	e.Inspection = observation{Process: job.Coverage.AVProcessStatus, Result: job.Coverage.AVResult, Eligible: job.Verdict == "PASS" && job.Release.Eligible,
+		AttemptID: job.AttemptID, StopFailure: job.StopFailure, Retry: job.Retry}
 	if job.Verdict == "PASS" && !job.Release.Eligible {
 		e.Inspection.ReleaseReason = strings.Join(job.Release.ReasonCodes, ", ")
 	}
-	if job.ScanDetails != nil && job.ScanDetails.Scope != nil {
-		e.Inspection.Scope = *job.ScanDetails.Scope
+	if d := job.ScanDetails; d != nil {
+		e.Inspection.EngineResult, e.Inspection.Versions, e.Inspection.Diagnostics = d.EngineResult, d.Versions, d.Diagnostics
+		if d.Scope != nil {
+			e.Inspection.Scope = *d.Scope
+		}
 	}
 	reason := strings.Join(job.ReasonCodes, ", ")
 	switch {

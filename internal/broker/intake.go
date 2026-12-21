@@ -90,18 +90,19 @@ func (b *Broker) Submit(ctx context.Context, request Request, body io.Reader) (R
 		b.mu.Unlock()
 		return Receipt{}, failure("RESOURCE_BUSY", 429)
 	}
-	if charged+int64(outstanding+1)*MaxInputBytes > OriginalBudget {
+	if charged+b.reservedInputBytes(int64(outstanding))+r.inputLimit() > OriginalBudget {
 		tx.Rollback()
 		b.mu.Unlock()
 		return Receipt{}, failure("QUOTA_EXCEEDED", 507)
 	}
-	if err = b.admission(tx, MaxInputBytes); err != nil {
+	if err = b.admission(tx, r.inputLimit()); err != nil {
 		tx.Rollback()
 		b.mu.Unlock()
 		return Receipt{}, err
 	}
 	created := time.Now().UTC()
 	j := Job{SchemaVersion: "4", JobID: newID("job"), Phase: "ACQUIRING", Verdict: "UNDECIDED", IntakeStatus: "ACQUIRING", ReasonCodes: []string{}, ExecutionErrors: []string{}, CreatedAt: created.Format(time.RFC3339Nano), Coverage: pendingCoverage(), ConfirmedRejections: []RejectionEvidence{}, RuntimeCleanupComplete: true}
+	j.ParallelScan = r.ParallelScan
 	if r.SourceKind == "url" {
 		j.Phase = "QUEUED"
 		j.IntakeStatus = "RESERVED"
@@ -129,7 +130,7 @@ func (b *Broker) Submit(ctx context.Context, request Request, body io.Reader) (R
 	}
 	runCtx, stopCause := context.WithCancelCause(ctx)
 	// Convert a stop request into the standard cancellation cause.
-	run := &ingestRun{cancel: func() { stopCause(context.Canceled) }, stopCause: stopCause, done: make(chan struct{})}
+	run := &ingestRun{cancel: func() { stopCause(context.Canceled) }, stopCause: stopCause, done: make(chan struct{}), extra: r.inputLimit() - MaxInputBytes}
 	b.active[j.JobID] = run
 	b.mu.Unlock()
 	return b.acquireInput(runCtx, r, body, j, objectID, run)
@@ -266,7 +267,7 @@ func (b *Broker) acquireInput(runCtx context.Context, r Request, body io.Reader,
 			break
 		}
 		if n > 0 {
-			if size+int64(n) > MaxInputBytes {
+			if size+int64(n) > r.inputLimit() {
 				err = failure("LIMIT_EXCEEDED", 413)
 				break
 			}

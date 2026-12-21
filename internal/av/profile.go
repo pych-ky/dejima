@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,9 +39,9 @@ var settings = map[string]string{
 	"phishing-sigs": "yes", "phishing-scan-urls": "yes", "heuristic-alerts": "yes",
 	"detect-structured": "no", "heuristic-scan-precedence": "no", "allmatch": "no",
 	"alert-exceeds-max": "yes", "alert-encrypted": "yes", "alert-macros": "yes",
-	"alert-broken": "yes", "alert-broken-media": "yes", "max-filesize": "262144000",
+	"alert-broken": "yes", "alert-broken-media": "yes", "max-filesize": "536870912",
 	"max-scansize": "1342177280", "max-files": "10000", "max-recursion": "17",
-	"max-scantime": "120000", "max-embeddedpe": "41943040", "max-htmlnormalize": "41943040",
+	"max-scantime": "180000", "max-embeddedpe": "41943040", "max-htmlnormalize": "41943040",
 	"max-htmlnotags": "8388608", "max-scriptnormalize": "20971520", "max-ziptypercg": "1048576",
 	"max-partitions": "50", "max-iconspe": "100", "max-rechwp3": "16",
 	"pcre-match-limit": "100000", "pcre-recmatch-limit": "2000", "pcre-max-filesize": "104857600",
@@ -238,6 +239,43 @@ func hashFile(ctx context.Context, path string, size int64, expected string, roo
 
 func sameMetadata(before, after unix.Stat_t) bool {
 	return before.Dev == after.Dev && before.Ino == after.Ino && before.Mode == after.Mode && before.Uid == after.Uid && before.Gid == after.Gid && before.Nlink == after.Nlink && before.Size == after.Size && before.Mtim == after.Mtim && before.Ctim == after.Ctim
+}
+
+// Read the labels from the verified read-only definitions. The binding still uses their full digests.
+func definitionVersions(profile Profile) *DefinitionVersions {
+	if profile.FixtureDefinitionsOnly {
+		return nil
+	}
+	var versions DefinitionVersions
+	for _, file := range profile.Definitions {
+		f, err := os.OpenFile("/.definitions/"+file.Name, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return nil
+		}
+		var header [512]byte
+		_, err = io.ReadFull(f, header[:])
+		f.Close()
+		parts := strings.SplitN(string(header[:]), ":", 4)
+		if err != nil || len(parts) != 4 || parts[0] != "ClamAV-VDB" {
+			return nil
+		}
+		version, err := strconv.ParseUint(parts[2], 10, 32)
+		if err != nil || version == 0 {
+			return nil
+		}
+		switch file.Name {
+		case "main.cvd", "main.cld":
+			versions.Main = uint32(version)
+		case "daily.cvd", "daily.cld":
+			versions.Daily = uint32(version)
+		case "bytecode.cvd", "bytecode.cld":
+			versions.Bytecode = uint32(version)
+		}
+	}
+	if versions.Main == 0 || versions.Daily == 0 || versions.Bytecode == 0 {
+		return nil
+	}
+	return &versions
 }
 
 func verifyRuntime(ctx context.Context, profile Profile, binding *Binding) error {

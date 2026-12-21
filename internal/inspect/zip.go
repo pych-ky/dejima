@@ -21,7 +21,8 @@ type entry struct {
 	crc, compressed, uncompressed, attrs uint32
 	local, data, end                     int64
 	directory                            bool
-	encrypted, missingType               bool
+	encrypted                            bool
+	incomplete                           error
 	block                                string
 	stored                               string
 	index                                int
@@ -75,23 +76,30 @@ func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, met
 	for i := range entries {
 		e := &entries[i]
 		if e.encrypted {
-			incomplete = fail("ENCRYPTED_ARCHIVE")
+			incomplete = preferFormatError(incomplete, fail("ENCRYPTED_ARCHIVE"))
 			continue
 		}
-		if e.missingType && incomplete == nil {
-			incomplete = fail("ARCHIVE_ENTRY_TYPE_CONFLICT")
-		}
+		incomplete = preferFormatError(incomplete, e.incomplete)
 		if e.directory {
 			v.emptyDirectory(parent)
+			continue
+		}
+		// The checked intervals let us skip an oversized stream without losing its siblings.
+		size := int64(e.uncompressed)
+		if v.formats && (size > AVInputLimit || size > TotalLimit-v.result.ExtractedBytes || size > 100*int64(e.compressed)) {
+			incomplete = fail("LIMIT_EXCEEDED")
 			continue
 		}
 		if err := v.extract(r, e, parent); err != nil {
 			// The verified layout still bounds the other entries if this stream is corrupt.
 			if v.formats && err == fail("ARCHIVE_CORRUPT") {
-				incomplete = err
+				incomplete = preferFormatError(incomplete, err)
 				continue
 			}
 			return err
+		}
+		if size > FileLimit {
+			incomplete = fail("LIMIT_EXCEEDED")
 		}
 	}
 	if block != "" {
@@ -119,7 +127,7 @@ func (v *inspector) zip(r io.ReaderAt, size int64, parent string, depth int, met
 		}
 	}
 	for _, e := range entries {
-		if e.stored == "" {
+		if e.stored == "" || int64(e.uncompressed) > FileLimit {
 			continue
 		}
 		err := v.checkMember(e.index, e.name, depth+1)
@@ -256,7 +264,11 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 			return nil, err
 		}
 		if err := unixMetadata(localExtra, centralExtra); err != nil {
-			return nil, err
+			if !v.formats || err != fail("ARCHIVE_PROFILE_UNSUPPORTED") {
+				return nil, err
+			}
+			// Unsupported metadata prevents release. It is never applied to the numbered AV copies.
+			e.incomplete = err
 		}
 		e.data = e.local + 30 + nameSize + localExtraSize
 		if e.data > cdStart || int64(e.compressed) > cdStart-e.data {
@@ -293,7 +305,7 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 			if !v.formats || e.creator>>8 != 3 || e.attrs & ^uint32(0777<<16) != 0 || strings.HasSuffix(e.name, "/") {
 				return nil, err
 			}
-			e.missingType = true
+			e.incomplete = preferFormatError(e.incomplete, err)
 		}
 		if err := e.path(); err != nil {
 			if err.Error() == "UNSAFE_ARCHIVE_PATH" {
@@ -440,7 +452,8 @@ func tree(entries []entry) string {
 
 // Match a ZIP member's compressed length, size and CRC before registering it.
 func (v *inspector) extract(r io.ReaderAt, e *entry, parent string) error {
-	if int64(e.uncompressed) > FileLimit {
+	limit := max(FileLimit, int64(e.uncompressed))
+	if !v.formats && limit > FileLimit {
 		return fail("LIMIT_EXCEEDED")
 	}
 	bounded := archiveInput(r, e.data, int64(e.compressed))
@@ -452,7 +465,7 @@ func (v *inspector) extract(r io.ReaderAt, e *entry, parent string) error {
 		input = decoder
 	}
 	// Use the declared compressed size as the expansion limit baseline.
-	index, err := v.storeMember(parent, input, func() int64 { return int64(e.compressed) }, func(n int64, crc uint32) bool {
+	index, err := v.storeMember(parent, input, limit, func() int64 { return int64(e.compressed) }, func(n int64, crc uint32) bool {
 		// Require exact compressed and uncompressed lengths and a matching CRC.
 		return bounded.consumed == int64(e.compressed) && n == int64(e.uncompressed) && crc == e.crc
 	})

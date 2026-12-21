@@ -77,14 +77,15 @@ func makeVMReport(inputs, name string, binding Object, started, detected bool) O
 	objects := []Object{}
 	for _, item := range manifest {
 		if item["av_required"] == true {
-			objects = append(objects, Object{"object_id": item["object_id"], "sha256": item["sha256"], "byte_size": item["byte_size"], "status": "clean", "reason_code": "", "signature_sha256": "", "input_verified": true, "normal_result_present": true})
+			objects = append(objects, Object{"object_id": item["object_id"], "sha256": item["sha256"], "byte_size": item["byte_size"], "status": "clean", "reason_code": "", "signature_sha256": "", "signature_name": "", "input_verified": true, "normal_result_present": true})
 		}
 	}
-	engine := Object{"schema_version": 1, "profile_id": av.ProfileID, "process_status": "completed", "av_result": "clean", "results_complete": true, "binding_verified": true, "binding": binding, "required_input_count": len(objects), "normal_result_count": len(objects), "exit_code": 0, "stdout_bytes": len("fixture transcript\n"), "stdout_sha256": Digest([]byte("fixture transcript\n")), "stderr_bytes": 0, "stderr_sha256": Digest(nil), "reason_codes": []string{}, "objects": objects, "confirmed_detections": []Object{}}
+	engine := Object{"schema_version": 1, "profile_id": av.ProfileID, "process_status": "completed", "av_result": "clean", "results_complete": true, "binding_verified": true, "binding": binding, "definition_versions": nil, "required_input_count": len(objects), "normal_result_count": len(objects), "exit_code": 0, "stdout_bytes": len("fixture transcript\n"), "stdout_sha256": Digest([]byte("fixture transcript\n")), "stderr_bytes": 0, "stderr_sha256": Digest(nil), "reason_codes": []string{}, "objects": objects, "confirmed_detections": []Object{}}
 	if detected {
 		last := objects[len(objects)-1]
 		last["status"] = "detected"
 		last["reason_code"] = "MALWARE_DETECTED"
+		last["signature_name"] = "fixture-only-detection"
 		last["signature_sha256"] = Digest([]byte("fixture-only-detection"))
 		detection := Object{}
 		for _, key := range []string{"object_id", "sha256", "byte_size", "reason_code", "signature_sha256"} {
@@ -289,23 +290,65 @@ func runVMReport(h *Harness) {
 	pending["av_process_status"] = "failed"
 	pending["av_result"] = "inconclusive"
 	s.decode("pre-exec-failed", pending, true, true, nil)
+	pending["av_process_status"], engine["process_status"] = "timed_out", "timed_out"
+	engine["reason_codes"] = []string{"INCOMPLETE_REQUIRED_CHECKS", "SCAN_TIMEOUT"}
+	s.decode("pre-exec-timeout", pending, true, true, nil)
+	obj["status"], obj["reason_code"] = "error", "INPUT_HASH_MISMATCH"
+	engine["reason_codes"] = []string{"INPUT_HASH_MISMATCH", "SCANNER_ERROR", "SCAN_TIMEOUT"}
+	s.decode("pre-exec-changed-input", pending, true, true, nil)
+	obj["input_verified"] = true
+	s.decode("pre-exec-claimed-verification", pending, false, true, nil)
 	hold := vmClone(detected)
 	engine = Map(hold, "av")
 	engine["av_result"] = "inconclusive"
 	engine["results_complete"] = false
-	engine["reason_codes"] = []string{"LIMIT_EXCEEDED"}
+	engine["reason_codes"] = []string{"AV_LIMIT_REACHED"}
 	engine["confirmed_detections"] = []Object{}
 	obj = Map(List(hold, "av", "objects")[len(List(hold, "av", "objects"))-1])
 	obj["status"] = "hold"
-	obj["reason_code"] = "LIMIT_EXCEEDED"
+	obj["reason_code"] = "AV_LIMIT_REACHED"
+	obj["signature_name"] = "Heuristics.Limits.Exceeded.MaxFileSize"
+	obj["signature_sha256"] = Digest([]byte(obj["signature_name"].(string)))
 	hold["av_result"] = "inconclusive"
 	s.decode("heuristic-hold", hold, true, true, nil)
+	warned := vmClone(detected)
+	engine = Map(warned, "av")
+	warning := "LibClamAV Warning: cli_parsetiff: TFD entry field 1 exceeds bounds of TIFF file [24 > 20]\n"
+	engine["stderr_bytes"], engine["stderr_sha256"] = len(warning), Digest([]byte(warning))
+	engine["tiff_warnings"] = []av.TIFFWarning{{Field: 1, End: 24, Size: 20}}
+	engine["reason_codes"], engine["results_complete"] = []string{"BROKEN_MEDIA"}, false
+	obj = Map(List(warned, "av", "objects")[0])
+	obj["status"], obj["reason_code"] = "hold", "BROKEN_MEDIA"
+	obj["signature_name"] = "Heuristics.Broken.Media.TIFF.OutOfBoundsAccess"
+	obj["signature_sha256"] = Digest([]byte(obj["signature_name"].(string)))
+	s.durable("detection-alongside-media-warning", warned, false)
+	interrupted := vmClone(warned)
+	engine = Map(interrupted, "av")
+	interrupted["av_process_status"], engine["process_status"], engine["exit_code"] = "timed_out", "timed_out", -1
+	engine["normal_result_count"] = 2
+	engine["reason_codes"] = []string{"BROKEN_MEDIA", "INCOMPLETE_REQUIRED_CHECKS", "SCAN_TIMEOUT"}
+	obj = Map(List(engine, "objects")[1])
+	obj["status"], obj["reason_code"], obj["normal_result_present"] = "pending", "INCOMPLETE_REQUIRED_CHECKS", false
+	s.durable("detection-before-timeout-with-media-warning", interrupted, false)
 	s.decode("started-without-host-binding", plain, false, false, nil)
 	mutations := []struct {
 		name   string
 		source Object
 		mutate func(Object)
 	}{
+		{"unexplained-stderr", warned,
+			// Remove the warning that accounts for stderr.
+			func(v Object) { delete(Map(v, "av"), "tiff_warnings") }},
+		{"warning-digest-mismatch", warned,
+			// Change the reported offset without changing the stream digest.
+			func(v Object) { Map(List(v, "av", "tiff_warnings")[0])["end"] = 25 }},
+		{"warning-without-matching-hold", warned,
+			// Substitute a valid signature for a different TIFF warning.
+			func(v Object) {
+				obj := Map(List(v, "av", "objects")[0])
+				obj["signature_name"] = "Heuristics.Broken.Media.TIFF.EOFReadingIFDEntry"
+				obj["signature_sha256"] = Digest([]byte(obj["signature_name"].(string)))
+			}},
 		{"unknown-format-approved", plain,
 			// Mark an approved input as an unknown format.
 			func(v Object) { Map(List(v, "result", "manifest")[0])["format"] = "unknown" }},
@@ -345,6 +388,11 @@ func runVMReport(h *Harness) {
 		{"missing-object-field", plain,
 			// Omit a required scanned-object field.
 			func(v Object) { delete(Map(List(v, "av", "objects")[0]), "input_verified") }},
+		{"signature-name-mismatch", detected,
+			// Replace the detection name while keeping its original digest.
+			func(v Object) {
+				Map(List(v, "av", "objects")[len(List(v, "av", "objects"))-1])["signature_name"] = "different"
+			}},
 		{"null-object-field", plain,
 			// Use a null value for a scanned-object field.
 			func(v Object) { Map(List(v, "av", "objects")[0])["byte_size"] = nil }},
@@ -425,5 +473,5 @@ func runVMReport(h *Harness) {
 	h.Record["cases"] = s.cases
 	h.Record["scope"] = "synthetic report decoder and isolated durable database; no VM or scanner executed"
 	h.Record["product_profile_adopted"] = false
-	h.Check("exact_report_case_count", len(s.cases) == 49)
+	h.Check("exact_report_case_count", len(s.cases) == 58)
 }

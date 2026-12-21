@@ -48,7 +48,7 @@ func request(path, expected string) (object, error) {
 	j, jOK := m["job_id"].(string)
 	a, aOK := m["attempt_id"].(string)
 	p, pOK := m["input_path"].(string)
-	if !fields(m, keys) || !integer(m["schema_version"], 2, 3) || m["policy_digest"] != policy || !jOK || !jobID.MatchString(j) || !aOK || !attemptID.MatchString(a) || !validDigest(m["expected_sha256"]) || !integer(m["byte_size"], 0, inputLimit) || !pOK || strings.ContainsRune(p, 0) || !filepath.IsAbs(p) {
+	if !fields(m, keys) || !integer(m["schema_version"], 2, 3) || m["policy_digest"] != policy || !jOK || !jobID.MatchString(j) || !aOK || !attemptID.MatchString(a) || !validDigest(m["expected_sha256"]) || !integer(m["byte_size"], 0, InputLimit) || !pOK || strings.ContainsRune(p, 0) || !filepath.IsAbs(p) {
 		return nil, errInvalid
 	}
 	metadata, ok := m["metadata"].(object)
@@ -124,10 +124,17 @@ func report(m, req object) error {
 		return errInvalid
 	}
 	a, ok := m["av"].(object)
-	if !ok || !fields(a, "schema_version profile_id process_status av_result results_complete binding_verified binding required_input_count normal_result_count exit_code stdout_bytes stdout_sha256 stderr_bytes stderr_sha256 reason_codes objects confirmed_detections") || !integer(a["schema_version"], 1, 1) || a["profile_id"] != av.ProfileID || a["process_status"] != m["av_process_status"] || a["av_result"] != m["av_result"] || !boolean(a["results_complete"]) || !boolean(a["binding_verified"]) || !integer(a["required_input_count"], 0, 10001) || !integer(a["normal_result_count"], 0, 10001) || !integer(a["stdout_bytes"], 0, (4<<20)+1) || !integer(a["stderr_bytes"], 0, (1<<20)+1) || !array(a["reason_codes"], 16) || !array(a["objects"], 10001) || !array(a["confirmed_detections"], 10001) {
+	avFields := "schema_version profile_id process_status av_result results_complete binding_verified binding definition_versions required_input_count normal_result_count exit_code stdout_bytes stdout_sha256 stderr_bytes stderr_sha256 reason_codes objects confirmed_detections"
+	if warnings, present := a["tiff_warnings"]; present {
+		if !array(warnings, 10001) || len(warnings.([]any)) == 0 {
+			return errInvalid
+		}
+		avFields += " tiff_warnings"
+	}
+	if !ok || !fields(a, avFields) || !integer(a["schema_version"], 1, 1) || a["profile_id"] != av.ProfileID || a["process_status"] != m["av_process_status"] || a["av_result"] != m["av_result"] || !boolean(a["results_complete"]) || !boolean(a["binding_verified"]) || !integer(a["required_input_count"], 0, 10001) || !integer(a["normal_result_count"], 0, 10001) || !integer(a["stdout_bytes"], 0, (4<<20)+1) || !integer(a["stderr_bytes"], 0, (1<<20)+1) || !array(a["reason_codes"], 16) || !array(a["objects"], 10001) || !array(a["confirmed_detections"], 10001) {
 		return errInvalid
 	}
-	if a["process_status"] == "not_started" && (a["av_result"] != "inconclusive" || a["results_complete"] != false || a["binding_verified"] != false || a["binding"] != nil || a["exit_code"] != nil || number(a["required_input_count"]) != 0 || number(a["normal_result_count"]) != 0 || number(a["stdout_bytes"]) != 0 || number(a["stderr_bytes"]) != 0 || a["stdout_sha256"] != "" || a["stderr_sha256"] != "" || len(a["objects"].([]any)) != 0 || len(a["confirmed_detections"].([]any)) != 0 || !same(a["reason_codes"], []string{"INCOMPLETE_REQUIRED_CHECKS"})) {
+	if a["process_status"] == "not_started" && (a["av_result"] != "inconclusive" || a["results_complete"] != false || a["binding_verified"] != false || a["binding"] != nil || a["definition_versions"] != nil || a["exit_code"] != nil || number(a["required_input_count"]) != 0 || number(a["normal_result_count"]) != 0 || number(a["stdout_bytes"]) != 0 || number(a["stderr_bytes"]) != 0 || a["stdout_sha256"] != "" || a["stderr_sha256"] != "" || len(a["objects"].([]any)) != 0 || len(a["confirmed_detections"].([]any)) != 0 || !same(a["reason_codes"], []string{"INCOMPLETE_REQUIRED_CHECKS"})) {
 		return errInvalid
 	}
 	body, err := encoded(m)

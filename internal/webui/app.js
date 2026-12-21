@@ -27,6 +27,12 @@ const reasonLabels = {
   ARCHIVE_PROFILE_UNSUPPORTED: "圧縮ファイルの構造や圧縮方式に対応していません", ARCHIVE_ENTRY_TYPE_CONFLICT: "圧縮ファイル内に種類を確認できない項目があります",
   ARCHIVE_SPECIAL_ENTRY: "リンクなどの特殊な項目は展開しません",
   LIMIT_EXCEEDED: "検査の上限を超えています", SCANNER_ERROR: "ウイルス検査を完了できませんでした",
+  BROKEN_MEDIA: "画像などのデータに破損の兆候があります",
+  HEURISTIC_ALERT: "不審な特徴が見つかり、ウイルスの有無を判定できません",
+  AV_TIME_LIMIT: "ファイルごとのウイルス検査の制限時間に達しました",
+  AV_RECURSION_LIMIT: "ウイルス検査で開ける入れ子の深さを超えました",
+  AV_LIMIT_REACHED: "ウイルス検査の処理上限に達しました",
+  DEFINITION_VERSION_UNAVAILABLE: "使用したウイルス定義の版を確認できません",
   EXPECTED_TYPE_REQUIRED: "形式の指定なし（取り出し不可）", WORKSPACE_IO_ERROR: "検査用ファイルを読み書きできません",
   INVALID_JSON: "JSONの書式に誤りがあるか、項目名が重複しています",
   ENCRYPTED_PDF: "PDFが暗号化されているため、内容を確認できません",
@@ -240,8 +246,9 @@ function renderDetail(job, history, destinations) {
 function renderInspection(body, job) {
   const av = job.coverage || {};
   const scope = job.scan_details?.scope;
-  let result = {not_started: "未実施", timed_out: "時間切れ", failed: "検査失敗"}[av.av_process_status] || "判定不能";
+  let result = {not_started: "未実施", timed_out: "時間切れ", failed: "検査失敗", unknown: "結果不明"}[av.av_process_status] || "判定不能";
   if (av.av_result === "detected") result = scope?.original_result === "detected" ? "原本で検出" : "検出あり";
+  else if (job.reason_codes?.includes("AV_TIME_LIMIT")) result = "時間切れ";
   else if (av.av_process_status === "completed" && av.av_result === "clean") result = "検査した範囲で検出なし";
   else if (av.av_process_status === "completed" && ["clean", "hold"].includes(scope?.original_result)) result = "原本を検査しましたが、全体は判定できません";
   const items = [["ウイルス検査", result]];
@@ -253,9 +260,12 @@ function renderInspection(body, job) {
     if (scope.pdf_legacy_tabs) items.push(["PDFのTabキー", "PDFのバージョンが古いため、移動順を個別に確認しました"]);
     if (scope.pdf_image_size_verified) items.push(["展開すると100倍を超えるPDF内の画像", "寸法とデータ量が一致し、合計1 MiB以内でした"]);
     if (scope.pdf_javascript_action) items.push(["PDFのJavaScript", "実行設定があります。検査中にコードは実行していません"]);
-    if (scope.extracted_files) items.push(["展開分のウイルス検査", scope.checked_files + " / " + scope.extracted_files + " 件"]);
+    if (scope.extracted_files) items.push(["展開分の判定が確定", scope.checked_files + " / " + scope.extracted_files + " 件"]);
+    if (scope.responded_files > scope.checked_files) items.push(["展開分の応答", scope.responded_files + " 件"]);
     if (scope.checked_files < scope.extracted_files) items.push(["展開分の判定不能", (scope.extracted_files - scope.checked_files) + " 件"]);
-    if (scope.unread_entries) items.push(["未展開", scope.unread_entries + " 件"]);
+    if (scope.unread_entries) items.push(["未展開と分かった項目", scope.unread_entries + " 件"]);
+    if (scope.entry_count_unknown) items.push(["内部ファイルの総数", "未確認"]);
+    if (scope.large_members) items.push(["100 MiBを超える内部ファイル", scope.large_members + " 件（形式は未確認）"]);
   } else items.push(["追加検査", "未記録"]);
   items.push(["取り出し", job.release?.eligible ? "可" : "不可"]);
   body.append(facts(items));
@@ -270,8 +280,21 @@ function renderEvidence(body, job) {
   const avInputs = inspection?.manifest_complete ? count(inspection.av_input_count) : "総対象未確定（記録済み " + (inspection?.av_input_count ?? coverage.required_av_input_count ?? 0) + " 件）";
   const checks = node("details");
   checks.id = "coverage";
-  checks.append(node("summary", "検査の範囲と結果"), facts([["必須検査", coverage.required_checks_complete ? "完了" : "未完了"], ["形式・構造の対象", count(inspection?.format_target_count)], ["形式・構造の完了", count(inspection?.format_completed_count)], ["ウイルス検査の対象", avInputs], ["通常結果", count(inspection?.av_normal_result_count ?? coverage.av_normal_result_count)], ["検査の実行状態", coverage.av_process_status || "未提供"], ["検査エンジンの結果", coverage.av_result || "未提供"], ["プロファイル", coverage.profile_id || "未提供"]]));
+  checks.append(node("summary", "検査の範囲と結果"), facts([["必須検査", coverage.required_checks_complete ? "完了" : "未完了"], ["形式・構造の対象", count(inspection?.format_target_count)], ["形式・構造の完了", count(inspection?.format_completed_count)], ["ウイルス検査の対象", avInputs], ["通常結果", count(inspection?.av_normal_result_count ?? coverage.av_normal_result_count)], ["検査の実行状態", coverage.av_process_status || "未提供"], ["検査エンジンの結果", inspection?.engine_result || coverage.av_result || "未提供"], ["全体の判定", coverage.av_result || "未提供"], ["プロファイル", coverage.profile_id || "未提供"]]));
   reasons(checks, "確認できる範囲の制約", coverage.known_limitations);
+  if (job.retry) {
+    checks.append(facts([["再試行前の試行ID", job.retry.attempt_id], ["再試行の理由", job.retry.reason], ["初回の停止確認", job.retry.stop_failure || "確認済み"]]));
+    if (job.retry.vm_unstarted) checks.append(facts([["初回の検査", "仮想マシンが起動せず、未検査"]]));
+  }
+  if (job.stop_failure) checks.append(facts([["停止確認の失敗", job.stop_failure]]));
+  const diagnostic = inspection?.diagnostics;
+  if (diagnostic) {
+    checks.append(facts([["終了コード", diagnostic.exit_code ?? "未取得"], ["標準エラー", diagnostic.stderr_bytes + " B"], ["検出・判定不能の対象", count(diagnostic.affected)]]));
+    for (const item of diagnostic.objects || []) {
+      checks.append(facts([["対象ID", item.object_id], ["SHA-256", item.sha256], ["理由", item.reason_code], ["検出名", item.signature_name || "なし"]]));
+    }
+    if (diagnostic.affected > (diagnostic.objects?.length || 0)) checks.append(node("p", "先頭の8件を表示しています。"));
+  }
   const input = node("details");
   input.id = "identifiers";
   input.append(node("summary", "受付情報とSHA-256"), facts([["受付状態", job.intake_status], ["受付日時", dateText(job.created_at)], ["終了日時", dateText(job.finished_at)], ["原本の保持", job.input_receipt ? (job.input_receipt.content_available ? "保持中" : "利用不可") : "未確定"], ["終了・回収", job.runtime_cleanup_complete ? "確認済み" : "確認待ち"], ["SHA-256", job.input_receipt?.sha256 || "未確定"], ["ジョブID", job.job_id], ["試行ID", job.attempt_id || "未確定"]]));
@@ -281,6 +304,7 @@ function renderEvidence(body, job) {
     const details = node("details");
     details.id = "versions";
     details.append(node("summary", "検査時の構成と定義の版"), facts([["エンジン", versions.engine], ["ポリシー", versions.policy_id], ["定義の更新ID", versions.definition_update_id], ["定義の世代", versions.definition_generation], ["サービス SHA-256", versions.host_sha256], ["実行構成 SHA-256", versions.worker_sha256], ["ビルド SHA-256", versions.build_sha256], ["形式プロファイル SHA-256", versions.formats_sha256], ["AV実行ファイル SHA-256", versions.engine_sha256], ["AVビルド情報 SHA-256", versions.scanner_manifest_sha256], ["AV設定 SHA-256", versions.configuration_sha256], ["定義セット SHA-256", versions.definitions_sha256], ["観測仕様 SHA-256", versions.observations_sha256]]));
+    if (versions.definitions) details.append(facts([["main", versions.definitions.main], ["daily", versions.definitions.daily], ["bytecode", versions.definitions.bytecode]]));
     body.append(details);
   } else body.append(node("p", "検査時の構成と定義の版は未記録です。", "detail-note"));
 }

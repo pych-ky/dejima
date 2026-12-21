@@ -158,7 +158,7 @@ func registeredRuntime(path string, body []byte, previous bool) (*Runtime, error
 	expectedManifest := adoptedAdapterManifest
 	if previous && m.previousEngine() {
 		expectedManifest = previousManifest
-	} else if m.Engine != Engine || m.Adapter != Adapter || !validImageProfile(m.ImageProfile) {
+	} else if m.Engine != Engine || m.Adapter != Adapter || !validImageProfile(m.ImageProfile) && !(previous && m.ImageProfile == av.PreviousProfile()) {
 		return nil, Invalid
 	}
 	_, hasPython := fields["python"]

@@ -59,6 +59,7 @@ func configureStateConnection(c *sqlite3.SQLiteConn) error {
 }
 
 type ingestRun struct {
+	extra     int64
 	written   int64
 	cancel    context.CancelFunc
 	stopCause context.CancelCauseFunc
@@ -475,7 +476,7 @@ func (b *Broker) Get(ctx context.Context, id string) (Job, error) {
 }
 
 // admission checks pressure, recovery, the management database files and free space; newOriginalBytes is the
-// original storage the caller is about to write (an intake reserves MaxInputBytes, a rescan reuses its stored original).
+// original storage the caller is about to write (an intake reserves its size limit, a rescan reuses its stored original).
 func (b *Broker) admission(q queryer, newOriginalBytes int64) error {
 	if err := b.pressureGateLocked(); err != nil {
 		return err
@@ -529,6 +530,9 @@ func (b *Broker) databaseBudget(q queryer) error {
 
 // validateRequest checks the intake source, metadata and expected input constraints.
 func (b *Broker) validateRequest(r Request) (Request, string, error) {
+	if r.ParallelScan && (r.SourceKind != "upload" || r.ExpectedSHA256 == nil) {
+		return r, "", failure("INVALID_REQUEST", 400)
+	}
 	if !identifier(r.IdempotencyKey) {
 		return r, "", failure("INVALID_IDEMPOTENCY_KEY", 400)
 	}

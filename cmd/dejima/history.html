@@ -24,12 +24,16 @@ aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 <small>検査状況に変化がなくても約15分ごとに更新します。30分以上更新がなければ、ターミナルで dejima weekly を実行してください。</small>
 <h2>直近7日間の集計　ダウンロード {{.Total}} 件</h2>
 <p>dejima に登録したファイルだけを集計します。合格は検査時点の判定です。</p>
-<section><b class="PASS">合格　{{.Passed}}</b><b>保留　{{.Held}}</b><b>遮断　{{.Blocked}}</b>
-<b>失敗・中止　{{.Failed}}</b><b>未検査　{{.Skipped}}</b><b>処理中　{{.Pending}}</b></section>
+<section><b class="PASS">合格　{{.Passed}}</b><b>保留　{{.Held}}</b><b>取り出しを遮断　{{.Blocked}}</b>
+<b>失敗・中止　{{.Failed}}</b><b>受付不可　{{.Skipped}}</b><b>処理中　{{.Pending}}</b></section>
+<p>{{.InspectionSummary}}</p>
+<p>{{.OperationSummary}}</p>
+<p>遮断の対象はDejimaからの取り出しです。元のダウンロードや実行は止めません。</p>
 <aside>
-<b>自動確認　合格 {{.Successful}} / {{.Checks}} 件</b>　最終合格 {{.LastSuccess}}
-<p>毎日、無害なテキストを使って検査の動作を確認します。自動確認の件数はダウンロードの集計に含めません。</p>
-{{if .Missing}}<p class="FAILED">自動確認の記録がない日{{range .Missing}}　{{.}}{{end}}</p>{{end}}
+<b>自動確認　期待どおり {{.Successful}} / {{.Checks}} 件</b>　最終成功 {{.LastSuccess}}
+{{if .LegacyChecks}}<p>旧版の自動確認（テキストのみ）　合格の記録 {{.LegacyPassed}} / {{.LegacyChecks}} 件</p>{{end}}
+<p>毎日4種類のファイルで動作を確認します。テキストとZIPは合格、形式不明のファイルは原本で検出なし、壊れたTIFF画像は破損の警告が出ることを確認します。後の2種類は取り出しが保留になれば成功です。自動確認はダウンロードの集計に含めません。</p>
+{{if .Missing}}<p class="FAILED">自動確認の記録がそろっていない日{{range .Missing}}　{{.}}{{end}}</p>{{end}}
 {{if .Waiting}}<b class="FAILED">1時間以上待っているファイル　{{.Waiting}} 件</b>{{end}}
 </aside>
 {{if .Reasons}}<ul>{{range $reason,$n := .Reasons}}<li>{{$reason}}　{{$n}} 件</li>{{end}}</ul>{{end}}
@@ -41,7 +45,7 @@ aside p{margin:3px 0}ul{padding-left:20px;overflow-wrap:anywhere}
 <thead><tr><th>受付日時・区分</th><th>拡張子・サイズ</th><th>判定</th><th>ウイルス検査</th><th>追加検査</th><th>未確認の範囲・理由</th><th>取り出し</th><th>照合用の番号</th></tr></thead>
 <tbody>{{range .Rows}}
 <tr><td>{{.Date}}<small>{{.Kind}}</small></td><td>{{.Ext}}<small>{{.Size}} B</small></td><td><b class="{{.State}}">{{.Status}}</b><small>{{.State}}</small><small>所要時間　{{.Duration}}</small></td>
-<td>{{.Antivirus}}</td><td>{{.Additional}}</td>
+<td>{{.Antivirus}}{{with .Evidence}}<details><summary>検査記録</summary><small>{{.}}</small></details>{{end}}</td><td>{{.Additional}}</td>
 <td>{{.Unchecked}}{{if .Detail}}<div>{{.Explanation}}</div>{{if ne .Explanation .Detail}}<small>{{.Detail}}</small>{{end}}{{end}}</td>
 <td>{{.Release}}{{if .Output}}　<a href="dejima-files/{{.Output}}" target="_blank" rel="noopener noreferrer">開く</a>{{end}}{{with .DeliveryText}}<small>{{.}}</small>{{end}}</td>
 <td><code title="{{.ID}}">{{printf "%.12s" .ID}}</code><code title="{{.Hash}}">{{printf "%.12s" .Hash}}</code></td></tr>

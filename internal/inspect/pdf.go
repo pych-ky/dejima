@@ -448,7 +448,7 @@ func (v *inspector) pdfFiles(p *pdfReview, parent string, depth int) error {
 			continue
 		}
 		// Use the encoded attachment length as the expansion baseline.
-		i, err := v.storeMember(parent, bytes.NewReader(sd.Content), func() int64 { return int64(len(sd.Raw)) }, nil)
+		i, err := v.storeMember(parent, bytes.NewReader(sd.Content), FileLimit, func() int64 { return int64(len(sd.Raw)) }, nil)
 		if err != nil {
 			return err
 		}

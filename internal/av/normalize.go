@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"hash"
 	"regexp"
 	"strings"
@@ -46,22 +47,70 @@ func (c *capture) digest() string { return hex.EncodeToString(c.hash.Sum(nil)) }
 
 func found(signature string) (string, string) {
 	switch {
+	case signature == "Heuristics.Limits.Exceeded.MaxScanTime":
+		return "hold", "AV_TIME_LIMIT"
+	case signature == "Heuristics.Limits.Exceeded.MaxRecursion":
+		return "hold", "AV_RECURSION_LIMIT"
 	case strings.HasPrefix(signature, "Heuristics.Limits.Exceeded."):
-		return "hold", "LIMIT_EXCEEDED"
+		return "hold", "AV_LIMIT_REACHED"
+	case signature == "Heuristics.Encrypted.PDF":
+		return "hold", "ENCRYPTED_PDF"
 	case strings.HasPrefix(signature, "Heuristics.Encrypted."):
 		return "hold", "ENCRYPTED_ARCHIVE"
 	case signature == "Heuristics.OLE2.ContainsMacros":
 		return "hold", "ACTIVE_CONTENT_REQUIRES_REVIEW"
+	case strings.HasPrefix(signature, "Heuristics.Broken.Media."):
+		return "hold", "BROKEN_MEDIA"
 	case strings.HasPrefix(signature, "Heuristics."):
-		return "hold", "SCANNER_ERROR"
+		return "hold", "HEURISTIC_ALERT"
 	default:
 		return "detected", "MALWARE_DETECTED"
 	}
 }
 
+const tiffWarning = "LibClamAV Warning: cli_parsetiff: TFD entry field %d exceeds bounds of TIFF file [%d > %d]\n"
+
+// ValidTIFFWarnings binds the entire diagnostic stream to verified holds, without forwarding arbitrary stderr.
+func (r Result) ValidTIFFWarnings() bool {
+	if !r.BindingVerified || r.ExitCode == nil || *r.ExitCode == 0 || len(r.TIFFWarnings) == 0 {
+		return false
+	}
+	count := 0
+	for _, o := range r.Objects {
+		if o.SignatureName != "Heuristics.Broken.Media.TIFF.OutOfBoundsAccess" {
+			continue
+		}
+		if !o.InputVerified || !o.NormalResultPresent || !o.ValidSignature() {
+			return false
+		}
+		count++
+	}
+	if count != len(r.TIFFWarnings) {
+		return false
+	}
+	var stream bytes.Buffer
+	for _, w := range r.TIFFWarnings {
+		if w.End <= w.Size {
+			return false
+		}
+		fmt.Fprintf(&stream, tiffWarning, w.Field, w.End, w.Size)
+	}
+	return int64(stream.Len()) == r.StderrBytes && hexDigest(stream.Bytes()) == r.StderrSHA256
+}
+
+// ValidSignature binds the diagnostic name to the digest and classification.
+func (o ObjectResult) ValidSignature() bool {
+	if o.SignatureName == "" {
+		return o.SignatureSHA256 == ""
+	}
+	status, reason := found(o.SignatureName)
+	return signatureName.MatchString(o.SignatureName) && hexDigest([]byte(o.SignatureName)) == o.SignatureSHA256 &&
+		o.Status == status && o.ReasonCode == reason
+}
+
 func markError(object *ObjectResult, reason string) {
 	object.Status, object.ReasonCode = "error", reason
-	object.SignatureSHA256 = ""
+	object.SignatureName, object.SignatureSHA256 = "", ""
 	object.NormalResultPresent = false
 }
 
@@ -73,8 +122,8 @@ func normalize(result *Result, paths []string, stdout, stderr *capture) {
 		indices[path] = index
 	}
 	seen := make(map[int]bool, len(paths))
-	streamFailure := stdout.overflow || stderr.overflow || stderr.data.Len() != 0
-	ambiguous := stderr.data.Len() != 0 || !utf8.Valid(stdout.data.Bytes())
+	streamFailure := stdout.overflow || stderr.overflow
+	ambiguous := !utf8.Valid(stdout.data.Bytes())
 	body := stdout.data.String()
 	if body != "" && !strings.HasSuffix(body, "\n") {
 		streamFailure, ambiguous = true, true
@@ -111,12 +160,29 @@ func normalize(result *Result, paths []string, stdout, stderr *capture) {
 		case strings.HasSuffix(status, " FOUND") && signatureName.MatchString(strings.TrimSuffix(status, " FOUND")):
 			signature := strings.TrimSuffix(status, " FOUND")
 			object.Status, object.ReasonCode = found(signature)
+			object.SignatureName = signature
 			object.SignatureSHA256 = hexDigest([]byte(signature))
 		case strings.HasSuffix(status, " ERROR") && len(status) <= 1024:
 			object.Status, object.ReasonCode = "error", "SCANNER_ERROR"
 			streamFailure = true
 		default:
 			markError(object, "SCANNER_ERROR")
+			streamFailure, ambiguous = true, true
+		}
+	}
+	if result.StderrBytes != 0 {
+		for line := range strings.Lines(stderr.data.String()) {
+			var w TIFFWarning
+			if stderr.overflow || len(line) > lineLimit || len(result.TIFFWarnings) >= len(paths) {
+				break
+			}
+			if _, err := fmt.Sscanf(line, tiffWarning, &w.Field, &w.End, &w.Size); err != nil {
+				break
+			}
+			result.TIFFWarnings = append(result.TIFFWarnings, w)
+		}
+		if !result.ValidTIFFWarnings() {
+			result.TIFFWarnings = nil
 			streamFailure, ambiguous = true, true
 		}
 	}
@@ -182,11 +248,14 @@ func finalize(result *Result) {
 			result.ConfirmedDetections = append(result.ConfirmedDetections, Detection{ObjectID: object.ObjectID, SHA256: object.SHA256, ByteSize: object.ByteSize, ReasonCode: "MALWARE_DETECTED", SignatureSHA256: object.SignatureSHA256})
 		}
 	}
-	if !result.BindingVerified || result.ProcessStatus == "failed" {
+	if result.ProcessStatus == "failed" || result.ExitCode != nil && !result.BindingVerified {
 		result.reason("SCANNER_ERROR")
 	}
 	if result.ProcessStatus == "timed_out" {
 		result.reason("SCAN_TIMEOUT")
+	}
+	if result.BindingVerified && !result.Binding.FixtureDefinitionsOnly && result.DefinitionVersions == nil {
+		result.reason("DEFINITION_VERSION_UNAVAILABLE")
 	}
 	result.ResultsComplete = result.BindingVerified && result.ProcessStatus == "completed" && result.NormalResultCount == result.RequiredInputCount && len(result.ReasonCodes) == 0
 	result.AVResult = "inconclusive"
