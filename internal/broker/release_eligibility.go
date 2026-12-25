@@ -19,8 +19,7 @@ func (b *Broker) projectReleaseEligibility(ctx context.Context, job *Job, v *rel
 		job.Release.Eligible = true
 		return nil
 	}
-	var denied *Error
-	if errors.As(err, &denied) {
+	if denied, ok := errors.AsType[*Error](err); ok {
 		switch denied.Code {
 		case "INCOMPLETE_REQUIRED_CHECKS", "REVALIDATION_REQUIRED", "UPDATE_CLOCK_UNCERTAIN", "INPUT_MISSING", "QUOTA_EXCEEDED":
 			job.Release.ReasonCodes = []string{denied.Code}

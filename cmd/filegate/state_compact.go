@@ -20,8 +20,7 @@ func compactState(data string, args []string) int {
 	}
 	result, err := update.CompactState(data, deduplicate)
 	if err != nil {
-		var code update.Error
-		if errors.As(err, &code) {
+		if code, ok := errors.AsType[update.Error](err); ok {
 			return failure(string(code))
 		}
 		return failure("STATE_COMPACTION_FAILED")

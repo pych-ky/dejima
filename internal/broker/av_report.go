@@ -129,14 +129,14 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 		}
 	} else {
 		exit := *a.ExitCode
-		if exit < -1 || exit > 2 || !avStream(a.StdoutBytes, a.StdoutSHA256, (4<<20)+1) || !avStream(a.StderrBytes, a.StderrSHA256, (1<<20)+1) {
+		if exit < -1 || exit > 2 || !avStream(a.StdoutBytes, a.StdoutSHA256, av.StdoutLimit+1) || !avStream(a.StderrBytes, a.StderrSHA256, av.StderrLimit+1) {
 			return invalid()
 		}
 	}
 	reasons := make(map[string]bool)
 	switch a.ProcessStatus {
 	case "completed":
-		if a.ExitCode == nil || (*a.ExitCode != 0 && *a.ExitCode != 1) || !a.BindingVerified || a.StdoutBytes > 4<<20 || a.StderrBytes != 0 && len(a.TIFFWarnings) == 0 {
+		if a.ExitCode == nil || (*a.ExitCode != 0 && *a.ExitCode != 1) || !a.BindingVerified || a.StdoutBytes > av.StdoutLimit || a.StderrBytes != 0 && len(a.TIFFWarnings) == 0 {
 			return invalid()
 		}
 	case "failed":

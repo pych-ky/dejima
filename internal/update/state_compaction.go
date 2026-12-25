@@ -220,8 +220,7 @@ func CompactState(directory string, deduplicate SnapshotDeduplicator) (StateComp
 			return result, Error("STATE_COMPACTION_STOPPED")
 		}
 		if err != nil {
-			var code Error
-			if errors.As(err, &code) {
+			if code, ok := errors.AsType[Error](err); ok {
 				return result, code
 			}
 			return result, Error("STATE_SNAPSHOT_CONVERSION_FAILED")
@@ -415,12 +414,13 @@ func stateDigest(tx *sql.Tx) (string, error) {
 		if err != nil || len(columns) == 0 {
 			return "", Invalid
 		}
-		selection := "rowid"
+		var selection strings.Builder
+		selection.WriteString("rowid")
 		for _, column := range columns {
-			selection += ",+" + quoteIdentifier(column)
+			selection.WriteString(",+" + quoteIdentifier(column))
 		}
 		fmt.Fprintf(h, "table %d:%s\n", len(table), table)
-		if err = digestRows(h, tx, "SELECT "+selection+" FROM "+quoteIdentifier(table)+" ORDER BY rowid", len(columns)+1); err != nil {
+		if err = digestRows(h, tx, "SELECT "+selection.String()+" FROM "+quoteIdentifier(table)+" ORDER BY rowid", len(columns)+1); err != nil {
 			return "", err
 		}
 	}

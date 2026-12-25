@@ -4,6 +4,7 @@ package verification
 import (
 	"archive/zip"
 	"bytes"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,9 +97,7 @@ func makeVMReport(inputs, name string, binding Object, started, detected bool) O
 		engine["confirmed_detections"] = []Object{detection}
 	}
 	if !started {
-		for key, value := range (Object{"process_status": "not_started", "av_result": "inconclusive", "results_complete": false, "binding_verified": false, "binding": nil, "required_input_count": 0, "normal_result_count": 0, "exit_code": nil, "stdout_bytes": 0, "stdout_sha256": "", "stderr_sha256": "", "reason_codes": []string{"INCOMPLETE_REQUIRED_CHECKS"}, "objects": []Object{}, "confirmed_detections": []Object{}}) {
-			engine[key] = value
-		}
+		maps.Copy(engine, (Object{"process_status": "not_started", "av_result": "inconclusive", "results_complete": false, "binding_verified": false, "binding": nil, "required_input_count": 0, "normal_result_count": 0, "exit_code": nil, "stdout_bytes": 0, "stdout_sha256": "", "stderr_sha256": "", "reason_codes": []string{"INCOMPLETE_REQUIRED_CHECKS"}, "objects": []Object{}, "confirmed_detections": []Object{}}))
 	}
 	extracted := 0
 	if format == "zip" {
@@ -279,9 +278,7 @@ func runVMReport(h *Harness) {
 	}
 	pending := vmClone(plain)
 	engine := Map(pending, "av")
-	for key, value := range (Object{"process_status": "failed", "av_result": "inconclusive", "results_complete": false, "binding_verified": false, "normal_result_count": 0, "exit_code": nil, "stdout_bytes": 0, "stdout_sha256": "", "stderr_sha256": "", "reason_codes": []string{"INCOMPLETE_REQUIRED_CHECKS", "SCANNER_ERROR"}}) {
-		engine[key] = value
-	}
+	maps.Copy(engine, (Object{"process_status": "failed", "av_result": "inconclusive", "results_complete": false, "binding_verified": false, "normal_result_count": 0, "exit_code": nil, "stdout_bytes": 0, "stdout_sha256": "", "stderr_sha256": "", "reason_codes": []string{"INCOMPLETE_REQUIRED_CHECKS", "SCANNER_ERROR"}}))
 	obj := Map(List(pending, "av", "objects")[0])
 	obj["status"] = "pending"
 	obj["reason_code"] = "INCOMPLETE_REQUIRED_CHECKS"

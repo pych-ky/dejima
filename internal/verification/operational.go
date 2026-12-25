@@ -186,7 +186,7 @@ func (s *operational) mcpObserved(messages []Object) (int, map[int64]Object) {
 	}
 	s.h.Responses = append(s.h.Responses, stdout.Bytes(), stderr.Bytes())
 	replies := map[int64]Object{}
-	for _, line := range bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte{'\n'}) {
+	for line := range bytes.SplitSeq(bytes.TrimSpace(stdout.Bytes()), []byte{'\n'}) {
 		if len(line) > 0 {
 			reply := Decode(line)
 			replies[Int(reply, "id")] = reply

@@ -109,6 +109,9 @@ func (c *controller) receive() {
 		}
 		buffer := make([]byte, 64-len(pending))
 		n, err := unix.Read(c.input, buffer)
+		if err == unix.EINTR {
+			continue
+		}
 		if err != nil || n == 0 {
 			break
 		}

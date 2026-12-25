@@ -128,6 +128,7 @@ func Run(ctx context.Context, format inspect.Result) Result {
 	if os.Mkdir(work, 0700) != nil {
 		return beforeStart(ctx.Err())
 	}
+	defer func() { os.Remove(work + "/inputs.list"); os.Remove(work) }()
 	list, err := os.OpenFile(work+"/inputs.list", os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return beforeStart(ctx.Err())
@@ -137,7 +138,6 @@ func Run(ctx context.Context, format inspect.Result) Result {
 	if writeErr != nil || syncErr != nil || closeErr != nil {
 		return beforeStart(ctx.Err())
 	}
-	defer func() { os.Remove(work + "/inputs.list"); os.Remove(work) }()
 	// The VM's five-minute clock starts before the worker. Leave time to recheck inputs and send a partial report.
 	limit := 4 * time.Minute
 	if deadline, ok := ctx.Deadline(); ok {

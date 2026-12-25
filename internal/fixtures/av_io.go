@@ -48,8 +48,7 @@ func avCheckIO(input, temp string) map[string]any {
 		if err != nil {
 			complete = false
 			name := "UNKNOWN"
-			var number unix.Errno
-			if errors.As(err, &number) {
+			if number, ok := errors.AsType[unix.Errno](err); ok {
 				row["errno"] = int(number)
 				switch number {
 				case unix.EACCES:

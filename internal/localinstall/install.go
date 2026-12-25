@@ -51,8 +51,7 @@ func (e installError) Error() string { return string(e) }
 
 // ErrorCode returns the public code for an installer failure.
 func ErrorCode(err error) string {
-	var known installError
-	if errors.As(err, &known) {
+	if known, ok := errors.AsType[installError](err); ok {
 		return string(known)
 	}
 	return "LOCAL_INSTALL_FAILED"
@@ -234,7 +233,7 @@ func openParent(prefix string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(parent, "/"), "/") {
+	for part := range strings.SplitSeq(strings.TrimPrefix(parent, "/"), "/") {
 		if part == "" {
 			continue
 		}

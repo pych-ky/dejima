@@ -112,9 +112,8 @@ func (v *inspector) finish(err error, status string) Result {
 		err = v.metadataErr
 	}
 	if err != nil {
-		var f failure
 		reason := "WORKSPACE_IO_ERROR"
-		if errors.As(err, &f) {
+		if f, ok := errors.AsType[failure](err); ok {
 			reason = f.reason
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -71,7 +72,7 @@ func deliverySafePath(path string) bool {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return false
 	}
-	for _, part := range strings.Split(path, string(os.PathSeparator)) {
+	for part := range strings.SplitSeq(path, string(os.PathSeparator)) {
 		if strings.HasPrefix(part, ".env") {
 			return false
 		}
@@ -528,12 +529,8 @@ func deliveryCheckDelta(h *Harness, before, after Object, phase, job, attempt, r
 	for _, table := range deliveryTables {
 		left, right := Map(before, table, "rows"), Map(after, table, "rows")
 		l, r := Object{}, Object{}
-		for k, v := range left {
-			l[k] = v
-		}
-		for k, v := range right {
-			r[k] = v
-		}
+		maps.Copy(l, left)
+		maps.Copy(r, right)
 		if id, ok := allowed[table]; ok {
 			if table == "jobs" || table == "release_destinations" {
 				delete(l, id)

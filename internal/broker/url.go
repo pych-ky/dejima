@@ -18,6 +18,7 @@ func (b *Broker) startNextURLLocked() {
 		return
 	}
 	next := b.urlQueue[0]
+	b.urlQueue[0] = urlIntake{}
 	b.urlQueue = b.urlQueue[1:]
 	next.job.Phase = "ACQUIRING"
 	next.job.IntakeStatus = "ACQUIRING"
@@ -55,7 +56,7 @@ func (b *Broker) pendingInputs(q queryer) (int64, error) {
 			return 0, storageError()
 		}
 		if owned != 0 {
-			pending -= run.written
+			pending -= run.written.Load()
 		}
 	}
 	return pending, nil

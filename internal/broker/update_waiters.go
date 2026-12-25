@@ -19,8 +19,7 @@ func (b *Broker) prepareUpdateScanLocked(id string) (bool, error) {
 	}
 	control, err := b.updates.store.Read(now)
 	if err != nil {
-		var updateError updatecontrol.Error
-		if errors.As(err, &updateError) {
+		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
 			return false, failure(string(updateError), 503)
 		}
 		return false, storageError()
@@ -150,7 +149,7 @@ func (b *Broker) settleUpdateJobLocked(id, attemptID, updateID string, fresh boo
 }
 
 // resolveUpdateWaitersLocked settles jobs waiting on the current definition control state.
-func (b *Broker) resolveUpdateWaitersLocked(control updatecontrol.Control, now updatecontrol.Clock) error {
+func (b *Broker) resolveUpdateWaitersLocked(control updatecontrol.Control) error {
 	type waiter struct{ job, attempt, update string }
 	// Scan the job, scan attempt and update that make up a waiter's binding.
 	waiters, err := queryRows(context.Background(), b.db, func(row *sql.Rows) (waiter, error) {

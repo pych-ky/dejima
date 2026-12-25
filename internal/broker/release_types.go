@@ -3,6 +3,7 @@ package broker
 
 import (
 	"context"
+	"sync/atomic"
 )
 
 const releaseSchema = `
@@ -108,8 +109,8 @@ type releaseRun struct {
 	cancel    context.CancelFunc
 	stopCause context.CancelCauseFunc
 	done      chan struct{}
-	// written is this run's copy progress, guarded by b.mu; it is persisted once after a verified copy.
-	written int64
+	// written is this run's copy progress; it is persisted once after a verified copy.
+	written atomic.Int64
 }
 
 // terminal reports whether the release reached a final lifecycle state.

@@ -249,7 +249,7 @@ func openReleaseDirectory(path string) (*os.File, error) {
 	if err != nil {
 		return nil, failure("DESTINATION_UNAVAILABLE", 409)
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+	for part := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
 		if part == "" {
 			continue
 		}

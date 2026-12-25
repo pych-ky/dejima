@@ -9,7 +9,9 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
+	"unicode"
 
 	"filegate.local/filegate/internal/api"
 	"filegate.local/filegate/internal/broker"
@@ -83,7 +85,7 @@ func mcp(c *http.Client, data string) int {
 			if err != nil {
 				code := "INVALID_ARGUMENT"
 				switch err.Error() {
-				case "WAIT_STATUS_UNAVAILABLE", "WAIT_INTERRUPTED", "SERVICE_UNAVAILABLE", "INVALID_RESPONSE", "CONFIGURATION_ERROR", "INVALID_INPUT_PATH", "INPUT_ROOT_NOT_ALLOWED":
+				case "WAIT_STATUS_UNAVAILABLE", "WAIT_INTERRUPTED", "SERVICE_UNAVAILABLE", "INVALID_RESPONSE", "CONFIGURATION_ERROR", "INVALID_INPUT_PATH", "INPUT_ROOT_NOT_ALLOWED", "UNKNOWN_TOOL":
 					code = err.Error()
 				}
 				body, _ = json.Marshal(map[string]string{"error": code})
@@ -158,7 +160,8 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			ExpectedType string  `json:"expected_type"`
 			Hash         *string `json:"expected_sha256"`
 		}
-		if api.DecodeObject(args, &p) != nil || p.URL == "" || p.Key == "" {
+		// The key is sent as an HTTP header, where a control character would look like a connection failure.
+		if api.DecodeObject(args, &p) != nil || p.URL == "" || p.Key == "" || strings.ContainsFunc(p.Key, unicode.IsControl) {
 			return nil, 0, errors.New("INVALID_ARGUMENT")
 		}
 		return call(ctx, c, "POST", "/v1/jobs/url", broker.Request{SourceKind: "url", URL: p.URL, IdempotencyKey: p.Key, ExpectedType: &p.ExpectedType, ExpectedSHA256: p.Hash})
@@ -234,6 +237,9 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 		}
 		return call(ctx, c, "GET", path, nil)
 	}
+	if name != "get_job" && name != "cancel_job" && name != "rescan_job" {
+		return nil, 0, errors.New("UNKNOWN_TOOL")
+	}
 	var p struct {
 		JobID string `json:"job_id"`
 	}
@@ -246,8 +252,7 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 		return call(ctx, c, "GET", path, nil)
 	case "cancel_job":
 		return call(ctx, c, "POST", path+"/cancel", struct{}{})
-	case "rescan_job":
+	default:
 		return call(ctx, c, "POST", path+"/rescan", struct{}{})
 	}
-	return nil, 0, errors.New("UNKNOWN_TOOL")
 }

@@ -148,13 +148,13 @@ func (b *Broker) Release(ctx context.Context, jobID, destination, key string) (R
 			}
 			if !r.terminal() && !r.Receipt.AbortRequested && r.Receipt.State == "REVALIDATION_REQUIRED" && Stage0Passed {
 				if err = b.resumeReleaseLocked(ctx, &r); err != nil {
-					receipt := b.releaseReceiptLocked(r)
+					receipt := b.releaseReceipt(r)
 					receipt.Replayed = true
 					return receipt, releaseFailure(errorCodeForRelease(err), 409, receipt)
 				}
 			}
 		}
-		receipt := b.releaseReceiptLocked(r)
+		receipt := b.releaseReceipt(r)
 		receipt.Replayed = true
 		switch r.Receipt.State {
 		case "ABORTED":
@@ -189,7 +189,7 @@ func (b *Broker) Release(ctx context.Context, jobID, destination, key string) (R
 		return ReleaseReceipt{}, err
 	}
 	b.startReleaseLocked(r)
-	return b.releaseReceiptLocked(r), nil
+	return b.releaseReceipt(r), nil
 }
 
 // admit is an optional caller's same-transaction budget check for the current-definition clock write; already admitted
@@ -213,15 +213,16 @@ func (b *Broker) GetRelease(ctx context.Context, id string) (ReleaseReceipt, err
 		return ReleaseReceipt{}, failure("INVALID_REQUEST", 400)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return ReleaseReceipt{}, failure("SERVICE_STOPPING", 503)
 	}
 	r, err := readRelease(ctx, b.db, id)
+	b.mu.Unlock()
 	if err != nil {
 		return ReleaseReceipt{}, err
 	}
-	return b.releaseReceiptLocked(r), nil
+	return b.releaseReceipt(r), nil
 }
 
 // requestReleaseAbort records an abort request for a release that has not reached a final state.
@@ -262,15 +263,15 @@ func (b *Broker) AbortRelease(ctx context.Context, id string) (ReleaseReceipt, e
 			return ReleaseReceipt{}, err
 		}
 	}
-	receipt := b.releaseReceiptLocked(r)
+	receipt := b.releaseReceipt(r)
 	if r.Receipt.PublicationConfirmed {
 		return receipt, releaseFailure("RELEASE_ALREADY_PUBLISHED", 409, receipt)
 	}
 	return receipt, nil
 }
 
-// releaseReceiptLocked projects the persisted release record into its current receipt.
-func (b *Broker) releaseReceiptLocked(r releaseRecord) ReleaseReceipt {
+// releaseReceipt projects the persisted release record into its current receipt.
+func (b *Broker) releaseReceipt(r releaseRecord) ReleaseReceipt {
 	receipt := releaseResponseReceipt(r.Receipt)
 	receipt.HTTPStatus = 202
 	if r.terminal() {

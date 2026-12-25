@@ -162,7 +162,7 @@ function renderJobs(jobs) {
   const snapshot = JSON.stringify([rows, pageIndex, !!nextCursor]);
   if (snapshot === listSnapshot) return;
   listSnapshot = snapshot;
-  const focused = document.activeElement.dataset.jobId;
+  const focused = document.activeElement?.dataset?.jobId;
   $("jobs").replaceChildren();
   $("job-count").textContent = jobs.length + " 件表示中";
   if (!jobs.length) $("jobs").append(node("p", pageIndex || filter !== "all" ? "このページに該当する検査はありません。" : "まだ受付はありません。ファイルまたは直接URLから検査を依頼できます。", "empty"));
@@ -245,14 +245,16 @@ function renderDetail(job, history, destinations) {
 // Show coverage independently of the release verdict.
 function renderInspection(body, job) {
   const av = job.coverage || {};
-  const scope = job.scan_details?.scope;
+  const details = job.scan_details;
+  const scope = details?.scope;
   let result = {not_started: "未実施", timed_out: "時間切れ", failed: "検査失敗", unknown: "結果不明"}[av.av_process_status] || "判定不能";
   if (av.av_result === "detected") result = scope?.original_result === "detected" ? "原本で検出" : "検出あり";
-  else if (job.reason_codes?.includes("AV_TIME_LIMIT")) result = "時間切れ";
+  else if (job.reason_codes?.includes("AV_TIME_LIMIT") && !["not_started", "failed"].includes(av.av_process_status)) result = "時間切れ";
   else if (av.av_process_status === "completed" && av.av_result === "clean") result = "検査した範囲で検出なし";
+  else if (av.av_process_status === "completed" && details?.engine_result === "clean" && scope?.original_result === "clean") result = "検査した範囲で検出なし。全体は判定不能";
   else if (av.av_process_status === "completed" && ["clean", "hold"].includes(scope?.original_result)) result = "原本を検査しましたが、全体は判定できません";
   const items = [["ウイルス検査", result]];
-  if (scope) {
+  if (scope?.format) {
     const format = {unknown: "形式不明", txt: "テキスト"}[scope.format] || scope.format.toUpperCase();
     items.push(["追加検査", format + (scope.structure_complete ? "（構造を確認済み）" : "（構造は未確認）")]);
     if (scope.pdf_bookmarks_recounted) items.push(["PDFのしおり", "件数が未記入か0のため、数え直しました"]);
@@ -681,7 +683,7 @@ async function submit(kind, button) {
     } else {
       button.textContent = "同じ受付を再試行";
       feedback.textContent = error.receipt ? receiptMessage(error.receipt) + " / " + reasonText(error.message) :
-        "受付を確認できませんでした。通信再試行では同じキーを使います。" + (error.name === "TypeError" ? "" : " / " + reasonText(error.message));
+        "受付を確認できませんでした。通信再試行では同じキーを使います。 / " + reasonText(error.message);
     }
   } finally {
     for (const field of fields) field.disabled = false;

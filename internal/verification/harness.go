@@ -350,7 +350,7 @@ func (h *Harness) MCP(messages []Object) (int, map[int64]Object) {
 	result := Execute(h.Root, []string{h.Binary, "--data-dir", h.Data, "mcp"}, input, 10*time.Second)
 	h.Responses = append(h.Responses, result.Stdout, result.Stderr)
 	replies := map[int64]Object{}
-	for _, line := range bytes.Split(bytes.TrimSpace(result.Stdout), []byte{'\n'}) {
+	for line := range bytes.SplitSeq(bytes.TrimSpace(result.Stdout), []byte{'\n'}) {
 		if len(line) > 0 {
 			reply := Decode(line)
 			replies[Int(reply, "id")] = reply

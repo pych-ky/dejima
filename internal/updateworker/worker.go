@@ -471,8 +471,7 @@ func Run(input io.Reader, output io.Writer) error {
 			if row.Artifact.Bytes <= 0 || row.Artifact.Bytes > candidateLimit-total {
 				return invalid
 			}
-			decoded, err := hex.DecodeString(row.Artifact.SHA256)
-			if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != row.Artifact.SHA256 {
+			if !validDigest(row.Artifact.SHA256) {
 				return invalid
 			}
 			total += row.Artifact.Bytes

@@ -20,7 +20,7 @@ import (
 
 // history prints the queue even when the verification service is down.
 func (t trial) history(out io.Writer) error {
-	rows, err := t.entries(false)
+	rows, err := t.entries(false, 0)
 	if err != nil {
 		return err
 	}
@@ -59,61 +59,99 @@ type summary struct {
 	Missing                                                            []string
 }
 
-var explanations = strings.NewReplacer(
-	"UNSUPPORTED_FORMAT", "ファイルの形式や構造を確認できません",
-	"UNEXPECTED_ARTIFACT_TYPE", "指定した形式と中身が一致しません",
-	"EXPECTED_TYPE_REQUIRED", "形式の指定なし（取り出し不可）",
-	"INVALID_JSON", "JSONの書式に誤りがあるか、項目名が重複しています",
-	"ENCRYPTED_PDF", "PDFが暗号化されているため、内容を確認できません",
-	"PDF_STRUCTURE_UNVERIFIED", "PDFの内部構造を最後まで確認できません",
-	"PDF_ACTIVE_CONTENT", "PDFに自動処理や入力フォームなどがあるため、取り出せません",
-	"PDF_ATTACHMENTS", "添付ファイルなどを含むPDFは取り出せません",
-	"SCAN_ONLY_FORMAT", "この形式はウイルス検査の対象ですが、取り出しには対応していません",
-	"ENCRYPTED_ARCHIVE", "暗号化された部分は検査できません",
-	"ARCHIVE_CORRUPT", "圧縮ファイルが壊れているため中身の検査が不完全です",
-	"ARCHIVE_PROFILE_UNSUPPORTED", "圧縮ファイルの構造や圧縮方式に対応していません",
-	"ARCHIVE_ENTRY_TYPE_CONFLICT", "圧縮ファイル内に種類を確認できない項目があります",
-	"ARCHIVE_SPECIAL_ENTRY", "リンクなどの特殊な項目は展開しません",
-	"UNSAFE_ARCHIVE_PATH", "圧縮ファイルに危険なパスが含まれています",
-	"ARCHIVE_NAME_COLLISION", "圧縮ファイル内で名前が重複しています",
-	"ARCHIVE_PATH_TYPE_CONFLICT", "圧縮ファイル内でファイルとフォルダの名前が重複しています",
-	"BROKEN_MEDIA", "画像などのデータに破損の兆候があります",
-	"HEURISTIC_ALERT", "不審な特徴が見つかり、ウイルスの有無を判定できません",
-	"AV_TIME_LIMIT", "ファイルごとのウイルス検査の制限時間に達しました",
-	"AV_RECURSION_LIMIT", "ウイルス検査で開ける入れ子の深さを超えました",
-	"AV_LIMIT_REACHED", "ウイルス検査の処理上限に達しました",
-	"DEFINITION_VERSION_UNAVAILABLE", "使用したウイルス定義の版を確認できません",
-	"SCANNER_ERROR", "ウイルス検査を完了できませんでした",
-	"SCAN_TIMEOUT", "検査の制限時間を超えました",
-	"DATABASE_STALE", "ウイルス定義の更新が必要です",
-	"UPDATE_COOLDOWN", "次にウイルス定義を更新できる時刻まで待つ必要があります",
-	"RESOURCE_MONITOR_FAILED", "保存容量やメモリの使用状況を確認できません",
-	"VM_START_FAILED", "検査用の仮想マシンを起動できませんでした",
-	"VM_STOP_FAILED", "検査用の仮想マシンの停止を確認できませんでした",
-	"SLOT_ACQUISITION_FAILED", "仮想マシンの利用枠を確保できませんでした",
-	"NATIVE_IPC_UNAVAILABLE", "仮想マシンの監視プロセスに接続できませんでした",
-	"INTERRUPTED", "検査が中断されました",
-	"REPORT_VALIDATION_FAILED", "検査結果を確認できませんでした",
-	"INPUT_MISMATCH", "記録したファイルと検査対象が一致しません",
-	"INPUT_HASH_MISMATCH", "ファイルの内容が検査前の記録と一致しません",
-	"COPY_FAILED", "検査用のコピーまたは照合用の記録を作成できませんでした",
-	"COPY_MISSING", "検査用のコピーが見つかりません",
-	"WORKSPACE_IO_ERROR", "検査用ファイルを読み書きできません",
-	"ACTIVE_CONTENT_REQUIRES_REVIEW", "マクロなどの動作を伴う内容は確認が必要です",
-	"DOCX_FIELD_REQUIRES_REVIEW", "文書のフィールド機能は確認が必要です",
-	"XLSX_FORMULA_OR_CONNECTION", "数式や接続を含む表は確認が必要です",
-	"MALWARE_DETECTED", "マルウェアを検出しました",
-	"INCOMPLETE_REQUIRED_CHECKS", "必須検査が未完了",
-	"LIMIT_EXCEEDED", "検査の上限を超えています",
-	"QUEUE_FULL", "検査待ちの枠が埋まっています",
-	"SERVICE_UNAVAILABLE", "検査サービスに接続できません",
-	"RESOURCE_BUSY", "検査サービスの空き待ち",
-	"VM_SLOT_BUSY", "仮想マシンが空き次第、自動で検査を始めます",
-	"RECOVERY_REQUIRED", "検査を再開するには復旧時の照合が必要です",
-	"DEFINITION_UPDATE", "ウイルス定義の更新待ち",
-	"QUOTA_EXCEEDED", "検査用の保存容量が不足しています",
-	"INTAKE_TIMEOUT", "24時間以内に検査を受け付けられませんでした",
-)
+var explanationLabels = map[string]string{
+	"UNSUPPORTED_FORMAT":             "ファイルの形式や構造を確認できません",
+	"UNEXPECTED_ARTIFACT_TYPE":       "指定した形式と中身が一致しません",
+	"EXPECTED_TYPE_REQUIRED":         "形式の指定なし（取り出し不可）",
+	"INVALID_JSON":                   "JSONの書式に誤りがあるか、項目名が重複しています",
+	"ENCRYPTED_PDF":                  "PDFが暗号化されているため、内容を確認できません",
+	"PDF_STRUCTURE_UNVERIFIED":       "PDFの内部構造を最後まで確認できません",
+	"PDF_ACTIVE_CONTENT":             "PDFに自動処理や入力フォームなどがあるため、取り出せません",
+	"PDF_ATTACHMENTS":                "添付ファイルなどを含むPDFは取り出せません",
+	"SCAN_ONLY_FORMAT":               "この形式はウイルス検査の対象ですが、取り出しには対応していません",
+	"ENCRYPTED_ARCHIVE":              "暗号化された部分は検査できません",
+	"ARCHIVE_CORRUPT":                "圧縮ファイルが壊れているため中身の検査が不完全です",
+	"ARCHIVE_PROFILE_UNSUPPORTED":    "圧縮ファイルの構造や圧縮方式に対応していません",
+	"ARCHIVE_ENTRY_TYPE_CONFLICT":    "圧縮ファイル内に種類を確認できない項目があります",
+	"ARCHIVE_SPECIAL_ENTRY":          "リンクなどの特殊な項目は展開しません",
+	"UNSAFE_ARCHIVE_PATH":            "圧縮ファイルに危険なパスが含まれています",
+	"ARCHIVE_NAME_COLLISION":         "圧縮ファイル内で名前が重複しています",
+	"ARCHIVE_PATH_TYPE_CONFLICT":     "圧縮ファイル内でファイルとフォルダの名前が重複しています",
+	"BROKEN_MEDIA":                   "画像などのデータに破損の兆候があります",
+	"HEURISTIC_ALERT":                "不審な特徴が見つかり、ウイルスの有無を判定できません",
+	"AV_TIME_LIMIT":                  "ファイルごとのウイルス検査の制限時間に達しました",
+	"AV_RECURSION_LIMIT":             "ウイルス検査で開ける入れ子の深さを超えました",
+	"AV_LIMIT_REACHED":               "ウイルス検査の処理上限に達しました",
+	"DEFINITION_VERSION_UNAVAILABLE": "使用したウイルス定義の版を確認できません",
+	"SCANNER_ERROR":                  "ウイルス検査を完了できませんでした",
+	"SCAN_TIMEOUT":                   "検査の制限時間を超えました",
+	"DATABASE_STALE":                 "ウイルス定義の更新が必要です",
+	"UPDATE_COOLDOWN":                "次にウイルス定義を更新できる時刻まで待つ必要があります",
+	"UPDATE_STATE_UNKNOWN":           "ウイルス定義の更新状態を確認できません",
+	"UPDATE_QEMU_UNAVAILABLE":        "ウイルス定義の更新用仮想マシンを利用できません",
+	"RESOURCE_MONITOR_FAILED":        "保存容量やメモリの使用状況を確認できません",
+	"HOST_RESOURCE_PRESSURE":         "端末のメモリや空き容量が不足しています",
+	"DISK_PRESSURE":                  "保存容量の不足により処理できません",
+	"STORE_UNAVAILABLE":              "検査記録のデータベースを利用できません",
+	"SERVICE_STOPPING":               "検査サービスが停止処理中です",
+	"VM_START_FAILED":                "検査用の仮想マシンを起動できませんでした",
+	"VM_STOP_FAILED":                 "検査用の仮想マシンの停止を確認できませんでした",
+	"SLOT_ACQUISITION_FAILED":        "仮想マシンの利用枠を確保できませんでした",
+	"NATIVE_IPC_UNAVAILABLE":         "仮想マシンの監視プロセスに接続できませんでした",
+	"INTERRUPTED":                    "検査が中断されました",
+	"CANCELLED":                      "検査が中止されました",
+	"REPORT_VALIDATION_FAILED":       "検査結果を確認できませんでした",
+	"INPUT_MISMATCH":                 "記録したファイルと検査対象が一致しません",
+	"INPUT_HASH_MISMATCH":            "ファイルの内容が検査前の記録と一致しません",
+	"COPY_FAILED":                    "検査用のコピーまたは照合用の記録を作成できませんでした",
+	"COPY_MISSING":                   "検査用のコピーが見つかりません",
+	"COPY_UNAVAILABLE":               "検査用のコピーを開けませんでした",
+	"PIPE_UNAVAILABLE":               "検査サービスへの受け渡し準備に失敗しました",
+	"INVALID_RECEIPT":                "検査受付の応答を確認できませんでした",
+	"INVALID_RESPONSE":               "検査サービスからの応答を確認できませんでした",
+	"AWAITING_RECEIPT":               "検査受付の完了を待っています",
+	"NO_VERDICT":                     "検査の最終判定を取得できませんでした",
+	"NOT_FOUND":                      "検査サービスに該当の記録が見つかりません",
+	"IDEMPOTENCY_CONFLICT":           "同じ受付キーで異なる内容が送信されました",
+	"INTAKE_TERMINAL_WITHOUT_INPUT":  "原本の受け渡し前に受付が終了しました",
+	"KEY_EXPIRED":                    "受付キーの有効期限が切れました",
+	"INVALID_REQUEST":                "検査の依頼内容を受け付けられませんでした",
+	"WORKSPACE_IO_ERROR":             "検査用ファイルを読み書きできません",
+	"ACTIVE_CONTENT_REQUIRES_REVIEW": "マクロなどの動作を伴う内容は確認が必要です",
+	"DOCX_FIELD_REQUIRES_REVIEW":     "文書のフィールド機能は確認が必要です",
+	"XLSX_FORMULA_OR_CONNECTION":     "数式や接続を含む表は確認が必要です",
+	"MALWARE_DETECTED":               "マルウェアを検出しました",
+	"INCOMPLETE_REQUIRED_CHECKS":     "必須検査が未完了",
+	"LIMIT_EXCEEDED":                 "検査の上限を超えています",
+	"QUEUE_FULL":                     "検査待ちの枠が埋まっています",
+	"SERVICE_UNAVAILABLE":            "検査サービスに接続できません",
+	"RESOURCE_BUSY":                  "検査サービスの空き待ち",
+	"VM_SLOT_BUSY":                   "仮想マシンが空き次第、自動で検査を始めます",
+	"RECOVERY_REQUIRED":              "検査を再開するには復旧時の照合が必要です",
+	"DEFINITION_UPDATE":              "ウイルス定義の更新待ち",
+	"QUOTA_EXCEEDED":                 "検査用の保存容量が不足しています",
+	"INTAKE_TIMEOUT":                 "24時間以内に検査を受け付けられませんでした",
+}
+
+// explainCodes translates comma- and space-separated reason codes without partial-substring matches.
+func explainCodes(text string, overrides map[string]string) string {
+	if text == "" {
+		return ""
+	}
+	parts := strings.Split(text, ", ")
+	for i, part := range parts {
+		words := strings.Split(part, " ")
+		for j, word := range words {
+			if custom, ok := overrides[word]; ok {
+				words[j] = custom
+			} else if label, ok := explanationLabels[word]; ok {
+				words[j] = label
+			}
+		}
+		parts[i] = strings.Join(words, " ")
+	}
+	return strings.Join(parts, ", ")
+}
 
 // Explanation distinguishes the copy size limit from limits reached during inspection.
 func (e entry) Explanation() string {
@@ -123,14 +161,17 @@ func (e entry) Explanation() string {
 		}
 		return "受付時のサイズ上限を超えています"
 	}
-	detail := e.Detail
-	if e.Size > broker.MaxInputBytes {
-		detail = strings.ReplaceAll(detail, "LIMIT_EXCEEDED", fmt.Sprintf("%d MiBを超えるため、形式の確認と個別の展開検査はしていません", broker.MaxInputBytes>>20))
+	var overrides map[string]string
+	if e.Size > broker.MaxInputBytes && e.Inspection.Process != "not_started" {
+		overrides = map[string]string{"LIMIT_EXCEEDED": fmt.Sprintf("%d MiBを超えるため、形式の確認と個別の展開検査はしていません", broker.MaxInputBytes>>20)}
 	}
 	if e.Inspection.Scope.StructureComplete {
-		detail = strings.ReplaceAll(detail, "UNSUPPORTED_FORMAT", "拡張子か申告された形式が取り出しの条件に合いません")
+		if overrides == nil {
+			overrides = map[string]string{}
+		}
+		overrides["UNSUPPORTED_FORMAT"] = "拡張子か申告された形式が取り出しの条件に合いません"
 	}
-	return explanations.Replace(strings.TrimPrefix(detail, "INCOMPLETE_REQUIRED_CHECKS, "))
+	return explainCodes(strings.TrimPrefix(e.Detail, "INCOMPLETE_REQUIRED_CHECKS, "), overrides)
 }
 
 // Show verified identifiers without disclosing paths from the archive.
@@ -159,7 +200,7 @@ func (e entry) Evidence() string {
 		}
 	}
 	if r := a.Retry; r != nil {
-		parts = append(parts, strings.TrimSpace("初回 "+r.AttemptID+" "+r.Reason+" "+explanations.Replace(r.StopFailure)))
+		parts = append(parts, strings.TrimSpace("初回 "+r.AttemptID+" "+r.Reason+" "+explainCodes(r.StopFailure, nil)))
 		if r.VMUnstarted {
 			parts = append(parts, "初回は仮想マシンが起動せず、未検査")
 		}
@@ -170,7 +211,7 @@ func (e entry) Evidence() string {
 		parts = append(parts, a.AttemptID)
 	}
 	if a.StopFailure != "" {
-		parts = append(parts, explanations.Replace(a.StopFailure))
+		parts = append(parts, explainCodes(a.StopFailure, nil))
 	}
 	diagnostics(a.Diagnostics)
 	return strings.Join(parts, "　")
@@ -379,7 +420,7 @@ func (s *summary) countInspection(e entry) {
 	}
 	if a.Retry != nil {
 		s.Retried++
-		s.Reasons["再試行の理由 · "+explanations.Replace(a.Retry.Reason)]++
+		s.Reasons["再試行の理由 · "+explainCodes(a.Retry.Reason, nil)]++
 	}
 	if e.Delivery == "READY" && e.Output != "" {
 		s.Delivered++
@@ -453,7 +494,7 @@ func summarize(rows []entry, now time.Time) summary {
 			if e.Probe {
 				reason = "自動確認（" + e.Ext + "）· "
 				if r := e.Inspection.Retry; r != nil {
-					reason += "初回の異常　" + explanations.Replace(r.Reason) + "　再試行後　" + e.Status() + " " + e.Antivirus()
+					reason += "初回の異常　" + explainCodes(r.Reason, nil) + "　再試行後　" + e.Status() + " " + e.Antivirus()
 				} else {
 					reason += strings.TrimSpace("期待した結果を確認できません　" + e.Antivirus() + " " + e.Explanation())
 				}
@@ -521,11 +562,11 @@ func summarize(rows []entry, now time.Time) summary {
 
 // weekly reads the live queue independently of the scheduled collector.
 func (t trial) weekly(out io.Writer) error {
-	rows, err := t.entries(false)
+	now := time.Now()
+	rows, err := t.entries(false, now.AddDate(0, 0, -7).Unix())
 	if err != nil {
 		return err
 	}
-	now := time.Now()
 	s := summarize(rows, now)
 	w := bufio.NewWriter(out)
 	if info, err := os.Stat(filepath.Join(t.dir, "dejima.html")); err != nil || now.Sub(info.ModTime()) >= 30*time.Minute {
@@ -600,7 +641,7 @@ var reportPage string
 
 // report renders a local, script-free snapshot for the user.
 func (t trial) report() error {
-	rows, err := t.entries(false)
+	rows, err := t.entries(false, 0)
 	if err != nil {
 		return err
 	}

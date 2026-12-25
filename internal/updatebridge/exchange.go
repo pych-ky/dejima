@@ -249,7 +249,7 @@ func (x *exchange) transfer(input io.Reader) error {
 	issued := false
 	var total int64
 	finalSHA := ""
-	for i := 0; i < 50000; i++ {
+	for range 50000 {
 		var value object
 		select {
 		case err = <-failure:
@@ -319,7 +319,7 @@ func (x *exchange) transfer(input io.Reader) error {
 			if !ok || !definitionName.MatchString(name) {
 				return errInvalid
 			}
-			stem := strings.SplitN(name, ".", 2)[0]
+			stem, _, _ := strings.Cut(name, ".")
 			for _, row := range candidates {
 				if strings.SplitN(row["name"].(string), ".", 2)[0] == stem {
 					return errInvalid

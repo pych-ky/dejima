@@ -79,6 +79,9 @@ func (b *scanBroker) receive() {
 		}
 		buffer := make([]byte, 64-len(pending))
 		n, e := unix.Read(int(os.Stdin.Fd()), buffer)
+		if e == unix.EINTR {
+			continue
+		}
 		if e != nil || n == 0 {
 			break
 		}

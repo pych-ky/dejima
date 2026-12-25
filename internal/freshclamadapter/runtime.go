@@ -208,7 +208,7 @@ func mapped(regular []string, complete bool) error {
 		return invalid
 	}
 	found := map[string]bool{}
-	for _, line := range strings.Split(string(body), "\n") {
+	for line := range strings.SplitSeq(string(body), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 6 || !strings.HasPrefix(fields[5], "/") {
 			continue

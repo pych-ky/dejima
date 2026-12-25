@@ -42,8 +42,8 @@ func deathEvents(client *net.UnixConn, pending []byte, received []Object, direct
 	if client.SetReadDeadline(time.Now().Add(time.Millisecond)) != nil {
 		return nil, nil, Error("DEATH_FIXTURE_EVENT_READ_FAILED")
 	}
+	buffer := make([]byte, 65536)
 	for {
-		buffer := make([]byte, 65536)
 		n, err := client.Read(buffer)
 		pending = append(pending, buffer[:n]...)
 		if len(pending) > 131072 {

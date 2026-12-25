@@ -2,23 +2,20 @@ package av
 
 import (
 	"context"
+	"maps"
 	"sort"
 )
 
 func FixtureProfile() map[string]any {
 	values := make(map[string]string, len(settings))
-	for name, value := range settings {
-		values[name] = value
-	}
+	maps.Copy(values, settings)
 	return map[string]any{"profile_id": ProfileID, "settings": values, "settings_sha256": ConfigurationSHA256,
 		"enabled": false, "av_coverage_assurance": "standard_engine_best_effort"}
 }
 
 func FixtureArguments(overrides map[string]string) ([]string, error) {
 	values := make(map[string]string, len(settings))
-	for name, value := range settings {
-		values[name] = value
-	}
+	maps.Copy(values, settings)
 	for name, value := range overrides {
 		if _, ok := values[name]; !ok {
 			return nil, invalid

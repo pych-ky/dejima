@@ -224,9 +224,10 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 	versionCommand := exec.CommandContext(ctx, qemu, "--version")
 	versionCommand.Env = qemuruntime.Environment()
 	version, err := versionCommand.Output()
-	parts := strings.Fields(strings.SplitN(string(version), "\n", 2)[0])
+	versionLine, _, _ := strings.Cut(string(version), "\n")
+	parts := strings.Fields(versionLine)
 	var fs unix.Statfs_t
-	if err != nil || len(parts) < 4 || parts[3] != "11.1.2" || unix.Statfs(run, &fs) != nil || uint64(fs.Bavail)*uint64(fs.Bsize) < 6<<30 {
+	if err != nil || len(parts) < 4 || parts[3] != qemuruntime.Version || unix.Statfs(run, &fs) != nil || uint64(fs.Bavail)*uint64(fs.Bsize) < 6<<30 {
 		return invalid("UPDATE_PREPARATION_REJECTED")
 	}
 	create := exec.CommandContext(ctx, image, "create", "-f", "raw", "-o", "preallocation=full", filepath.Join(run, "work.raw"), "4294967296")
@@ -314,7 +315,7 @@ func PreparedConfig(runtime *hostvm.Runtime, path, manifestPath, requestPath str
 	}
 	qemu := argv[0]
 	version := strings.Fields(hostvm.Str(p, "qemu_version"))
-	if filepath.Base(qemu) != "qemu-system-aarch64" || !canonical(qemu) || hostvm.Str(p, "qemu_sha256") != m.SHA256[qemu] || len(version) < 4 || version[3] != "11.1.2" {
+	if filepath.Base(qemu) != "qemu-system-aarch64" || !canonical(qemu) || hostvm.Str(p, "qemu_sha256") != m.SHA256[qemu] || len(version) < 4 || version[3] != qemuruntime.Version {
 		return nil, invalid("UPDATE_QEMU_CHANGED")
 	}
 	if tools, err := pinnedTools(m); err != nil || qemu != tools.System().Path || hostvm.Str(p, "qemu_sha256") != tools.System().SHA256 {
@@ -330,16 +331,7 @@ func PreparedConfig(runtime *hostvm.Runtime, path, manifestPath, requestPath str
 	if err != nil || !bytes.Equal(actual, expected) {
 		return nil, invalid("UPDATE_IMAGE_BINDING_CHANGED")
 	}
-	proof, _, err := hostvm.Read(m.Proof, 4<<20)
-	hostVersion, hostErr := runtime.HostVersion()
-	platform, platformErr := runtime.NativePlatform()
-	if err != nil || hostErr != nil || platformErr != nil || hostvm.Str(proof, "kind") != "launchagent_death" ||
-		proof["passed"] != true || proof["guardian_result_verified"] != true || proof["cleanup_all_exited"] != true || proof["guardian_fixture_vm_sigkill_confirmed"] != true || proof["all_exited_without_child_signal"] != true || proof["normal_completion_disabled"] != true || proof["stop_events_observed"] != false || proof["temporary_service_absent"] != true || proof["emergency_owned_cleanup"] == true || !hostvm.Equal(proof["host"], hostVersion) || !hostvm.Equal(proof["native_platform"], platform) {
-		return nil, invalid("UPDATE_NATIVE_PROOF_INVALID")
-	}
-	nativeSHA, err := hostvm.HashFile(runtime.NativeBinary)
-	sourceSHA, sourceErr := hostvm.HashFile(filepath.Join(runtime.Root, "experiments/host/integrated_watchdog.m"))
-	if err != nil || sourceErr != nil || hostvm.Str(proof, "binary_sha256") != nativeSHA || hostvm.Str(proof, "native_source_sha256") != sourceSHA {
+	if runtime.ValidateLaunchProof(m.Proof) != nil {
 		return nil, invalid("UPDATE_NATIVE_PROOF_INVALID")
 	}
 	build := filepath.Dir(m.Build)

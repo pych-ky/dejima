@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -60,7 +61,7 @@ func configureStateConnection(c *sqlite3.SQLiteConn) error {
 
 type ingestRun struct {
 	extra     int64
-	written   int64
+	written   atomic.Int64
 	cancel    context.CancelFunc
 	stopCause context.CancelCauseFunc
 	closer    io.Closer
@@ -450,7 +451,7 @@ func writeJobAndAttempt(ctx context.Context, tx *sql.Tx, j Job) error {
 	if err := writeJob(ctx, tx, j); err != nil {
 		return err
 	}
-	_, err := tx.Exec("UPDATE attempts SET data=? WHERE id=?", encode(j), j.AttemptID)
+	_, err := tx.ExecContext(ctx, "UPDATE attempts SET data=? WHERE id=?", encode(j), j.AttemptID)
 	return err
 }
 

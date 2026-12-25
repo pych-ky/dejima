@@ -357,15 +357,20 @@ func (v *inspector) ooxml(entries []entry, parent string, metadata Metadata) err
 	if !officeTypes(types, parts, format) {
 		return fail("UNSUPPORTED_FORMAT")
 	}
+	usedDirs := make(map[string]bool)
+	for name := range parts {
+		for idx := strings.IndexByte(name, '/'); idx >= 0; {
+			usedDirs[name[:idx+1]] = true
+			next := strings.IndexByte(name[idx+1:], '/')
+			if next < 0 {
+				break
+			}
+			idx += 1 + next
+		}
+	}
 	for _, e := range entries {
-		if e.directory {
-			used := false
-			for name := range parts {
-				used = used || strings.HasPrefix(name, e.name)
-			}
-			if !used {
-				return fail("UNSUPPORTED_FORMAT")
-			}
+		if e.directory && !usedDirs[e.name] {
+			return fail("UNSUPPORTED_FORMAT")
 		}
 	}
 	root, ok := officeRelationships(parts["_rels/.rels"].xml, "")
@@ -474,7 +479,7 @@ func officeRelationships(n *officeNode, source string) (map[string]officeRelatio
 			c.attr("TargetMode") != "" && c.attr("TargetMode") != "Internal" {
 			return nil, false
 		}
-		for _, component := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
+		for component := range strings.SplitSeq(strings.TrimPrefix(target, "/"), "/") {
 			if component == "" || component == "." || component == ".." {
 				return nil, false
 			}

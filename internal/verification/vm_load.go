@@ -63,7 +63,7 @@ func vmLoadInputs(h *Harness) []Object {
 	path := filepath.Join(h.InputDirectory, "large.txt")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	Must(err)
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		_, err = file.Write(chunk)
 		Must(err)
 	}
@@ -72,7 +72,7 @@ func vmLoadInputs(h *Harness) []Object {
 	text := Object{"name": "large.txt", "kind": "txt", "sha256": FileDigest(path), "bytes": 64 << 20, "required_av_inputs": 1}
 	var archive bytes.Buffer
 	zipWriter := zip.NewWriter(&archive)
-	for i := 0; i < 9500; i++ {
+	for i := range 9500 {
 		header := &zip.FileHeader{Name: fmt.Sprintf("synthetic_%05d.txt", i), Method: zip.Store}
 		header.SetMode(0644)
 		target, err := zipWriter.CreateHeader(header)
@@ -86,7 +86,7 @@ func vmLoadInputs(h *Harness) []Object {
 	many := vmEntryInput("many.zip", "zip", zipInput)
 	many["required_av_inputs"] = 9501
 	var paragraphs strings.Builder
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		fmt.Fprintf(&paragraphs, "<w:p><w:r><w:t>Synthetic paragraph %d.</w:t></w:r></w:p>", i)
 	}
 	docx := vmRepack(Read(filepath.Join(h.InputDirectory, Str(office[0], "name"))), "word/document.xml", "<w:body>", "</w:body>", paragraphs.String())

@@ -50,7 +50,7 @@ func RetainedControlBytes(runtime int) (int64, error) {
 // retained accounts one directory read through fd as directory does: child directories must be private and are not read
 // here, skipped names are another pool's, and every other entry needs a rule.
 func (u *usageTotal) retained(fd int, label string, rules map[string]usageRule, skip, children map[string]bool) error {
-	dup, err := unix.Dup(fd)
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}

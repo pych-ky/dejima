@@ -128,10 +128,9 @@ func normalize(result *Result, paths []string, stdout, stderr *capture) {
 	if body != "" && !strings.HasSuffix(body, "\n") {
 		streamFailure, ambiguous = true, true
 	}
-	lines := strings.Split(body, "\n")
-	for lineIndex, line := range lines {
-		if line == "" && lineIndex == len(lines)-1 {
-			continue
+	for line := range strings.SplitSeq(strings.TrimSuffix(body, "\n"), "\n") {
+		if body == "" {
+			break
 		}
 		if len(line) > lineLimit || strings.ContainsAny(line, "\x00\r") {
 			streamFailure, ambiguous = true, true

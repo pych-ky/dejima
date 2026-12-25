@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -171,8 +172,8 @@ func runVMPrepareContract(h *Harness) {
 	h.Record["valid_directory_identity"] = Object{"uid": identity.Uid, "mode": identity.Mode & 07777, "inode": identity.Ino, "device": identity.Dev}
 	h.Record["existing_raw_sha256"] = rawSHA
 	h.Record["unproven"] = []string{"different-owner refusal", "allocation and prepared.json publication", "directory replacement during allocation", "actual QEMU/HVF or guest execution"}
-	for index := len(created) - 1; index >= 0; index-- {
-		Must(os.Remove(created[index]))
+	for _, c := range slices.Backward(created) {
+		Must(os.Remove(c))
 	}
 	h.Record["owned_fixture_paths_removed"] = true
 }

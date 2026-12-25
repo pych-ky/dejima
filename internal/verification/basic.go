@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,7 +113,7 @@ func runBasic(h *Harness) {
 	canonical := Object{"source_kind": "local", "root_id": "alias", "source": filepath.Base(source), "idempotency_key": "local-first", "expected_type": "txt", "expected_sha256": Digest(InputA)}
 	status, alias := h.Request("POST", "/v1/jobs", canonical, nil, nil)
 	stable := status == 200 && Str(alias, "job_id") == jobID
-	for i := 0; i < 24; i++ {
+	for range 24 {
 		code, alias = h.Submit("file", source, metadata, nil)
 		stable = stable && code == 0 && Str(alias, "job_id") == jobID && Bool(alias, "replayed")
 	}
@@ -154,9 +155,7 @@ func runBasic(h *Harness) {
 	status, pendingReplay, closed, _ := h.UnreadUpload(pendingMetadata, "chunked")
 	h.Check("concurrent_same_key_202", status == 202 && Str(pendingReplay, "job_id") == pendingID && Get(pendingReplay, "input_receipt") == nil && Get(pendingReplay, "body_consumed") == false && closed)
 	other := Object{}
-	for k, v := range pendingMetadata {
-		other[k] = v
-	}
+	maps.Copy(other, pendingMetadata)
 	other["idempotency_key"] = "busy-key"
 	status, busy, closed, duration := h.UnreadUpload(other, "length")
 	h.Check("concurrent_other_key_busy", status == 429 && ErrorCode(busy) == "RESOURCE_BUSY" && closed && duration < 1500*time.Millisecond)
@@ -252,7 +251,7 @@ func basicPagination(h *Harness) {
 		h.Check("metadata_"+field+"_boundary_reuses_unconsumed_key", status == 202 && Bool(accepted, "current_input_checked") && Str(accepted, "input_receipt", "sha256") == Digest(InputA))
 	}
 	created := map[string]bool{}
-	for i := 0; i < 105; i++ {
+	for i := range 105 {
 		status, receipt := h.Request("POST", "/v1/jobs", Object{"source_kind": "local", "root_id": "fixture", "source": "pages.txt", "idempotency_key": fmt.Sprint("page-", i)}, nil, nil)
 		if status != 202 {
 			panic(Failure{"pagination_input_creation"})

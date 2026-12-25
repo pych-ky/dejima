@@ -170,7 +170,7 @@ func (s *Store) AdoptRuntime(ctx context.Context, runtime *Runtime, id string) (
 	}
 	names, total := map[string]bool{}, int64(0)
 	for _, file := range manifest.Files {
-		name := strings.Split(file.Name, ".")[0]
+		name, _, _ := strings.Cut(file.Name, ".")
 		if !candidateName(file.Name) || names[name] || !digestPattern.MatchString(file.SHA256) || file.Bytes <= 0 || file.Bytes > candidateLimit {
 			return false, Invalid
 		}

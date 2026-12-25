@@ -86,7 +86,7 @@ func avHardInputs() (map[string][]byte, error) {
 	inputs["xml-entity-amplification.xml"] = bytes.Join([][]byte{prefix, []byte("<!DOCTYPE wordDocument [<!ENTITY a \""), bytes.Repeat([]byte{'A'}, 1000), []byte("\">]><wordDocument value=\""), bytes.Repeat([]byte("&a;"), 3000), []byte("\" />")}, nil)
 	var dictionary bytes.Buffer
 	dictionary.Write(start)
-	for i := 0; i < 1000000; i++ {
+	for i := range 1000000 {
 		fmt.Fprintf(&dictionary, "<a%025d/>", i)
 	}
 	dictionary.Write(end)

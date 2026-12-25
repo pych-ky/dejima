@@ -254,7 +254,7 @@ func preflight() (map[string]any, error) {
 func validateMounts(text string) error {
 	expected := map[string]string{"/": "overlay", "/.base": "ext4", "/.definitions": "ext4", "/.work": "ext4", "/job": "ext4", "/dev": "devtmpfs", "/proc": "proc", "/sys": "sysfs", "/dev/shm": "tmpfs"}
 	found := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 		sections := strings.Split(line, " - ")
 		if len(sections) != 2 {
 			return fmt.Errorf("invalid mount inventory")
@@ -388,12 +388,12 @@ func userNamespaceProbe() map[string]any {
 
 func statusFlags(status []byte) (bool, bool) {
 	capabilitiesZero, nnp := false, false
-	for _, line := range strings.Split(string(status), "\n") {
-		if strings.HasPrefix(line, "CapEff:") {
-			capabilitiesZero = strings.TrimSpace(strings.TrimPrefix(line, "CapEff:")) == "0000000000000000"
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if after, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			capabilitiesZero = strings.TrimSpace(after) == "0000000000000000"
 		}
-		if strings.HasPrefix(line, "NoNewPrivs:") {
-			nnp = strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1"
+		if after, ok := strings.CutPrefix(line, "NoNewPrivs:"); ok {
+			nnp = strings.TrimSpace(after) == "1"
 		}
 	}
 	return capabilitiesZero, nnp

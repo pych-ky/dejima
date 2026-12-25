@@ -212,7 +212,9 @@ func (b *Broker) Cancel(ctx context.Context, id string) (Job, error) {
 	}
 	for index, queued := range b.urlQueue {
 		if queued.job.JobID == id {
-			b.urlQueue = append(b.urlQueue[:index], b.urlQueue[index+1:]...)
+			copy(b.urlQueue[index:], b.urlQueue[index+1:])
+			b.urlQueue[len(b.urlQueue)-1] = urlIntake{}
+			b.urlQueue = b.urlQueue[:len(b.urlQueue)-1]
 			receipt, cancelErr := b.failIntakeLocked(id, queued.objectID, failure("CANCELLED", 409), false)
 			b.mu.Unlock()
 			if receipt.JobID == id {
