@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"slices"
 )
 
 type jpegComponent struct {
@@ -57,10 +58,8 @@ func validateJPEG(ctx context.Context, r io.ReaderAt, size int64) (int, int, err
 				if index > 3 || quant[index] {
 					return 0, 0, fail("UNSUPPORTED_FORMAT")
 				}
-				for _, value := range segment[i+1 : i+65] {
-					if value == 0 {
-						return 0, 0, fail("UNSUPPORTED_FORMAT")
-					}
+				if slices.Contains(segment[i+1:i+65], 0) {
+					return 0, 0, fail("UNSUPPORTED_FORMAT")
 				}
 				quant[index] = true
 			}
@@ -145,7 +144,7 @@ func validateJPEG(ctx context.Context, r io.ReaderAt, size int64) (int, int, err
 			var predictors [3]int
 			mcuW, mcuH := int64(components[0].h)*8, int64(components[0].v)*8
 			mcus := (width + mcuW - 1) / mcuW * ((height + mcuH - 1) / mcuH)
-			for mcu := int64(0); mcu < mcus; mcu++ {
+			for range mcus {
 				if err := ctx.Err(); err != nil {
 					return 0, 0, err
 				}

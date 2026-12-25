@@ -67,7 +67,7 @@ func h2Settings(h *Harness, name string, connect func() net.Conn) {
 	window := uint32(65535)
 	received := false
 	settingsAcknowledged, pingAcknowledged := false, false
-	for count := 0; count < 8; count++ {
+	for range 8 {
 		header := make([]byte, 9)
 		_, err = io.ReadFull(c, header)
 		Must(err)

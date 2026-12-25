@@ -277,17 +277,14 @@ func (b *Broker) acquireInput(runCtx context.Context, r Request, body io.Reader,
 			}
 			sha.Write(buffer[:n])
 			size += int64(n)
-			b.mu.Lock()
-			run.written = size
-			b.mu.Unlock()
+			run.written.Store(size)
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				fullyReceived = true
 				err = nil
 			} else {
-				var fixed acquire.Error
-				if errors.As(readErr, &fixed) {
+				if fixed, ok := errors.AsType[acquire.Error](readErr); ok {
 					err = failure(fixed.Error(), 400)
 				} else {
 					err = failure("DOWNLOAD_INCOMPLETE", 400)
@@ -330,8 +327,7 @@ func (b *Broker) acquireInput(runCtx context.Context, r Request, body io.Reader,
 	if err != nil {
 		receipt, failureErr := b.failIntake(j.JobID, objectID, err, consumed)
 		receipt.CurrentInputChecked = fullyReceived
-		var detail *Error
-		if errors.As(failureErr, &detail) {
+		if detail, ok := errors.AsType[*Error](failureErr); ok {
 			detail.Receipt = &receipt
 		}
 		return receipt, failureErr
@@ -419,12 +415,10 @@ func (b *Broker) failIntakeLocked(jobID, objectID string, cause error, consumed 
 	}
 	code := "WORKSPACE_IO_ERROR"
 	status := 503
-	var apiErr *Error
-	var downloadErr acquire.Error
-	if errors.As(cause, &apiErr) {
+	if apiErr, ok := errors.AsType[*Error](cause); ok {
 		code = apiErr.Code
 		status = apiErr.Status
-	} else if errors.As(cause, &downloadErr) {
+	} else if downloadErr, ok := errors.AsType[acquire.Error](cause); ok {
 		code = downloadErr.Error()
 		status = 400
 	}

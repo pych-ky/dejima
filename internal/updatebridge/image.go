@@ -19,6 +19,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var (
+	clockOutputPattern  = regexp.MustCompile(`^[0-9]+\n$`)
+	debugfsOwnerPattern = regexp.MustCompile(`User:\s+0\s+Group:\s+0\b`)
+	debugfsModePattern  = regexp.MustCompile(`Type:\s+regular\s+Mode:\s+0*444\b`)
+	debugfsLinksPattern = regexp.MustCompile(`Links:\s+1\b`)
+)
+
 // hashFile hashes the requested bytes from an open file.
 func hashFile(file *os.File, size int64) (string, error) {
 	h := sha256.New()
@@ -184,7 +191,7 @@ func imageProfileRevision(spec any, candidates []object, historical bool) (av.Pr
 		if !ok || !definitionName.MatchString(name) || !validDigest(row["sha256"]) || !integer(row["bytes"], 1, candidateLimit) {
 			return profile, binding, nil, errInvalid
 		}
-		stem := strings.SplitN(name, ".", 2)[0]
+		stem, _, _ := strings.Cut(name, ".")
 		if names[stem] {
 			return profile, binding, nil, errInvalid
 		}
@@ -289,7 +296,7 @@ func buildImage(out string, requested, manifest object, candidates []object) err
 		if e != nil {
 			return e
 		}
-		if !regexp.MustCompile(`^[0-9]+\n$`).Match(body) {
+		if !clockOutputPattern.Match(body) {
 			return errInvalid
 		}
 		now, e := strconv.ParseInt(strings.TrimSuffix(string(body), "\n"), 10, 64)
@@ -387,10 +394,9 @@ func buildImage(out string, requested, manifest object, candidates []object) err
 		if e != nil {
 			return e
 		}
-		for _, pattern := range []string{`User:\s+0\s+Group:\s+0\b`, `\bSize:\s+` + strconv.FormatInt(item.size, 10) + `\b`, `Type:\s+regular\s+Mode:\s+0*444\b`, `Links:\s+1\b`} {
-			if !regexp.MustCompile(pattern).Match(metadata) {
-				return errInvalid
-			}
+		if !debugfsOwnerPattern.Match(metadata) || !debugfsModePattern.Match(metadata) || !debugfsLinksPattern.Match(metadata) ||
+			!regexp.MustCompile(`\bSize:\s+`+strconv.FormatInt(item.size, 10)+`\b`).Match(metadata) {
+			return errInvalid
 		}
 		if _, err = tool([]string{toolPaths["debugfs"], "-R", "cat " + target, pending}, environment, item.size, item.sha, item.size); err != nil {
 			return err

@@ -34,10 +34,12 @@ var deniedNetworks = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),
 }
 
+var ipv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+
 // publicAddress checks whether an address is permitted for URL intake.
 func publicAddress(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.Zone() != "" || addr.Is6() && !netip.MustParsePrefix("2000::/3").Contains(addr) {
+	if !addr.IsGlobalUnicast() || addr.Zone() != "" || addr.Is6() && !ipv6GlobalUnicast.Contains(addr) {
 		return false
 	}
 	for _, prefix := range deniedNetworks {
@@ -54,7 +56,7 @@ func ValidateURL(raw string) error {
 		return Error("INVALID_URL")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || u.Port() != "" && u.Port() != "443" {
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.HasSuffix(u.Host, ":") || u.Port() != "" && u.Port() != "443" {
 		return Error("INVALID_URL")
 	}
 	host := u.Hostname()
@@ -64,10 +66,10 @@ func ValidateURL(raw string) error {
 		}
 		return nil
 	}
-	if len(host) > 253 || strings.HasSuffix(u.Host, ":") {
+	if len(host) > 253 {
 		return Error("INVALID_URL")
 	}
-	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+	for label := range strings.SplitSeq(strings.TrimSuffix(host, "."), ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return Error("INVALID_URL")
 		}
@@ -227,8 +229,7 @@ func validateResponse(response *http.Response) error {
 
 // normalizedError maps acquisition failures to the public download codes.
 func normalizedError(ctx context.Context, err error) error {
-	var fixed Error
-	if errors.As(err, &fixed) {
+	if fixed, ok := errors.AsType[Error](err); ok {
 		return fixed
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {

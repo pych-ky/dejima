@@ -22,8 +22,7 @@ func (b *Broker) scanDefinition() (*updatecontrol.ScanDefinition, error) {
 	}
 	definition, err := b.updates.store.ScanDefinition(now)
 	if err != nil {
-		var updateError updatecontrol.Error
-		if errors.As(err, &updateError) {
+		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
 			return nil, failure(string(updateError), 503)
 		}
 		return nil, storageError()
@@ -72,12 +71,10 @@ func currentDefinitionAvailable(err error) (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		var updateError updatecontrol.Error
-		if errors.As(err, &updateError) {
+		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
 			return false, failure(string(updateError), 503)
 		}
-		var denied *Error
-		if errors.As(err, &denied) {
+		if _, ok := errors.AsType[*Error](err); ok {
 			return false, err
 		}
 		return false, storageError()

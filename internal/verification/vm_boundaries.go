@@ -101,14 +101,6 @@ func vmRuntimeWindow(mode string) vmWindow {
 	panic(Failure{"unknown_runtime_fixture_window:" + mode})
 }
 
-// vmReplaceFirst replaces a fixture source marker that occurs exactly once.
-func vmReplaceFirst(body, marker, replacement string) string {
-	if strings.Count(body, marker) != 1 {
-		panic(Failure{"fixture_marker_not_unique:" + marker})
-	}
-	return strings.Replace(body, marker, replacement, 1)
-}
-
 // vmFixtureWorkspace prepares the isolated runtime workspace for the selected case.
 func vmFixtureWorkspace(h *Harness, mode, marker string) string {
 	base := h.Workspace
@@ -144,7 +136,7 @@ func vmFixtureWorkspace(h *Harness, mode, marker string) string {
 	window := vmRuntimeWindow(mode)
 	sourcePath := filepath.Join(target, "internal/hostvm", window.file)
 	body := string(Read(sourcePath))
-	body = vmReplaceFirst(body, window.marker, "\t"+window.insert+"\n"+window.marker)
+	body = ReplaceOnce(body, window.marker, "\t"+window.insert+"\n"+window.marker)
 	Write(sourcePath, []byte(body))
 	processPath := filepath.Join(target, "internal/hostvm/process.go")
 	Write(processPath, append(Read(processPath), []byte(vmCheckpointSource(mode, marker))...))
@@ -153,7 +145,7 @@ func vmFixtureWorkspace(h *Harness, mode, marker string) string {
 		source := string(Read(control))
 		find := "\tresult, e := ControlledCommand(ctx,"
 		insert := "\tproducer,e:=NativeIdentity(os.Getpid());if e!=nil{return nil,e};broker,e:=NativeIdentity(os.Getppid());if e!=nil{return nil,e};if _,e=WriteNew(" + string(Encoded(marker+".context")) + ",Object{\"producer_identity\":producer,\"broker_identity\":broker});e!=nil{return nil,e}\n"
-		source = vmReplaceFirst(source, find, insert+find)
+		source = ReplaceOnce(source, find, insert+find)
 		Write(control, []byte(source))
 		recovery := filepath.Join(target, "internal/hostvm/native_recovery.go")
 		source = string(Read(recovery))

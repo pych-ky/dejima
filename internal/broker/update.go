@@ -105,7 +105,7 @@ func (b *Broker) recoverUpdates() error {
 	if control.ActiveUpdateID != "" {
 		b.recoveryBlocked = true
 	}
-	return b.resolveUpdateWaitersLocked(control, now)
+	return b.resolveUpdateWaitersLocked(control)
 }
 
 // pendingUpdates totals bytes reserved by update attempts.
@@ -141,8 +141,7 @@ func (b *Broker) updateStateLocked(view *releaseView) (UpdateStatus, error) {
 		control = definition.Control
 	}
 	if err != nil {
-		var denied *Error
-		if errors.As(err, &denied) {
+		if _, ok := errors.AsType[*Error](err); ok {
 			return status, err
 		}
 		return status, failure(err.Error(), 503)

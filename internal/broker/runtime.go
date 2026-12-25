@@ -342,7 +342,9 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 		}
 	}
 	if report != nil && summary.ReportSHA256 != nil {
-		_, digest, e := decodeReport(filepath.Join(run.directory, "output", "report.json"), run.job, run.definitionBinding())
+		body, e := readPrivate(filepath.Join(run.directory, "output", "report.json"), reportLimit)
+		sum := sha256.Sum256(body)
+		digest := hex.EncodeToString(sum[:])
 		if e != nil || digest != *summary.ReportSHA256 || digest != reportDigest {
 			reason = "REPORT_VALIDATION_FAILED"
 			report = nil

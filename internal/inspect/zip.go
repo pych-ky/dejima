@@ -184,7 +184,7 @@ func (v *inspector) layout(r io.ReaderAt, size int64) ([]entry, error) {
 	}
 	entries := make([]entry, 0, count)
 	cursor := cdStart
-	for i := 0; i < count; i++ {
+	for range count {
 		if err := v.ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -422,17 +422,17 @@ func tree(entries []entry) string {
 			continue
 		}
 		parts := strings.Split(strings.TrimSuffix(e.name, "/"), "/")
-		key := ""
+		var key strings.Builder
 		for i, part := range parts {
-			key += "/" + norm.NFC.String(fold.String(norm.NFC.String(part)))
+			key.WriteString("/" + norm.NFC.String(fold.String(norm.NFC.String(part))))
 			last := i == len(parts)-1
-			old, exists := nodes[key]
+			old, exists := nodes[key.String()]
 			if !last {
 				if old.file {
 					return "ARCHIVE_PATH_TYPE_CONFLICT"
 				}
 				if !exists {
-					nodes[key] = node{}
+					nodes[key.String()] = node{}
 				}
 				continue
 			}
@@ -444,7 +444,7 @@ func tree(entries []entry) string {
 					return "ARCHIVE_NAME_COLLISION"
 				}
 			}
-			nodes[key] = node{file: !e.directory, explicit: true}
+			nodes[key.String()] = node{file: !e.directory, explicit: true}
 		}
 	}
 	return ""

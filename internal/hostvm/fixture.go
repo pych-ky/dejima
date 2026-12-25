@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -45,7 +44,7 @@ func fixtureRequest(out, fixture string, recover bool) (Object, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !Fields(req, "schema_version", "profile", "fixture", "job_id", "attempt_id", "expected_sha256", "byte_size") || Int(req, "schema_version") != 1 || Str(req, "profile") != fixtureProfile || Str(req, "fixture") != fixture || !regexp.MustCompile(`^job_[0-9a-f]{32}$`).MatchString(Str(req, "job_id")) || !regexp.MustCompile(`^attempt_[0-9a-f]{32}$`).MatchString(Str(req, "attempt_id")) || Str(req, "expected_sha256") != HashBytes(nil) || Int(req, "byte_size") != 0 {
+		if !Fields(req, "schema_version", "profile", "fixture", "job_id", "attempt_id", "expected_sha256", "byte_size") || Int(req, "schema_version") != 1 || Str(req, "profile") != fixtureProfile || Str(req, "fixture") != fixture || !jobIDPattern.MatchString(Str(req, "job_id")) || !attemptIDPattern.MatchString(Str(req, "attempt_id")) || Str(req, "expected_sha256") != HashBytes(nil) || Int(req, "byte_size") != 0 {
 			return nil, Error("FIXTURE_REQUEST_INVALID")
 		}
 		return req, nil

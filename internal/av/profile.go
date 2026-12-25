@@ -24,6 +24,8 @@ const scannerManifestSHA256 = "71299d33b7ceaa4c8d14056e1895b02849b11f0305398281f
 const scanner = "/usr/bin/clamscan"
 const loader = "/lib/ld-musl-aarch64.so.1"
 
+var lddLinePattern = regexp.MustCompile(`^\s*(?:[^\s/]+ => )?(/[^\s]+) \(0x[0-9a-f]+\)\s*$`)
+
 var invalid = errors.New("SCANNER_ERROR")
 var hashMismatch = errors.New("INPUT_HASH_MISMATCH")
 var objectID = regexp.MustCompile(`^object_[0-9]{6}$`)
@@ -62,8 +64,7 @@ func DefinitionDigest(definitions []Definition) string {
 		encoded.WriteByte(0)
 		encoded.WriteString(definition.SHA256)
 		encoded.WriteByte(0)
-		body, _ := json.Marshal(definition.ByteSize)
-		encoded.Write(body)
+		encoded.WriteString(strconv.FormatInt(definition.ByteSize, 10))
 		encoded.WriteByte('\n')
 	}
 	return hexDigest([]byte(encoded.String()))
@@ -327,9 +328,8 @@ func verifyRuntime(ctx context.Context, profile Profile, binding *Binding) error
 		return invalid
 	}
 	paths := map[string]bool{}
-	linePattern := regexp.MustCompile(`^\s*(?:[^\s/]+ => )?(/[^\s]+) \(0x[0-9a-f]+\)\s*$`)
-	for _, line := range strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n") {
-		match := linePattern.FindStringSubmatch(line)
+	for line := range strings.SplitSeq(strings.TrimSuffix(output.String(), "\n"), "\n") {
+		match := lddLinePattern.FindStringSubmatch(line)
 		if match == nil {
 			return invalid
 		}

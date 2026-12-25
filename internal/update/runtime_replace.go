@@ -400,7 +400,7 @@ func ReplaceRuntime(directory, candidate, expected string) (RuntimeReplacement, 
 				return empty, Invalid
 			}
 		}
-		t = runtimeTransition{RuntimeReplacement: RuntimeReplacement{Schema: 1, PreviousSHA: expected, CurrentSHA: next.digest, ControlSHA: sha256Text(control)}, Previous: previous, Current: body, Control: control}
+		t = runtimeTransition{Schema: 1, PreviousSHA: expected, CurrentSHA: next.digest, ControlSHA: sha256Text(control), Previous: previous, Current: body, Control: control}
 		if err := replacementWrite(dir, transitionName, encoded(t)); err != nil {
 			return empty, err
 		}

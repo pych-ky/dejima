@@ -430,7 +430,10 @@ func (u *usageTotal) external(out string, requested runtimeRequest) error {
 	return u.directory(native.Directory, &usageIdentity{owner.Device, owner.Inode}, rules, nil, nil)
 }
 
+var hex32Pattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 // usageTemporary checks the path naming constraints for an owned runtime temporary directory.
 func usageTemporary(path, prefix string) bool {
-	return filepath.Dir(path) == "/private/tmp" && regexp.MustCompile("^"+regexp.QuoteMeta(prefix)+"[0-9a-f]{32}$").MatchString(filepath.Base(path))
+	suffix, ok := strings.CutPrefix(filepath.Base(path), prefix)
+	return filepath.Dir(path) == "/private/tmp" && ok && hex32Pattern.MatchString(suffix)
 }

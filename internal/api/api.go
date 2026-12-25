@@ -264,8 +264,7 @@ func jsonRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 		err = DecodeObject(body, value)
 	}
 	if err != nil {
-		var limit *http.MaxBytesError
-		if errors.As(err, &limit) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeError(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE", nil)
 		} else {
 			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", nil)

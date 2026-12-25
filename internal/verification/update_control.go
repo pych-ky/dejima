@@ -4,6 +4,7 @@ package verification
 import (
 	"database/sql"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,9 +60,7 @@ func (s *controlSuite) invoke(name, operation string, extra Object) Object {
 // elapsed builds request options with simulated elapsed time.
 func elapsed(seconds int64, extra Object) Object {
 	value := Object{"clock": Object{"boot": fixtureBoot, "utc": fixtureUTC + seconds, "continuous_ns": (100 + seconds) * 1000000000}}
-	for key, item := range extra {
-		value[key] = item
-	}
+	maps.Copy(value, extra)
 	return value
 }
 
@@ -104,13 +103,11 @@ func finalReport(snapshot Object, parameters Object) Object {
 		}
 	}
 	state := Object{}
-	for key, value := range snapshot {
-		state[key] = value
-	}
+	maps.Copy(state, snapshot)
 	state["retry_after_utc"] = guest + wait
 	state["max_retry_after_utc"] = guest + wait
 	definitions := []any{}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		definitions = append(definitions, Object{"definition": fmt.Sprint("fixture_", i), "status": "not_requested_cooldown_or_invalid", "origin_confirmed": false, "artifact_verified": false})
 	}
 	return Object{"schema_version": 1, "update_id": "update_a", "base_generation": 0, "engine": "1.4.7", "adapter": "filegate-freshclam-1.4.7-v1", "final": true, "all_network_requests_finished": true, "control_complete": true, "control_snapshot": state, "reason_code": "UPDATE_COOLDOWN", "snapshot_sha256": Digest(Encoded(state)), "request_count": 1, "response_count": 1, "dat_save_attempts": 1, "dat_save_failures": 0, "response": Object{"http_status": status, "guest_utc": guest, "retry_after_kind": kind, "retry_after_raw": raw, "date_raw": date, "wait_seconds": wait}, "definitions": definitions, "all_required_origin_confirmations": false, "all_required_artifacts_verified": false, "fixture_only": true, "host_deadline_and_adoption_not_evaluated": true, "adapter_library_sha256": fixtureLibrary}
@@ -212,7 +209,7 @@ func runUpdateControl(h *Harness) {
 		payload["request_count"] = responses
 		payload["response_count"] = responses
 		defs := []any{}
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			defs = append(defs, Object{"definition": fmt.Sprint("fixture_", i), "status": 0, "http_status": 200, "origin_confirmed": true, "artifact_verified": true, "artifact": Object{"sha256": strings.Repeat("b", 64), "bytes": 1}})
 		}
 		payload["definitions"] = defs

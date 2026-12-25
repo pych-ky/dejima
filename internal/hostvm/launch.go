@@ -424,6 +424,7 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 		return fail(Error("NATIVE_IPC_UNAVAILABLE"))
 	}
 	pending := []byte{}
+	readBuffer := make([]byte, 65536)
 	nextHeartbeat := time.Time{}
 	cancelSent := false
 	heartbeatClosed := false
@@ -478,21 +479,12 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 				}
 			}
 			nextHeartbeat = time.Now().Add(500 * time.Millisecond)
-			if watchdog == nil {
-				if first := firstEvent(disk, "WATCHDOG_STARTED"); first != nil {
-					watchdog, e = ProcessIdentity(first, "watchdog")
-					if e != nil {
-						return fail(e)
-					}
-				}
-			}
 			r.sampleResources(report, watchdog)
 		}
 		_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		buffer := make([]byte, 65536)
-		n, er := client.Read(buffer)
+		n, er := client.Read(readBuffer)
 		if n > 0 {
-			pending = append(pending, buffer[:n]...)
+			pending = append(pending, readBuffer[:n]...)
 			if len(pending) > 131072 {
 				return fail(Error("NATIVE_RECEIVE_LIMIT"))
 			}

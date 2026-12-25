@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"filegate.local/filegate/internal/hostvm"
+	"filegate.local/filegate/internal/qemuruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -126,7 +128,8 @@ func (c *qmpClient) execute(literal string) (any, error) {
 // qmpGreeting accepts only the pinned QEMU 11.1.2 greeting.
 func qmpGreeting(value object) error {
 	version := hostvm.Map(hostvm.Map(hostvm.Map(value, "QMP"), "version"), "qemu")
-	if len(value) != 1 || hostvm.Int(version, "major") != 11 || hostvm.Int(version, "minor") != 1 || hostvm.Int(version, "micro") != 2 {
+	got := fmt.Sprintf("%d.%d.%d", hostvm.Int(version, "major"), hostvm.Int(version, "minor"), hostvm.Int(version, "micro"))
+	if len(value) != 1 || got != qemuruntime.Version {
 		return errors.New("QMP_GREETING_INVALID")
 	}
 	return nil

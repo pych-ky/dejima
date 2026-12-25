@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -195,12 +196,7 @@ func oneOf(v any, values ...string) bool {
 	if !ok {
 		return false
 	}
-	for _, item := range values {
-		if s == item {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, s)
 }
 
 // same compares values through their JSON encodings.

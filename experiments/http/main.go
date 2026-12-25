@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -101,7 +102,7 @@ func (g *headerGuard) Read(p []byte) (int, error) {
 	if err := inspectHeader(raw.Bytes()); err != nil {
 		return 0, err
 	}
-	first := strings.SplitN(raw.String(), "\r\n", 2)[0]
+	first, _, _ := strings.Cut(raw.String(), "\r\n")
 	parts := strings.Split(first, " ")
 	code, err := strconv.Atoi(parts[1])
 	if err != nil {
@@ -338,8 +339,8 @@ func main() {
 		}
 		t := transport(clientTLS, true)
 		o := fetch(&http.Client{Transport: t, Timeout: 5 * time.Second}, url, true)
-		r := makeResult(f.id, f.expected, path, o, <-identity)
 		closeServer()
+		r := makeResult(f.id, f.expected, path, o, <-identity)
 		t.CloseIdleConnections()
 		results = append(results, r)
 	}
@@ -350,10 +351,10 @@ func main() {
 	}
 	t := transport(clientTLS, false)
 	o := fetch(&http.Client{Transport: t, Timeout: 5 * time.Second}, url, false)
+	closeServer()
 	r := makeResult("baseline_te_cl_normalized", "RECEIVED_COMPLETE", "inputs/te_and_cl.http", o, <-identity)
 	r.Passed = r.Passed && r.ContentLengthHeader == "" && r.ContentLength == -1 && len(r.TransferEncoding) == 1
 	results = append(results, r)
-	closeServer()
 	t.CloseIdleConnections()
 	for _, mode := range []string{"normal", "reset", "short_length"} {
 		h2identity := make(chan bool, 1)
@@ -384,10 +385,15 @@ func main() {
 		path := filepath.Join("inputs", "http2_"+mode+".json")
 		input, _ := json.MarshalIndent(map[string]any{"server": "Go net/http TLS HTTP/2", "mode": mode, "body": "abc", "flush": true, "reset_after_flush": mode == "reset", "declared_content_length": map[string]int{"normal": -1, "reset": -1, "short_length": 8}[mode]}, "", "  ")
 		mustWrite(filepath.Join(*out, path), append(input, '\n'))
-		r := makeResult("http2_"+mode, expected, path, o, <-h2identity)
+		s.Close()
+		seenIdentity := false
+		select {
+		case seenIdentity = <-h2identity:
+		default:
+		}
+		r := makeResult("http2_"+mode, expected, path, o, seenIdentity)
 		r.Passed = r.Passed && r.Protocol == "HTTP/2.0"
 		results = append(results, r)
-		s.Close()
 	}
 	passed := true
 	for _, r := range results {
@@ -413,11 +419,16 @@ func main() {
 		}
 		mustWrite(filepath.Join(*out, source), content)
 	}
+	gorootRaw, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		log.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootRaw))
 	report := map[string]any{
 		"schema_version": 1, "scope": "stage0 HTTP framing feasibility only; no product ingress enabled", "executed_at_utc": time.Now().UTC().Format(time.RFC3339Nano),
 		"go": runtime.Version(), "goos": runtime.GOOS, "goarch": runtime.GOARCH, "executable_sha256": shaFile(executable),
 		"build_settings": buildSettings,
-		"source_sha256":  map[string]string{"main.go": shaFile("main.go"), "go.mod": shaFile("go.mod"), "net/http/transfer.go": shaFile(filepath.Join(runtime.GOROOT(), "src/net/http/transfer.go")), "net/http/transport.go": shaFile(filepath.Join(runtime.GOROOT(), "src/net/http/transport.go")), "net/http/http2.go": shaFile(filepath.Join(runtime.GOROOT(), "src/net/http/http2.go")), "net/http/internal/http2/transport.go": shaFile(filepath.Join(runtime.GOROOT(), "src/net/http/internal/http2/transport.go"))},
+		"source_sha256":  map[string]string{"main.go": shaFile("main.go"), "go.mod": shaFile("go.mod"), "net/http/transfer.go": shaFile(filepath.Join(goroot, "src/net/http/transfer.go")), "net/http/transport.go": shaFile(filepath.Join(goroot, "src/net/http/transport.go")), "net/http/http2.go": shaFile(filepath.Join(goroot, "src/net/http/http2.go")), "net/http/internal/http2/transport.go": shaFile(filepath.Join(goroot, "src/net/http/internal/http2/transport.go"))},
 		"parameters":     map[string]any{"max_header_bytes": maxHeaderBytes, "max_input_bytes": maxInputBytes, "fixture_request_timeout_seconds": 5, "tls_verification": "ephemeral fixture certificate trusted explicitly; verification enabled", "listeners": "127.0.0.1 ephemeral ports", "external_requests": 0},
 		"all_passed":     passed, "results": results,
 		"not_demonstrated": []string{"production 30s idle/120s total deadlines", "SSRF/DNS/redirect policies", "250 MiB actual-body boundary", "expected_type identification inside VM", "initial URL expected_sha256", "upload replay/body drain and reservation (stage1)"},

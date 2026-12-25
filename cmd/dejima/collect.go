@@ -28,7 +28,7 @@ func (t trial) collect(binary, data string, deliver bool) error {
 		return err
 	}
 	probeErr := t.dailyCheck(time.Now())
-	pending, err := t.entries(true)
+	pending, err := t.entries(true, 0)
 	if err != nil {
 		return err
 	}

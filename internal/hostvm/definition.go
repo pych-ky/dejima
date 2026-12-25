@@ -17,6 +17,8 @@ import (
 
 var updatePattern = regexp.MustCompile(`^update_[0-9a-f]{32}$`)
 var definitionPattern = regexp.MustCompile(`^(?:main|daily|bytecode)\.(?:cvd|cld)$`)
+var jobIDPattern = regexp.MustCompile(`^job_[0-9a-f]{32}$`)
+var attemptIDPattern = regexp.MustCompile(`^attempt_[0-9a-f]{32}$`)
 
 // ValidateDefinition checks the definition record and its referenced assets.
 func ValidateDefinition(m Object, dataDirectory string, allowHistorical bool) error {
@@ -75,7 +77,7 @@ func ValidateDefinition(m Object, dataDirectory string, allowHistorical bool) er
 			return Error("PRODUCT_DEFINITION_SET_INVALID")
 		}
 		name := Str(v, "name")
-		base := strings.Split(name, ".")[0]
+		base, _, _ := strings.Cut(name, ".")
 		if name <= previous || seen[base] {
 			return Error("PRODUCT_DEFINITION_SET_INVALID")
 		}
@@ -180,7 +182,7 @@ func ReadScanRequest(path string, cleanup bool) (Object, error) {
 	copy := Clone(m)
 	copy["schema_version"] = 2
 	copy["policy_digest"] = "filegate-product-scan-v4"
-	if !Fields(copy, "schema_version", "job_id", "attempt_id", "policy_digest", "input_path", "expected_sha256", "byte_size", "metadata") || !regexp.MustCompile(`^job_[0-9a-f]{32}$`).MatchString(Str(copy, "job_id")) || !regexp.MustCompile(`^attempt_[0-9a-f]{32}$`).MatchString(Str(copy, "attempt_id")) || !digestPattern.MatchString(Str(copy, "expected_sha256")) || Int(copy, "byte_size") < 0 || Int(copy, "byte_size") > vmbridge.InputLimit || !filepath.IsAbs(Str(copy, "input_path")) {
+	if !Fields(copy, "schema_version", "job_id", "attempt_id", "policy_digest", "input_path", "expected_sha256", "byte_size", "metadata") || !jobIDPattern.MatchString(Str(copy, "job_id")) || !attemptIDPattern.MatchString(Str(copy, "attempt_id")) || !digestPattern.MatchString(Str(copy, "expected_sha256")) || Int(copy, "byte_size") < 0 || Int(copy, "byte_size") > vmbridge.InputLimit || !filepath.IsAbs(Str(copy, "input_path")) {
 		return nil, Error("PRODUCT_REQUEST_INVALID")
 	}
 	metadata := Map(copy, "metadata")

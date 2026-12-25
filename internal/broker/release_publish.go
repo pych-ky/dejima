@@ -212,7 +212,7 @@ func (b *Broker) pendingReleaseOn(q queryer, device string) (int64, error) {
 	if err != nil {
 		return 0, storageError()
 	}
-	return pending - min(max(run.written-written, 0), max(reserved-written, 0)), nil
+	return pending - min(max(run.written.Load()-written, 0), max(reserved-written, 0)), nil
 }
 
 // startReleaseLocked starts writing the output for a prepared release.
@@ -473,8 +473,6 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 			}
 		}
 	}()
-	// Stop and join the copy monitor before returning.
-	defer func() { close(monitorStop); <-monitorDone }()
 	h := sha256.New()
 	buf := make([]byte, 128<<10)
 	var written int64
@@ -497,9 +495,7 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 			}
 			h.Write(buf[:n])
 			// Progress stays in RAM during the copy, so the capacity checks see it without a database write per read.
-			b.mu.Lock()
-			run.written = written
-			b.mu.Unlock()
+			run.written.Store(written)
 		}
 		if readErr == io.EOF {
 			break
@@ -509,6 +505,9 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 			break
 		}
 	}
+	// Join the copy monitor first so that it cannot close the output during synchronization.
+	close(monitorStop)
+	<-monitorDone
 	b.mu.Lock()
 	if monitorErr != nil {
 		cause = monitorErr
@@ -541,10 +540,6 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 		}
 		return
 	}
-	if monitorErr != nil {
-		cause = monitorErr
-		return
-	}
 	if err = b.releaseCapacityLocked(root, 0); err != nil {
 		cause = err
 		return
@@ -564,8 +559,7 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 
 // errorCodeForRelease maps an operation failure to its release reason code.
 func errorCodeForRelease(err error) string {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e.Code
 	}
 	return "RECOVERY_REQUIRED"

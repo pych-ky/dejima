@@ -135,8 +135,7 @@ func command(arguments []string, input []byte, limit int, environment []string) 
 	if ctx.Err() != nil || budget.failed {
 		return nil, nil, code, invalid
 	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
+	if _, ok := errors.AsType[*exec.ExitError](err); ok {
 		err = nil
 	}
 	return stdout.buffer.Bytes(), stderr.buffer.Bytes(), code, err

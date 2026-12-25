@@ -105,13 +105,13 @@ func Forward(request, expected string) error {
 
 // relayNetwork relays traffic until the connection is closed.
 func relayNetwork(fd int, closed func() bool) error {
-	toRemote, toGuest := []byte{}, []byte{}
+	toRemote, toGuest := make([]byte, 0, 65536), make([]byte, 0, 65536)
+	chunk := make([]byte, 65536)
 	guestOpen, remoteOpen, shut := true, true, false
 	until := time.Now().Add(600 * time.Second)
 	// Read available bytes into the forwarding buffer.
 	read := func(descriptor int, buffer *[]byte, open *bool) error {
-		chunk := make([]byte, 65536-len(*buffer))
-		n, err := unix.Read(descriptor, chunk)
+		n, err := unix.Read(descriptor, chunk[:65536-len(*buffer)])
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 			return nil
 		}
@@ -134,7 +134,8 @@ func relayNetwork(fd int, closed func() bool) error {
 		if err != nil {
 			return err
 		}
-		*buffer = (*buffer)[n:]
+		remaining := copy((*buffer)[:cap(*buffer)], (*buffer)[n:])
+		*buffer = (*buffer)[:remaining]
 		return nil
 	}
 	for time.Now().Before(until) {

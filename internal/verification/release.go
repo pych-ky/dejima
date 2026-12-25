@@ -136,7 +136,7 @@ func runRelease(h *Harness) {
 	code, listed := h.CLI("destinations")
 	observe("cli_destinations", code, listed)
 	h.Check("cli_destinations_match", code == 0 && Equal(listed, destinations))
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		status, value := h.Request("POST", "/v1/release-destinations/fixture/disable", Object{}, nil, nil)
 		observe(fmt.Sprint("disable_", i), status, value)
 		h.Check(fmt.Sprint("disable_monotonic_", i), status == 200 && Equal(value["destination"], Object{"destination_id": "fixture", "enabled": false}))

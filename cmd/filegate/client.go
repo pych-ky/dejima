@@ -133,7 +133,7 @@ func call(ctx context.Context, c *http.Client, method, path string, value any) (
 func receive(c *http.Client, req *http.Request) (json.RawMessage, int, error) {
 	response, err := c.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New("SERVICE_UNAVAILABLE")
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, broker.MaxClientResponseBytes+1))

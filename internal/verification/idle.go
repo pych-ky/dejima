@@ -28,7 +28,7 @@ func cpuSeconds(text string) float64 {
 		text = text[index+1:]
 	}
 	total := float64(0)
-	for _, part := range strings.Split(text, ":") {
+	for part := range strings.SplitSeq(text, ":") {
 		value, err := strconv.ParseFloat(part, 64)
 		Must(err)
 		total = total*60 + value
@@ -45,7 +45,7 @@ func ownedUsage(h *Harness, owners []int) map[int]Object {
 	result := Execute(h.Root, []string{"/bin/ps", "-o", "pid=,rss=,time=", "-p", strings.Join(pids, ",")}, nil, 10*time.Second)
 	h.Check("owned_process_measurement_available", result.ExitCode == 0)
 	rows := map[int]Object{}
-	for _, line := range strings.Split(strings.TrimSpace(string(result.Stdout)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(result.Stdout)), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 3 {
 			panic(Failure{"owned_process_measurement_invalid"})

@@ -122,7 +122,7 @@ func vmHandshakeCase(h *Harness, index int, kind string, contract Object) Object
 			return n == 0 && ok && deadline.Timeout()
 		}
 		heldNoInput = noInput()
-		for count := 0; count < 3; count++ {
+		for range 3 {
 			send(workspace)
 			if Str(readRelay(), "event") == "workspace" {
 				heldRelays++

@@ -34,11 +34,11 @@ func Run(ctx context.Context, args []string) (int, error) {
 	}
 	if reuse {
 		report, err := Reuse(*repo, *out, *receipt, *proof)
-		if report != nil {
-			emit(object{"passed": report["passed"], "reuse": filepath.Join(*out, "reuse.json")})
-		}
 		if err != nil {
 			return 1, err
+		}
+		if report != nil {
+			emit(object{"passed": report["passed"], "reuse": filepath.Join(*out, "reuse.json")})
 		}
 		return 0, nil
 	}

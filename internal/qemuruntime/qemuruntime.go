@@ -72,9 +72,7 @@ func (m Manifest) Files() map[string]string {
 	for _, file := range m.Executables {
 		files[file.Path] = file.SHA256
 	}
-	for path, digest := range m.Libraries {
-		files[path] = digest
-	}
+	maps.Copy(files, m.Libraries)
 	return files
 }
 
@@ -503,7 +501,7 @@ func readMachO(r io.Reader, size int64, want macho.Type) (string, []load, error)
 		return "", nil, errors.New("QEMU_RUNTIME_FILE_CHANGED")
 	}
 	loads := []load{}
-	for i := uint32(0); i < ncmds; i++ {
+	for range ncmds {
 		if len(cmds) < 8 || le.Uint32(cmds[4:8]) < 8 || le.Uint32(cmds[4:8]) > uint32(len(cmds)) {
 			return "", nil, unsupported
 		}

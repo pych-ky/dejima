@@ -149,7 +149,7 @@ func Freshclam(library, work, output, mode string, input io.Reader, channel io.W
 		initial := map[string]any{"schema_version": 1, "engine": control.Engine, "adapter": control.Adapter,
 			"uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "retry_after_utc": 0, "max_retry_after_utc": 0, "last_ray": ""}
 		urls := []string{}
-		for n := 0; n < 3; n++ {
+		for n := range 3 {
 			urls = append(urls, "http://"+listener.Addr().String()+"/probe"+strconv.Itoa(n)+".ndb")
 		}
 		request := map[string]any{"schema_version": 1, "update_id": "update_fixture_" + strconv.Itoa(index), "base_generation": index,

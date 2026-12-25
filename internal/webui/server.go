@@ -186,8 +186,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		job, err := s.deleteOriginal(r.Context(), strings.Split(r.URL.Path, "/")[3])
 		if err != nil {
-			var denied *broker.Error
-			if errors.As(err, &denied) {
+			if denied, ok := errors.AsType[*broker.Error](err); ok {
 				writeError(w, denied.Status, denied.Code)
 			} else {
 				writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR")
@@ -231,8 +230,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		forward.URL.Path = "/v1/uploads"
 		forward.Header.Set(api.MetadataHeader, metadata[0])
-	} else if strings.HasSuffix(r.URL.Path, "/attempts") {
-		forward.URL.Path = strings.TrimSuffix(r.URL.Path, "/attempts") + "/rescan"
+	} else if before, ok := strings.CutSuffix(r.URL.Path, "/attempts"); ok {
+		forward.URL.Path = before + "/rescan"
 	}
 	s.backend.ServeHTTP(w, forward)
 }

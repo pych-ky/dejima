@@ -287,8 +287,7 @@ func (b *Broker) authorizedReleaseBinding(ctx context.Context, j Job, admit func
 	}
 	if err != nil {
 		// Only admit returns an *Error here; its quota refusal or check failure keeps its own code.
-		var refused *Error
-		if errors.As(err, &refused) {
+		if _, ok := errors.AsType[*Error](err); ok {
 			return releaseBinding{}, err
 		}
 		return releaseBinding{}, invalid

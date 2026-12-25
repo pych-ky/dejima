@@ -30,7 +30,7 @@ func Unknown(request *Request) map[string]any {
 func discardOutput() (func() error, error) {
 	saved := [2]int{-1, -1}
 	for n, fd := range []int{1, 2} {
-		copy, err := unix.Dup(fd)
+		copy, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 		if err != nil {
 			for _, prior := range saved {
 				if prior >= 0 {
@@ -39,7 +39,6 @@ func discardOutput() (func() error, error) {
 			}
 			return nil, invalid
 		}
-		unix.CloseOnExec(copy)
 		saved[n] = copy
 	}
 	null, err := unix.Open("/dev/null", unix.O_WRONLY|unix.O_CLOEXEC, 0)

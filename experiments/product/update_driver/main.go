@@ -147,8 +147,7 @@ func run() error {
 		return errors.New("unknown fixture operation")
 	}
 	if err != nil {
-		var domain updatecontrol.Error
-		if !errors.As(err, &domain) {
+		if _, ok := errors.AsType[updatecontrol.Error](err); !ok {
 			return err
 		}
 		output["reason"] = err.Error()

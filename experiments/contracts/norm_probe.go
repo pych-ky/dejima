@@ -61,7 +61,7 @@ func main() {
 		}
 	}
 	report := map[string]any{"schema": 1, "scope": "path comparison primitive, not ZIP validation", "go": runtime.Version(), "unicode": norm.Version,
-		"module": "golang.org/x/text@v0.43.0", "source_sha256": sources, "results": results, "all_passed": passed, "product_enabled": false}
+		"module": "golang.org/x/text@v0.45.0", "source_sha256": sources, "results": results, "all_passed": passed, "product_enabled": false}
 	data, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		panic(err)

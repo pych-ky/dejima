@@ -213,8 +213,7 @@ func (b *Broker) scanLoop() {
 
 // errorReason extracts the stable reason code for a broker failure.
 func errorReason(err error) string {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e.Code
 	}
 	return "SCANNER_ERROR"

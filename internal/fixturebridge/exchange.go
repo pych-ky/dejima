@@ -77,6 +77,13 @@ func saveBounded(path string, value object, limit int) error {
 	if err != nil {
 		return err
 	}
+	renamed := false
+	// Remove the pending file on failure so that it cannot block the next save.
+	defer func() {
+		if !renamed {
+			_ = os.Remove(pending)
+		}
+	}()
 	n, err := f.Write(body)
 	if err == nil && n != len(body) {
 		err = io.ErrShortWrite
@@ -91,6 +98,7 @@ func saveBounded(path string, value object, limit int) error {
 	if err = os.Rename(pending, path); err != nil {
 		return err
 	}
+	renamed = true
 	return hostvm.SyncDirectory(filepath.Dir(path))
 }
 

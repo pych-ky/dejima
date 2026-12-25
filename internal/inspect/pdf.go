@@ -247,7 +247,8 @@ func (p *pdfReview) countBookmarks(ctx context.Context, parent types.IndirectRef
 // Structural validation alone does not decode page content. Read it without rendering or executing it.
 func (v *inspector) checkPDFStreams(doc *model.Context) error {
 	var total int64
-	for _, e := range doc.Table {
+	for _, nr := range slices.Sorted(maps.Keys(doc.Table)) {
+		e := doc.Table[nr]
 		if err := v.ctx.Err(); err != nil {
 			return err
 		}

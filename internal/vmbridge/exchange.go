@@ -197,7 +197,7 @@ func (x *exchange) transfer(source *os.File, before unix.Stat_t, header []byte, 
 	}
 	lastProgress := int64(0)
 	until = time.Now().Add(300 * time.Second)
-	for i := 0; i < 1024; i++ {
+	for range 1024 {
 		if !time.Now().Before(until) {
 			return errInvalid
 		}

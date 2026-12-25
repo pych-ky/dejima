@@ -24,7 +24,7 @@ func (r *Runtime) scopedFile(base, name string) (string, error) {
 	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return "", Error("BUILD_SOURCE_SCOPE_INVALID")
 	}
-	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+	for part := range strings.SplitSeq(rel, string(os.PathSeparator)) {
 		if strings.HasPrefix(part, ".env") || part == "secrets" || part == "credentials" || part == "client.json" || part == ".git" {
 			return "", Error("BUILD_SOURCE_SCOPE_INVALID")
 		}
@@ -247,17 +247,18 @@ func (r *Runtime) prepare(ctx context.Context, run, request, fixture string) (Ob
 	if e != nil {
 		return nil, e
 	}
-	qline := strings.Split(string(version), "\n")[0]
+	qline, _, _ := strings.Cut(string(version), "\n")
 	parts := strings.Fields(qline)
-	if len(parts) < 4 || parts[3] != "11.1.2" {
+	if len(parts) < 4 || parts[3] != qemuruntime.Version {
 		return nil, Error("QEMU_VERSION_PIN_INVALID")
 	}
 	ib, e := boundedCommand(ctx, []string{image, "--version"}, 15*time.Second, 65536)
 	if e != nil {
 		return nil, e
 	}
-	parts = strings.Fields(strings.Split(string(ib), "\n")[0])
-	if len(parts) < 3 || parts[2] != "11.1.2" {
+	firstImageLine, _, _ := strings.Cut(string(ib), "\n")
+	parts = strings.Fields(firstImageLine)
+	if len(parts) < 3 || parts[2] != qemuruntime.Version {
 		return nil, Error("QEMU_IMAGE_VERSION_PIN_INVALID")
 	}
 	var fs unix.Statfs_t
@@ -385,7 +386,7 @@ func (r *Runtime) preparedConfig(path, proofPath, fixture, requestPath string) (
 		return nil, nil, Error("QEMU_EXECUTABLE_CHANGED")
 	}
 	version := strings.Fields(Str(prepared, "qemu_version"))
-	if len(version) < 4 || version[3] != "11.1.2" {
+	if len(version) < 4 || version[3] != qemuruntime.Version {
 		return nil, nil, Error("QEMU_VERSION_PIN_INVALID")
 	}
 	raw, e := Owned(filepath.Join(run, "work.raw"), unix.S_IFREG, 0600)

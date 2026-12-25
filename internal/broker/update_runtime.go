@@ -49,12 +49,10 @@ func (b *Broker) startUpdateLocked(now updatecontrol.Clock) (string, error) {
 	id := newID("update")
 	_, attempt, err := u.store.BeginRuntime(u.runtime, filepath.Join(root, id), id, now, b.updateStartAdmission)
 	if err != nil {
-		var updateError updatecontrol.Error
-		if errors.As(err, &updateError) {
+		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
 			return "", failure(string(updateError), 503)
 		}
-		var brokerError *Error
-		if errors.As(err, &brokerError) {
+		if _, ok := errors.AsType[*Error](err); ok {
 			return "", err
 		}
 		return "", storageError()
@@ -145,7 +143,7 @@ func (b *Broker) executeUpdate(ctx context.Context, run *updateRun) {
 	if executionErr != nil && control.Reason == "" {
 		control.Reason = updateFailureReason(executionErr)
 	}
-	if b.resolveUpdateWaitersLocked(control, now) != nil {
+	if b.resolveUpdateWaitersLocked(control) != nil {
 		b.recoveryBlocked = true
 	}
 	b.wakeScan()
@@ -171,12 +169,10 @@ func (b *Broker) stopUpdateRun() error {
 
 // updateFailureReason maps update errors to stable broker reason codes.
 func updateFailureReason(err error) string {
-	var updateErr updatecontrol.Error
-	if errors.As(err, &updateErr) {
+	if updateErr, ok := errors.AsType[updatecontrol.Error](err); ok {
 		return string(updateErr)
 	}
-	var apiErr *Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*Error](err); ok {
 		return apiErr.Code
 	}
 	return "WORKSPACE_IO_ERROR"

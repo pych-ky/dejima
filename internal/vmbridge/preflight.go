@@ -28,7 +28,7 @@ func mounts(value any) bool {
 	}
 	expected := map[string]string{"/": "overlay", "/.base": "ext4", "/.definitions": "ext4", "/.work": "ext4", "/job": "ext4", "/dev": "devtmpfs", "/proc": "proc", "/sys": "sysfs", "/dev/shm": "tmpfs"}
 	found := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(text, "\n"), "\n") {
 		parts := strings.SplitN(line, " - ", 2)
 		if len(parts) != 2 {
 			return false

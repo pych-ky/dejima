@@ -179,7 +179,7 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 			e.Detail = "QUEUE_FULL"
 		case unix.Fstatfs(int(dir.Fd()), &stats) != nil:
 			e.Detail = "RESOURCE_MONITOR_FAILED"
-		case int64(stats.Bavail)*int64(stats.Bsize) < e.Size+broker.SafetyMargin:
+		case uint64(stats.Bavail)*uint64(stats.Bsize) < uint64(e.Size+broker.SafetyMargin):
 			e.Detail = "QUOTA_EXCEEDED"
 		}
 	}
@@ -249,7 +249,8 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 }
 
 // entries lets the collector release the database before any service calls.
-func (t trial) entries(pending bool) ([]entry, error) {
+// verifySince restricts output file checks to entries created at or after the timestamp (0 verifies all).
+func (t trial) entries(pending bool, verifySince int64) ([]entry, error) {
 	query := `SELECT id,ext,bytes,digest,created,job,state,detail,finished,suite IS NOT NULL,coalesce(suite=1,0),observations.data,
  coalesce(status,''),coalesce(output,''),coalesce(stamp,'')
  FROM downloads LEFT JOIN probes USING(id) LEFT JOIN observations USING(id) LEFT JOIN deliveries USING(id)`
@@ -283,6 +284,9 @@ func (t trial) entries(pending bool) ([]entry, error) {
 	for i := range results {
 		e := &results[i]
 		if e.Output == "" {
+			continue
+		}
+		if verifySince > 0 && e.Created < verifySince {
 			continue
 		}
 		var stamp string

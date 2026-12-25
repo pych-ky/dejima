@@ -1,6 +1,8 @@
 // Package av runs the fixed scanner profile inside the isolated inspection VM.
 package av
 
+import "slices"
+
 const (
 	ProfileID           = "filegate-standard-av-1.4.7-limited-v3"
 	ProfilePath         = "/av/product-profile.json"
@@ -98,10 +100,8 @@ func NotStarted(reason string) Result {
 }
 
 func (r *Result) reason(code string) {
-	for _, old := range r.ReasonCodes {
-		if code == old {
-			return
-		}
+	if slices.Contains(r.ReasonCodes, code) {
+		return
 	}
 	r.ReasonCodes = append(r.ReasonCodes, code)
 }

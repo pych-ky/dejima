@@ -328,8 +328,7 @@ func refusal(err error) bool {
 
 // unwrapRefusal returns the underlying admission error from a retention refusal.
 func unwrapRefusal(err error) error {
-	var r retentionRefusal
-	if errors.As(err, &r) {
+	if r, ok := errors.AsType[retentionRefusal](err); ok {
 		return r.err
 	}
 	return err
@@ -656,14 +655,14 @@ func retentionEntryMatches(info unix.Stat_t, expected retentionIdentity) bool {
 
 // retentionOpenParent opens the verified parent directory for a retained entry.
 func retentionOpenParent(root int, relative string) (int, error) {
-	fd, err := unix.Dup(root)
+	fd, err := unix.FcntlInt(uintptr(root), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
 	if relative == "." {
 		return fd, nil
 	}
-	for _, name := range strings.Split(relative, string(filepath.Separator)) {
+	for name := range strings.SplitSeq(relative, string(filepath.Separator)) {
 		next, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		unix.Close(fd)
 		if e != nil {

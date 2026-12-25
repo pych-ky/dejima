@@ -47,7 +47,11 @@ static fg_pressure *fg_pressure_open(void) {
     dispatch_source_set_event_handler(m->source, ^{
         atomic_fetch_or(&m->pending, (unsigned int)dispatch_source_get_data(m->source));
         unsigned char notice = 1;
-        if (write(m->write_fd, &notice, 1) != 1 && errno != EAGAIN) atomic_store(&m->failed, 1);
+        ssize_t written;
+        do {
+            written = write(m->write_fd, &notice, 1);
+        } while (written < 0 && errno == EINTR);
+        if (written != 1 && errno != EAGAIN) atomic_store(&m->failed, 1);
     });
     // Close the writer and notify the thread waiting for cancellation.
     dispatch_source_set_cancel_handler(m->source, ^{
@@ -134,8 +138,10 @@ func (m *Monitor) Read() (Sample, error) {
 	}
 	var level, pending C.uint32_t
 	var now C.uint64_t
-	if C.fg_pressure_read(m.native, &level, &pending, &now) != 0 && C.fg_pressure_read(m.native, &level, &pending, &now) != 0 {
-		return Sample{}, Unavailable
+	if C.fg_pressure_read(m.native, &level, &pending, &now) != 0 {
+		if C.fg_pressure_read(m.native, &level, &pending, &now) != 0 {
+			return Sample{}, Unavailable
+		}
 	}
 	return Sample{Level: uint32(level), Pending: uint32(pending), ContinuousNS: uint64(now)}, nil
 }

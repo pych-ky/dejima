@@ -21,8 +21,8 @@ func main() {
 	rgba := image.NewNRGBA(image.Rect(0, 0, 17, 19))
 	deep := image.NewNRGBA64(image.Rect(0, 0, 3, 2))
 	palette := image.NewPaletted(image.Rect(0, 0, 17, 9), color.Palette{color.Black, color.NRGBA{R: 192, G: 64, B: 32, A: 128}})
-	for y := 0; y < 19; y++ {
-		for x := 0; x < 17; x++ {
+	for y := range 19 {
+		for x := range 17 {
 			rgba.SetNRGBA(x, y, color.NRGBA{R: uint8(x * 13), G: uint8(y * 11), B: uint8((x + y) * 7), A: uint8(128 + (x+y)%128)})
 			if y < 9 {
 				gray.SetGray(x, y, color.Gray{Y: uint8(x*11 + y*7)})

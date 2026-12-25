@@ -239,11 +239,16 @@ func validFixturePreparation(manifestPath, requestPath, self string) bool {
 		return false
 	}
 	id := Str(request, "attempt_id")
-	if !regexp.MustCompile(`^update_[0-9a-f]{32}$`).MatchString(id) || Str(request, "job_id") != "update_"+id || Str(Map(request, "attempt"), "update_id") != id || Str(Map(request, "restore"), "update_id") != id || filepath.Dir(requestPath) != filepath.Join(state, "runtime-"+id) {
+	if !updateFixtureIDPattern.MatchString(id) || Str(request, "job_id") != "update_"+id || Str(Map(request, "attempt"), "update_id") != id || Str(Map(request, "restore"), "update_id") != id || filepath.Dir(requestPath) != filepath.Join(state, "runtime-"+id) {
 		return false
 	}
 	return true
 }
+
+var (
+	updateFixtureIDPattern = regexp.MustCompile(`^update_[0-9a-f]{32}$`)
+	requestHexIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
 
 // validRequestPath checks the expected location and name of a request.
 func validRequestPath(path, parent, prefix string) bool {
@@ -251,7 +256,7 @@ func validRequestPath(path, parent, prefix string) bool {
 		return false
 	}
 	n := strings.TrimPrefix(filepath.Base(filepath.Dir(path)), prefix)
-	if len(n) != 32 || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(n) {
+	if len(n) != 32 || !requestHexIDPattern.MatchString(n) {
 		return false
 	}
 	actual, e := filepath.EvalSymlinks(path)
@@ -319,7 +324,7 @@ func ControlledCommand(ctx context.Context, args []string, seconds int, ownershi
 	cmd := exec.Command(self, gate...)
 	cmd.Dir = cwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	duplicate, e := unix.Dup(producerFD)
+	duplicate, e := unix.FcntlInt(uintptr(producerFD), unix.F_DUPFD_CLOEXEC, 0)
 	if e != nil {
 		return nil, e
 	}
@@ -370,6 +375,9 @@ func ControlledCommand(ctx context.Context, args []string, seconds int, ownershi
 		for {
 			var s unix.WaitStatus
 			pid, e := unix.Wait4(cmd.Process.Pid, &s, unix.WNOHANG, nil)
+			if e == unix.EINTR {
+				continue
+			}
 			if e != nil {
 				return e
 			}

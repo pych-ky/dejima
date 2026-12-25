@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,9 +89,7 @@ func runProductAVFixture(send func(any)) {
 		if caseID != "" {
 			value["case_id"] = caseID
 		}
-		for key, item := range detail {
-			value[key] = item
-		}
+		maps.Copy(value, detail)
 		send(value)
 	}
 	packages, err := filepath.Glob("/.packages/*.apk")

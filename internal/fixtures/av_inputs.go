@@ -86,7 +86,7 @@ func avBytecodeLoop() ([]byte, error) {
 			return 0, 0, invalid
 		}
 		var value uint64
-		for i := 0; i < width; i++ {
+		for i := range width {
 			value |= uint64(header[offset+i+1]&15) << uint(4*i)
 		}
 		return value, offset + width + 1, nil
@@ -175,7 +175,7 @@ func avPNGAllocation() []byte {
 func avALZStored() []byte {
 	out := make([]byte, 8)
 	avPut32(out, 0, 0x015a4c41)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		name := []byte(fmt.Sprintf("benign-%d.txt", i))
 		body := bytes.Repeat([]byte{'A'}, 64)
 		record := make([]byte, 23)
@@ -198,7 +198,7 @@ func avLimitInputs() (map[string][]byte, error) {
 	inputs := avBasicInputs()
 	nested := []byte("benign\n")
 	var err error
-	for depth := 0; depth < 5; depth++ {
+	for depth := range 5 {
 		name := "leaf.txt"
 		if depth != 0 {
 			name = fmt.Sprintf("nested-%d.zip", depth)
@@ -212,7 +212,7 @@ func avLimitInputs() (map[string][]byte, error) {
 		}
 	}
 	mbr := make([]byte, 1536)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		entry := 446 + i*16
 		mbr[entry+4] = 0x83
 		avPut32(mbr, entry+8, uint32(i+1))
@@ -264,12 +264,12 @@ func avCompound(name string, stream []byte) []byte {
 		avPut32(header, 76+i*4, free)
 	}
 	table := make([]byte, 512)
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		avPut32(table, i*4, free)
 	}
 	avPut32(table, 0, fat)
 	avPut32(table, 4, end)
-	for i := 0; i < sectors; i++ {
+	for i := range sectors {
 		next := uint32(i + 3)
 		if i == sectors-1 {
 			next = end
@@ -308,7 +308,7 @@ func avHWP3(levels int) []byte {
 	avPut16(hidden, 0, 15)
 	avPut16(hidden, 6, 15)
 	paragraphs := append([]byte{}, empty...)
-	for i := 0; i < levels; i++ {
+	for range levels {
 		paragraphs = bytes.Join([][]byte{header, hidden, paragraphs, []byte{13, 0}, empty}, nil)
 	}
 	identity := make([]byte, 30)

@@ -145,8 +145,7 @@ func serve(data string, args []string) (exitCode int) {
 
 // errorCode converts a broker error to the CLI error code.
 func errorCode(err error) string {
-	var e *broker.Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*broker.Error](err); ok {
 		return e.Code
 	}
 	return "INTERNAL_ERROR"
