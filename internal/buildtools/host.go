@@ -278,11 +278,16 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		if err != nil {
 			return nil, err
 		}
+		for name := range inputs {
+			if relative[name] == "" {
+				return nil, fmt.Errorf("guest source is not pinned: %s", name)
+			}
+		}
 		targetInputs[target.name] = inputs
 		maps.Copy(guestInputs, inputs)
 	}
 	// build-guest accepts only changed sources that no guest binary other than a replaceable one reads.
-	upgradeProfile := options.Worker && workerProfileUpgrade(oldSources, relative, avFixture)
+	upgradeProfile := options.Worker && workerUpgrade(oldSources, relative, avFixture)
 	guestChanged, inspectorChanged := []string{}, []string{}
 	var acceptedContract, inspectorContractChange map[string]any
 	for _, row := range changed {
@@ -308,20 +313,12 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			delete(guestInputs, name)
 			continue
 		}
-		if upgradeProfile && (name == "experiments/vm/product_linux.go" || name == "experiments/vm/product_definitions_linux.go") {
+		if _, reviewed := workerUpgradeSources[name]; upgradeProfile && reviewed {
 			guestChanged = append(guestChanged, name)
 			delete(guestInputs, name)
 			continue
 		}
 		if options.Antivirus && antivirusInput(name, str(oldSources, name), str(row, "sha256")) {
-			guestChanged = append(guestChanged, name)
-			delete(guestInputs, name)
-			continue
-		}
-		if options.Worker && (name == "go.mod" || name == "go.sum") && pdfInspectorModules(oldSources, relative) {
-			if err := inspectorReaders(name, targetInputs); err != nil {
-				return nil, err
-			}
 			guestChanged = append(guestChanged, name)
 			delete(guestInputs, name)
 			continue
@@ -378,7 +375,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		}
 		record["baseline_sha256"] = artifacts[".build/"+target.name]
 		record["equal"] = record["sha256"] == record["baseline_sha256"]
-		if options.Antivirus || upgradeProfile && target.name == "vm-guest" || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || (options.Inspector || options.Worker) && inspectorReplaceable["/"+target.name] != "" {
+		if options.Antivirus || upgradeProfile || options.GuestFixtures && guestReplaceable["/"+target.name] != "" || (options.Inspector || options.Worker) && inspectorReplaceable["/"+target.name] != "" {
 			repeat, err := buildRecord(target.name, "linux", filepath.Join(repository, target.module), target.pkg, filepath.Join(staging, target.name+"-repeat"))
 			if err != nil {
 				return nil, err
@@ -422,6 +419,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 		if err = replaceAVProfile(repository, staging, old, updates, replacements); err != nil {
 			return nil, err
 		}
+		replacements[zipContractImagePath] = filepath.Join(repository, zipContract)
 	}
 	if options.Antivirus {
 		if err = upgradeAntivirus(options, repository, staging, old, updates, replacements, renamed, pinned); err != nil {
@@ -503,7 +501,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			}
 		}
 		if upgradeProfile {
-			allowed = append(allowed, "/vm-guest", "/av/product-profile-fixture.json")
+			allowed = append(allowed, "/vm-guest", "/image-fixture", "/av/product-profile-fixture.json", zipContractImagePath)
 		}
 		if options.Antivirus {
 			allowed = slices.Collect(maps.Keys(replacedPaths))
@@ -514,6 +512,7 @@ func BuildHost(ctx context.Context, options BuildOptions) (map[string]any, error
 			guestReplacement["mode"] = "build-worker"
 			if upgradeProfile {
 				guestReplacement["scanner_profile"] = av.CurrentRevision()
+				guestReplacement["contract_change"] = true
 			}
 			guestReplacement["changed_inspector_sources"] = inspectorChanged
 		}

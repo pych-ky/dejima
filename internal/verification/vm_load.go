@@ -334,12 +334,13 @@ func runVMCapacity(h *Harness) {
 		members, manifest := List(test, "members"), List(result, "manifest")
 		h.Check(name+"_root_manifest", len(manifest) > 0 && Str(manifest[0], "sha256") == Str(test, "sha256") && Int(manifest[0], "byte_size") == Int(test, "bytes") && Bool(manifest[0], "av_required") && Int(result, "archive_entry_count") == int64(len(members)))
 		if strings.HasSuffix(name, "-over") {
-			complete := int64(0)
+			// An oversized member is still extracted for the antivirus scan.
+			complete := int64(1)
 			if name == "cumulative-over" {
 				complete = 10
 			}
 			h.Check(name+"_exact_limit_reason", Str(result, "structure_status") == "HOLD" && Equal(Get(result, "reason_codes"), []string{"LIMIT_EXCEEDED"}) && Contains(Get(job, "reason_codes"), "LIMIT_EXCEEDED") && Get(report, "manifest_complete") == false && Get(result, "structure_checks_complete") == false && Get(result, "format_checks_complete") == false)
-			bytesValid := Int(result, "extracted_bytes") == 0
+			bytesValid := Int(result, "extracted_bytes") == Int(members[0], "uncompressed_bytes")
 			if name != "file-over" {
 				bytesValid = Int(result, "extracted_bytes") >= 1000<<20 && Int(result, "extracted_bytes") <= 1<<30
 			}

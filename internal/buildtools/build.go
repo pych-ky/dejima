@@ -118,17 +118,22 @@ func environment(values map[string]string) []string {
 
 // goSourceInputs lists the repository-relative sources that the selected Go target reads.
 func goSourceInputs(ctx context.Context, repository, goos, module, pkg string) (map[string]bool, error) {
-	listed, _, err := command(ctx, filepath.Join(repository, module), goEnvironment(goos), "go", "list", "-deps", "-json=Dir,GoFiles,CgoFiles,SFiles,HFiles,CFiles,EmbedFiles,Module", pkg)
+	listed, _, err := command(ctx, filepath.Join(repository, module), goEnvironment(goos), "go", "list", "-deps", "-json=Dir,GoFiles,CgoFiles,SFiles,HFiles,CFiles,SysoFiles,EmbedFiles,Module", pkg)
 	if err != nil {
 		return nil, err
 	}
 	inputs := map[string]bool{}
+	// go list does not report default.pgo, which go build reads from the main package.
+	profile := filepath.Join(module, pkg, "default.pgo")
+	if _, err = os.Lstat(filepath.Join(repository, profile)); !errors.Is(err, os.ErrNotExist) {
+		inputs[filepath.ToSlash(profile)] = true
+	}
 	decoder := json.NewDecoder(bytes.NewReader(listed))
 	for {
 		var source struct {
-			Dir                                                   string
-			GoFiles, CgoFiles, SFiles, HFiles, CFiles, EmbedFiles []string
-			Module                                                struct{ GoMod string }
+			Dir                                                              string
+			GoFiles, CgoFiles, SFiles, HFiles, CFiles, SysoFiles, EmbedFiles []string
+			Module                                                           struct{ GoMod string }
 		}
 		if err = decoder.Decode(&source); errors.Is(err, io.EOF) {
 			return inputs, nil
@@ -136,7 +141,7 @@ func goSourceInputs(ctx context.Context, repository, goos, module, pkg string) (
 		if err != nil {
 			return nil, err
 		}
-		for _, path := range slices.Concat(source.GoFiles, source.CgoFiles, source.SFiles, source.HFiles, source.CFiles, source.EmbedFiles, []string{source.Module.GoMod}) {
+		for _, path := range slices.Concat(source.GoFiles, source.CgoFiles, source.SFiles, source.HFiles, source.CFiles, source.SysoFiles, source.EmbedFiles, []string{source.Module.GoMod}) {
 			if path == "" {
 				continue
 			}
