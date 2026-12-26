@@ -8,8 +8,8 @@
   "specification_version": "6.3.10",
   "go": "1.27.5",
   "normalization": {
-    "module": "golang.org/x/text@v0.43.0",
-    "source_commit": "ac40b0f06c159afb5bfca4d1860f8b4b60dbc160",
+    "module": "golang.org/x/text@v0.45.0",
+    "source_commit": "346443b15d82f965be8286a70809d5659a06a55c",
     "unicode": "17.0.0",
     "per_component_key": "NFC(default full case folding(NFC(component)))",
     "compatibility_normalization": false,
