@@ -217,7 +217,7 @@ func ValidateTXT(ctx context.Context, r io.Reader, size int64, metadata Metadata
 		return v.finish(err, "")
 	}
 	h := sha256.New()
-	_, err := text(ctx, io.TeeReader(r, h), size)
+	_, err := text(ctx, io.TeeReader(r, h), size, true)
 	if err == nil {
 		v.result.Manifest = append(v.result.Manifest, Object{ID: v.id(), Kind: "regular_file", Format: "txt", SHA256: hex.EncodeToString(h.Sum(nil)), ByteSize: size, AVRequired: true})
 		v.result.RequiredAVInputCount = 1
@@ -346,7 +346,11 @@ func (v *inspector) check(r io.ReaderAt, metadata Metadata, index, depth int) er
 		if ext == ".json" || metadata.ExpectedType == "json" || media == "application/json" {
 			format = "json"
 		}
-		first, err := text(v.ctx, io.NewSectionReader(r, 0, size), size)
+		document, err := documentText(v.ctx, io.NewSectionReader(r, 0, size))
+		if err != nil {
+			return err
+		}
+		first, err := text(v.ctx, io.NewSectionReader(r, 0, size), size, document)
 		if err != nil {
 			if err == fail("UNSUPPORTED_FORMAT") && metadata.ExpectedType != "" && metadata.ExpectedType != "unspecified" && metadata.ExpectedType != format {
 				return fail("UNEXPECTED_ARTIFACT_TYPE")
@@ -367,6 +371,9 @@ func (v *inspector) check(r io.ReaderAt, metadata Metadata, index, depth int) er
 			}
 		}
 		o.Format = format
+		if !document {
+			metadata = textMetadata(metadata)
+		}
 	}
 	v.match(metadata, format)
 	return nil
@@ -383,6 +390,60 @@ func (v *inspector) addChecks(checks ...string) {
 		}
 	}
 }
+
+// Find RTF, PDF and PostScript, which keep the TXT rules. macOS opens a PDF whose header follows any amount of text.
+func documentText(ctx context.Context, r io.Reader) (bool, error) {
+	buf := make([]byte, 64<<10)
+	kept := 0
+	for lead := true; ; {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := io.ReadFull(r, buf[kept:])
+		data := buf[:kept+n]
+		body := bytes.TrimLeft(data, " \t\r\n\f")
+		if bytes.Contains(data, []byte("%PDF-")) || bytes.Contains(data, []byte("%!PS")) || lead && bytes.HasPrefix(body, []byte(`{\rtf`)) {
+			return true, nil
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		// Keep the end of this block so that a split marker is still found.
+		lead = lead && len(body) < 5
+		kept = copy(buf, data[len(data)-4:])
+	}
+}
+
+// Text may use any name or media type except the archive, image and document ones listed below.
+// Office applications also open HTML saved under a document name.
+func textMetadata(m Metadata) Metadata {
+	switch strings.ToLower(path.Ext(m.DisplayName)) {
+	case ".zip", ".gz", ".tgz", ".tar", ".png", ".jpg", ".jpeg", ".pdf",
+		".doc", ".docm", ".docx", ".dot", ".dotm", ".dotx", ".rtf",
+		".xla", ".xlam", ".xls", ".xlsb", ".xlsm", ".xlsx", ".xlt", ".xltm", ".xltx",
+		".pot", ".potm", ".potx", ".ppa", ".ppam", ".pps", ".ppsm", ".ppsx", ".ppt", ".pptm", ".pptx":
+	default:
+		m.DisplayName = ""
+	}
+	media, _, err := mime.ParseMediaType(m.DeclaredMediaType)
+	if err != nil || !strings.Contains(media, "/") {
+		return m
+	}
+	for format, known := range mediaTypes {
+		if media == known && format != "txt" && format != "json" {
+			return m
+		}
+	}
+	m.DeclaredMediaType = ""
+	return m
+}
+
+var mediaTypes = map[string]string{"txt": "text/plain", "json": "application/json", "zip": "application/zip", "png": "image/png", "jpeg": "image/jpeg",
+	"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
 
 // Check the declared type and filename against the detected format.
 func matchingMetadata(m Metadata, format string) error {
@@ -403,9 +464,7 @@ func matchingMetadata(m Metadata, format string) error {
 	if err != nil {
 		return fail("UNSUPPORTED_FORMAT")
 	}
-	if media != "application/octet-stream" && media != map[string]string{"txt": "text/plain", "json": "application/json", "zip": "application/zip", "png": "image/png", "jpeg": "image/jpeg",
-		"pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-		"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}[format] {
+	if media != "application/octet-stream" && media != mediaTypes[format] {
 		return fail("UNSUPPORTED_FORMAT")
 	}
 	for name, value := range params {
@@ -454,18 +513,15 @@ func validateJSON(ctx context.Context, r io.Reader) error {
 	}
 }
 
-// Validate plain text and return the first non-space rune for JSON detection.
-func text(ctx context.Context, input io.Reader, size int64) (rune, error) {
+// Validate text and return the first non-space rune for JSON detection. The TXT contract also excludes scripts and markup.
+func text(ctx context.Context, input io.Reader, size int64, plain bool) (rune, error) {
 	r := bufio.NewReader(io.LimitReader(input, size+1))
 	prefix, err := r.Peek(512)
 	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 		return 0, err
 	}
 	probe := bytes.TrimPrefix(prefix, []byte{0xef, 0xbb, 0xbf})
-	if bytes.HasPrefix(probe, []byte("#!")) {
-		return 0, fail("UNSUPPORTED_FORMAT")
-	}
-	if len(probe) != 0 && !strings.HasPrefix(http.DetectContentType(probe), "text/plain") {
+	if plain && (bytes.HasPrefix(probe, []byte("#!")) || len(probe) != 0 && !strings.HasPrefix(http.DetectContentType(probe), "text/plain")) {
 		return 0, fail("UNSUPPORTED_FORMAT")
 	}
 	var n int64
