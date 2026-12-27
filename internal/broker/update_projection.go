@@ -27,8 +27,7 @@ func (b *Broker) projectNextAllowedAt(view *releaseView, jobs ...*Job) error {
 	status, err := b.updateStateLocked(view)
 	if err != nil {
 		// A refused optional control write leaves the timing unknown, which the job shows as null.
-		var denied *Error
-		if errors.As(err, &denied) && (denied.Code == "UPDATE_CLOCK_UNCERTAIN" || denied.Code == "QUOTA_EXCEEDED") {
+		if denied, ok := errors.AsType[*Error](err); ok && (denied.Code == "UPDATE_CLOCK_UNCERTAIN" || denied.Code == "QUOTA_EXCEEDED") {
 			return nil
 		}
 		return err

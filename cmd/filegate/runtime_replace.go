@@ -2,10 +2,8 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"io"
-	"os"
 
 	"filegate.local/filegate/internal/update"
 )
@@ -23,8 +21,5 @@ func replaceRuntime(data string, args []string) int {
 	if err != nil {
 		return failure("UPDATE_RUNTIME_REPLACEMENT_FAILED")
 	}
-	if json.NewEncoder(os.Stdout).Encode(result) != nil {
-		return failure("OUTPUT_FAILED")
-	}
-	return 0
+	return emitOffline(result)
 }

@@ -4,9 +4,7 @@ package broker
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -15,8 +13,16 @@ import (
 	"slices"
 	"time"
 
+	"filegate.local/filegate/internal/inspect"
 	updatecontrol "filegate.local/filegate/internal/update"
 )
+
+var runtimeSummaryReasons = map[string]bool{
+	"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true,
+	"HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true,
+	"WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true,
+	"INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true,
+}
 
 type runtimeSummary struct {
 	Schema         int     `json:"schema"`
@@ -60,16 +66,13 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 		return
 	default:
 	}
-	var metadata scanMetadata
+	var metadata inspect.Metadata
 	b.mu.Lock()
 	var stored []byte
 	err := b.db.QueryRow("SELECT data FROM intake_metadata WHERE job_id=?", run.job.JobID).Scan(&stored)
 	b.mu.Unlock()
 	if err == nil {
 		err = json.Unmarshal(stored, &metadata)
-	}
-	if len(metadata.DisplayName) > 2048 || len(metadata.DeclaredMediaType) > 256 || len(metadata.ExpectedType) > 32 {
-		err = failure("UNSUPPORTED_FORMAT", 400)
 	}
 	request := scanRequest{SchemaVersion: 2, JobID: run.job.JobID, AttemptID: run.job.AttemptID, PolicyDigest: formatPolicy, InputPath: filepath.Join(b.config.DataDir, "objects", run.job.InputReceipt.ObjectID), ExpectedSHA256: run.job.InputReceipt.SHA256, ByteSize: run.job.InputReceipt.ByteSize, Metadata: metadata}
 	if run.definition != nil {
@@ -179,6 +182,11 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 	var report *scanReport
 	reportDigest := ""
 	reason := ""
+	// Record why the run must stop and signal the worker.
+	stop := func(code string) {
+		reason = code
+		run.stop()
+	}
 	finished, seenPreparing, seenInspecting, seenReport := false, false, false, false
 	seenFinished, runnerFailed := false, false
 	for !finished || events != nil {
@@ -202,19 +210,10 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 			run.stop()
 		case <-monitor.C:
 			b.mu.Lock()
-			pending, e := b.pendingRuntime(b.db)
-			inputs, inputErr := b.pendingInputs(b.db)
-			pending += inputs
-			if e == nil {
-				e = inputErr
-			}
+			e := b.inputStorageCapacityLocked()
 			b.mu.Unlock()
-			if e == nil {
-				e = checkFree(b.config.DataDir, pending)
-			}
 			if e != nil && reason == "" {
-				reason = errorReason(e)
-				run.stop()
+				stop(errorReason(e))
 			}
 		case processErr := <-waited:
 			runnerFailed = processErr != nil
@@ -226,58 +225,45 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 				continue
 			}
 			var event runtimeEvent
-			if strictJSON(line, &event) != nil {
-				reason = "REPORT_VALIDATION_FAILED"
-				run.stop()
-				continue
-			}
-			if event.Event != "PROGRESS" && len(event.Progress) != 0 {
-				reason = "REPORT_VALIDATION_FAILED"
-				run.stop()
+			if strictJSON(line, &event) != nil || event.Event != "PROGRESS" && len(event.Progress) != 0 {
+				stop("REPORT_VALIDATION_FAILED")
 				continue
 			}
 			switch event.Event {
 			case "PROGRESS":
 				if !seenInspecting || seenReport || seenFinished || event.RawAllocatedBytes != 0 || event.ReportPath != "" || b.scanProgress(run, event.Progress) != nil {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 				}
 			case "PREPARING":
 				if seenPreparing || seenInspecting || event.RawAllocatedBytes != 0 || event.ReportPath != "" {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 					continue
 				}
 				seenPreparing = true
 			case "INSPECTING":
 				if !seenPreparing || seenInspecting || event.RawAllocatedBytes != rawReservation || event.ReportPath != "" {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 					continue
 				}
 				seenInspecting = true
 				if err = b.scanPhase(run, "INSPECTING", rawReservation); err != nil {
-					reason = errorReason(err)
-					run.stop()
+					stop(errorReason(err))
 				}
 			case "REPORT_READY":
 				if !seenInspecting || seenReport || event.RawAllocatedBytes != 0 || event.ReportPath != filepath.Join(run.directory, "output", "report.json") {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 					continue
 				}
 				seenReport = true
 				value, digest, e := b.acceptReport(run)
 				if e != nil {
-					reason = errorReason(e)
-					run.stop()
+					stop(errorReason(e))
 					continue
 				}
 				report = &value
 				reportDigest = digest
 				if !b.progressMatchesReport(run, value) {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 					continue
 				}
 				select {
@@ -286,14 +272,12 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 				}
 			case "FINISHED":
 				if seenFinished || event.RawAllocatedBytes != 0 || event.ReportPath != "" {
-					reason = "REPORT_VALIDATION_FAILED"
-					run.stop()
+					stop("REPORT_VALIDATION_FAILED")
 				}
 				seenFinished = true
 				finishInput()
 			default:
-				reason = "REPORT_VALIDATION_FAILED"
-				run.stop()
+				stop("REPORT_VALIDATION_FAILED")
 			}
 		}
 	}
@@ -343,8 +327,7 @@ func (b *Broker) executeScan(run *scanRun, slot *os.File) {
 	}
 	if report != nil && summary.ReportSHA256 != nil {
 		body, e := readPrivate(filepath.Join(run.directory, "output", "report.json"), reportLimit)
-		sum := sha256.Sum256(body)
-		digest := hex.EncodeToString(sum[:])
+		digest := hashBytes(body)
 		if e != nil || digest != *summary.ReportSHA256 || digest != reportDigest {
 			reason = "REPORT_VALIDATION_FAILED"
 			report = nil
@@ -370,52 +353,23 @@ func readRuntimeSummaryKeeping(run *scanRun, normal *[]byte) (runtimeSummary, er
 		return summary, failure("VM_STOP_FAILED", 503)
 	}
 	body, err := readPrivate(path, 64<<10)
-	if err != nil || strictJSON(body, &summary) != nil {
+	if err != nil || strictObject(body, &summary) != nil || recoveryErr == nil && summary.RecoveryEvidence == nil {
 		return summary, failure("VM_STOP_FAILED", 503)
 	}
 	summaryBody := body
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || (len(fields) != 13 && len(fields) != 14) {
-		return summary, failure("VM_STOP_FAILED", 503)
-	}
-	for _, name := range []string{"schema", "job_id", "attempt_id", "passed", "report_sha256", "report_accepted", "termination", "raw_reclaimed", "vm_slot_finalized", "reservation_charge_bytes", "native_evidence", "product_enabled", "stage0_gate_passed"} {
-		value, ok := fields[name]
-		if !ok || (string(value) == "null" && name != "native_evidence" && name != "report_sha256") {
-			return summary, failure("VM_STOP_FAILED", 503)
-		}
-	}
-	if _, err = requiredFields(fields["termination"], "all_exited", "identity_verified", "stop_failed", "reason_code"); err != nil {
-		return summary, failure("VM_STOP_FAILED", 503)
-	}
-	if (len(fields) == 14 || recoveryErr == nil) && summary.RecoveryEvidence == nil {
-		return summary, failure("VM_STOP_FAILED", 503)
-	}
 	if summary.Schema != 1 || summary.JobID != run.job.JobID || summary.AttemptID != run.job.AttemptID || summary.ProductEnabled || summary.Stage0GatePassed || !summary.Termination.AllExited || !summary.Termination.IdentityVerified || summary.Termination.StopFailed || !summary.RawReclaimed || !summary.VMSlotFinalized || summary.ReservationChargeBytes != 0 {
 		return summary, failure("VM_STOP_FAILED", 503)
 	}
-	reasons := map[string]bool{"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true, "HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true, "WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true, "INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true}
-	if !reasons[summary.Termination.ReasonCode] || (summary.ReportAccepted && (summary.ReportSHA256 == nil || !validDigest(*summary.ReportSHA256))) {
+	if !runtimeSummaryReasons[summary.Termination.ReasonCode] || (summary.ReportAccepted && (summary.ReportSHA256 == nil || !validDigest(*summary.ReportSHA256))) {
 		return summary, failure("VM_STOP_FAILED", 503)
 	}
 	var complete cleanupComplete
-	if summary.RecoveryEvidence != nil {
-		if _, err = requiredFields(fields["recovery_evidence"], "path", "sha256"); err != nil || validateRecoveryEvidence(run, summary, &complete) != nil {
-			return summary, failure("VM_STOP_FAILED", 503)
-		}
+	if summary.RecoveryEvidence != nil && validateRecoveryEvidence(run, summary, &complete) != nil {
+		return summary, failure("VM_STOP_FAILED", 503)
 	}
 	if evidence := summary.NativeEvidence; evidence != nil {
-		if _, err = requiredFields(fields["native_evidence"], "path", "sha256"); err != nil {
-			return summary, failure("VM_STOP_FAILED", 503)
-		}
-		if evidence.Path != "watchdog/results.json" || !validDigest(evidence.SHA256) {
-			return summary, failure("VM_STOP_FAILED", 503)
-		}
-		body, err = readPrivate(filepath.Join(run.directory, "output", "watchdog", "results.json"), controlReservation)
-		if err != nil {
-			return summary, failure("VM_STOP_FAILED", 503)
-		}
-		digest := sha256.Sum256(body)
-		if hex.EncodeToString(digest[:]) != evidence.SHA256 {
+		body, err = readRuntimeEvidence(run, "watchdog/results.json", evidence.SHA256, controlReservation)
+		if err != nil || evidence.Path != "watchdog/results.json" {
 			return summary, failure("VM_STOP_FAILED", 503)
 		}
 		var native struct {
@@ -483,7 +437,7 @@ func (b *Broker) finishScan(run *scanRun, report *scanReport, reason string, cle
 func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason string, clean bool) error {
 	var releaseSnapshot *scanReleaseSnapshot
 	if clean && run.stopFailure == "" && reason == "" && run.definition != nil && report != nil && completeScanReport(*report) {
-		verified, err := b.validateScanRelease(run, *report)
+		verified, err := b.validateScanReleaseView(run, *report, nil)
 		if err != nil {
 			reason = "REPORT_VALIDATION_FAILED"
 		} else {
@@ -576,41 +530,32 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 		}
 	}
 	j.RuntimeCleanupComplete = clean
-	if writeJob(ctx, tx, j) != nil {
+	if wasTerminal {
+		err = writeJob(ctx, tx, j)
+	} else {
+		err = writeJobAndAttempt(ctx, tx, j)
+	}
+	if err != nil {
+		return err
+	}
+	if !wasTerminal && releaseSnapshot != nil && clean && reason == "" && cancelled == 0 && storeScanRelease(tx, *releaseSnapshot, false) != nil {
 		return storageError()
 	}
-	if !wasTerminal {
-		if _, err = tx.Exec("UPDATE attempts SET data=? WHERE id=?", encode(j), j.AttemptID); err != nil {
-			return storageError()
-		}
-		if releaseSnapshot != nil && clean && reason == "" && cancelled == 0 {
-			if err = storeScanRelease(tx, *releaseSnapshot, false); err != nil {
-				return storageError()
-			}
-		}
-	}
 	if clean {
-		if _, err = tx.Exec("UPDATE runtime_runs SET state='FINISHED',raw_reserved=0,raw_written=0,report_reserved=?,control_reserved=? WHERE attempt_id=?", reportBytes, controlBytes, j.AttemptID); err != nil {
-			return storageError()
-		}
-		if _, err = tx.Exec("INSERT OR IGNORE INTO runtime_finalizations(attempt_id,resolved_at) VALUES(?,?)", j.AttemptID, time.Now().UnixNano()); err != nil {
-			return storageError()
-		}
-		if _, err = tx.Exec("DELETE FROM resource_pins WHERE owner_id=?", j.AttemptID); err != nil {
-			return storageError()
-		}
-		if _, err = tx.Exec("UPDATE scan_definition_snapshots SET active=0 WHERE attempt_id=?", j.AttemptID); err != nil {
-			return storageError()
-		}
-		if _, err = tx.Exec("DELETE FROM scan_queue WHERE job_id=?", j.JobID); err != nil {
-			return storageError()
+		if err = execAll(ctx, tx,
+			statement{"UPDATE runtime_runs SET state='FINISHED',raw_reserved=0,raw_written=0,report_reserved=?,control_reserved=? WHERE attempt_id=?", []any{reportBytes, controlBytes, j.AttemptID}},
+			statement{"INSERT OR IGNORE INTO runtime_finalizations(attempt_id,resolved_at) VALUES(?,?)", []any{j.AttemptID, time.Now().UnixNano()}},
+			statement{"DELETE FROM resource_pins WHERE owner_id=?", []any{j.AttemptID}},
+			statement{"UPDATE scan_definition_snapshots SET active=0 WHERE attempt_id=?", []any{j.AttemptID}},
+			statement{"DELETE FROM scan_queue WHERE attempt_id=?", []any{j.AttemptID}}); err != nil {
+			return err
 		}
 		if retry := j.retryReason(); retry != "" && cancelled == 0 && b.config.VM != nil && b.admission(tx, 0) == nil {
 			j.Retry = &ScanRetry{AttemptID: j.AttemptID, Reason: retry, StopFailure: j.StopFailure, VMUnstarted: !run.scanPossible && j.ScanDetails == nil}
 			if j.ScanDetails != nil {
 				j.Retry.Diagnostics = j.ScanDetails.Diagnostics
 			}
-			if _, err = b.queueRescan(ctx, tx, j); err != nil {
+			if _, err = b.queueAttempt(ctx, tx, j); err != nil {
 				return err
 			}
 		}

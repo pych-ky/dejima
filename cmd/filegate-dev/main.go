@@ -51,7 +51,7 @@ func run(args []string) int {
 	}
 	args = flags.Args()
 	if len(args) == 0 {
-		return fail(fmt.Errorf("expected workspace, gate, recover-preparation, build-scan, build-host, build-guest, build-inspector, build-worker, build-av, build-update, build-update-host, build-freshclam or verify-adapter"))
+		return fail(fmt.Errorf("expected workspace, gate, recover-preparation, build-host, build-guest, build-worker, build-update, build-update-host, build-freshclam or verify-adapter"))
 	}
 	switch args[0] {
 	case "workspace":
@@ -82,9 +82,7 @@ func run(args []string) int {
 			return 1
 		}
 		return code
-	case "build-scan":
-		return buildScan(*repo, args[1:])
-	case "build-host", "build-guest", "build-inspector", "build-worker", "build-av":
+	case "build-host", "build-guest", "build-worker":
 		return buildHost(*repo, args[1:], args[0])
 	case "build-update":
 		return buildUpdate(*repo, args[1:])

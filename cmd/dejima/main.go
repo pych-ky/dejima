@@ -68,8 +68,7 @@ func main() {
 
 // run separates the offline recorder and viewer from the collector.
 func run(args []string) error {
-	var limit unix.Rlimit
-	if unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil || unix.Getrlimit(unix.RLIMIT_CORE, &limit) != nil || limit.Cur != 0 || limit.Max != 0 {
+	if unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil {
 		return errors.New("core dump policy failed")
 	}
 	base, err := os.UserConfigDir()
@@ -110,18 +109,6 @@ func run(args []string) error {
  status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', stamp TEXT NOT NULL DEFAULT '')`); err != nil {
 		return err
 	}
-	var hasSuite bool
-	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('probes') WHERE name='suite')").Scan(&hasSuite); err != nil {
-		return err
-	}
-	if !hasSuite {
-		// Concurrent recorders may open the old database together.
-		if _, err = db.Exec("ALTER TABLE probes ADD COLUMN suite INTEGER NOT NULL DEFAULT 1"); err != nil {
-			if _, check := db.Exec("SELECT suite FROM probes LIMIT 0"); check != nil {
-				return err
-			}
-		}
-	}
 	t := trial{dir, db}
 	switch {
 	case len(args) == 1 && args[0] == "record":
@@ -151,9 +138,7 @@ func (t trial) record(ext string, src *os.File, probe bool) error {
 		ext = "other"
 	}
 	var key [16]byte
-	if _, err = rand.Read(key[:]); err != nil {
-		return err
-	}
+	rand.Read(key[:])
 	e := entry{ID: hex.EncodeToString(key[:]), Ext: ext, Size: info.Size(), Created: time.Now().Unix(), State: "QUEUED"}
 	// Serialize space reservations for pending copies without holding a database write lock during I/O.
 	pending := filepath.Join(t.dir, "pending")

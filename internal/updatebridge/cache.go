@@ -79,7 +79,7 @@ func definitionCache(value any, dataDirectory string, manifest, attempt object) 
 	if json.Unmarshal(nextBytes, &next) != nil || next != av.CurrentRevision() {
 		return false
 	}
-	expectedProfile, expectedBinding, _, err := imageProfileRevision(spec, candidates, true)
+	expectedProfile, expectedBinding, _, err := imageProfile(spec, candidates, true)
 	if err != nil {
 		return false
 	}

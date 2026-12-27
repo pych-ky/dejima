@@ -23,13 +23,9 @@ func dependencyName(value string) string {
 	return strings.TrimSpace(parts[0])
 }
 
-// compilerSubset selects the pinned C compiler and musl development dependencies.
+// compilerSubset resolves the C compiler, the musl headers and their transitive dependencies from pinned APK metadata.
 func compilerSubset(ctx context.Context, directory string, rows []any) ([]string, map[string]any, error) {
-	return packageSubset(ctx, directory, rows, []string{"gcc", "musl-dev"})
-}
-
-// packageSubset resolves the transitive package and capability dependencies from pinned APK metadata.
-func packageSubset(ctx context.Context, directory string, rows []any, roots []string) ([]string, map[string]any, error) {
+	roots := []string{"gcc", "musl-dev"}
 	type metadata struct {
 		archive, version, controlSHA string
 		depends, provides            []string
@@ -85,7 +81,7 @@ func packageSubset(ctx context.Context, directory string, rows []any, roots []st
 		}
 	}
 	selected := map[string]bool{}
-	queue := append([]string{}, roots...)
+	queue := slices.Clone(roots)
 	for len(queue) != 0 {
 		dependency := queue[0]
 		queue = queue[1:]
@@ -118,9 +114,4 @@ func packageSubset(ctx context.Context, directory string, rows []any, roots []st
 		proof[name] = map[string]any{"version": entry.version, "archive": entry.archive, "control_sha256": entry.controlSHA, "depends": entry.depends, "provides": entry.provides}
 	}
 	return archives, map[string]any{"roots": roots, "packages": proof, "selected_count": len(names), "unselected_count": len(rows) - len(names), "python_dependency": false, "signature_verification": "required_by_guest_apk_add_no_network"}, nil
-}
-
-// diagnosticCompilerSubset includes the dependencies needed to build the libxml2 diagnostics.
-func diagnosticCompilerSubset(ctx context.Context, directory string, rows []any) ([]string, map[string]any, error) {
-	return packageSubset(ctx, directory, rows, []string{"gcc", "musl-dev", "libxml2-dev"})
 }

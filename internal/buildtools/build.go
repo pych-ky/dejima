@@ -21,16 +21,16 @@ import (
 
 const hostGo = "go version go1.27.5 darwin/arm64"
 const observationSpecification = "experiments/av/observation-specification.json"
-const retiredDriverFailureModes = "experiments/contracts/driver-failure-modes.json"
 const observationSHA = "9911ded74d6240baf219dab9bb9b9cb185c913274dd63d42993d69df04dbcbca"
-const oldObservationSHA = "2820f79fce99925c4bbf2301c2bae1c1276e8940439ce61926aadb473be7dd2e"
 const rootfsSHA = "4d3f80afaebd447c5591a63a73bde380a149fe8b2d85488cafabb2ff97551f50"
+
+// Host-only sources deleted since the running build; a derived build accepts their absence.
+var retiredSources = map[string]bool{"internal/buildtools/hostbudget.go": true, "internal/nativeproof/reuse.go": true}
 
 type BuildOptions struct {
 	Repository             string
 	Verification           string
 	Baseline               string
-	BaselineProof          string
 	NativeProof            string
 	NativeBinary           string
 	ReplacementNativeProof string
@@ -39,12 +39,9 @@ type BuildOptions struct {
 	FreshclamBinary        string
 	FreshclamBuild         string
 	Out                    string
-	ReuseRegistration      string
 	ParentRegistration     string
 	GuestFixtures          bool
-	Inspector              bool
 	Worker                 bool
-	Antivirus              bool
 	CheckInputs            bool
 }
 
@@ -181,24 +178,6 @@ func verifyPins(pins map[string]string) error {
 	return nil
 }
 
-// copyFixed reuses a matching existing destination or copies the fixed input.
-func copyFixed(source, target string) error {
-	expected, err := SHA(source)
-	if err != nil {
-		return err
-	}
-	if _, err = os.Lstat(target); err == nil {
-		actual, hashErr := SHA(target)
-		if hashErr != nil || actual != expected {
-			return fmt.Errorf("existing fixed asset differs: %s", target)
-		}
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return copyNew(source, target, 0)
-}
-
 // copyNew copies a source to a new destination using the requested mode.
 func copyNew(source, target string, mode os.FileMode) error {
 	in, err := os.Open(source)
@@ -245,25 +224,23 @@ func copyNew(source, target string, mode os.FileMode) error {
 	return nil
 }
 
-// restoreObservation checks a fixed observation input and supplies it to a new workspace if absent.
-func restoreObservation(workspace, sourceRoot, sourceName, expected string) (string, error) {
+// restoreObservation copies the baseline's fixed observation input into a new workspace that lacks it.
+func restoreObservation(workspace, baseline, expected string) error {
 	target, err := checked(workspace, observationSpecification)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if _, err = os.Lstat(target); errors.Is(err, os.ErrNotExist) {
-		source, err := checked(sourceRoot, sourceName)
-		if err != nil {
-			return "", err
-		}
-		if err = verifyObservation(source, expected); err != nil {
-			return "", err
-		}
-		if err = copyNew(source, target, 0600); err != nil {
-			return "", err
-		}
+	source, err := checked(baseline, observationSpecification)
+	if err != nil {
+		return err
 	}
-	return target, verifyObservation(target, expected)
+	if err = verifyObservation(source, expected); err != nil {
+		return err
+	}
+	if err = copyNew(source, target, 0600); err != nil {
+		return err
+	}
+	return verifyObservation(target, expected)
 }
 
 // verifyObservation requires a regular observation file with the pinned contents.
@@ -281,13 +258,18 @@ func verifyObservation(path, expected string) error {
 // sourcePins collects digests for all managed build sources and contracts.
 func sourcePins(repository string) (map[string]string, error) {
 	pins := map[string]string{}
-	for _, name := range []string{"go.mod", "go.sum"} {
-		path := filepath.Join(repository, name)
+	// Record the digest of one source under its absolute path.
+	add := func(path string) error {
 		value, err := SHA(path)
-		if err != nil {
+		if err == nil {
+			pins[path] = value
+		}
+		return err
+	}
+	for _, name := range []string{"go.mod", "go.sum"} {
+		if err := add(filepath.Join(repository, name)); err != nil {
 			return nil, err
 		}
-		pins[path] = value
 	}
 	for _, base := range []string{"cmd", "internal"} {
 		// Pin the managed product sources and reject symbolic links.
@@ -310,11 +292,7 @@ func sourcePins(repository string) (map[string]string, error) {
 			}
 			switch filepath.Ext(path) {
 			case ".go", ".c", ".h", ".m", ".s", ".S", ".html", ".css", ".js", ".json":
-				value, err := SHA(path)
-				if err != nil {
-					return err
-				}
-				pins[path] = value
+				return add(path)
 			}
 			return nil
 		})
@@ -340,24 +318,16 @@ func sourcePins(repository string) (map[string]string, error) {
 			if entry.Type()&os.ModeSymlink != 0 {
 				return errors.New("Go source symlink rejected")
 			}
-			value, err := SHA(path)
-			if err != nil {
-				return err
-			}
-			pins[path] = value
-			return nil
+			return add(path)
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
 	for _, name := range []string{"experiments/host/integrated_watchdog.m", "experiments/vm/init", "experiments/av/scan-manifest.json", observationSpecification, "experiments/av/remaining_candidate/boundary_observer.c", "experiments/av/xml_error_observer.c", "experiments/av/xml_dict_probe.c"} {
-		path := filepath.Join(repository, name)
-		value, err := SHA(path)
-		if err != nil {
+		if err := add(filepath.Join(repository, name)); err != nil {
 			return nil, err
 		}
-		pins[path] = value
 	}
 	for _, pattern := range []string{"experiments/av/evidence/*.json", "experiments/contracts/*.json", "experiments/contracts/go.mod", "experiments/contracts/go.sum", "experiments/vm/fixtures.json"} {
 		paths, err := filepath.Glob(filepath.Join(repository, pattern))
@@ -365,14 +335,9 @@ func sourcePins(repository string) (map[string]string, error) {
 			return nil, err
 		}
 		for _, path := range paths {
-			if path == filepath.Join(repository, retiredDriverFailureModes) {
-				continue
-			}
-			value, err := SHA(path)
-			if err != nil {
+			if err := add(path); err != nil {
 				return nil, err
 			}
-			pins[path] = value
 		}
 	}
 	return pins, nil

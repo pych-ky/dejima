@@ -108,16 +108,13 @@ func vmFixtureWorkspace(h *Harness, mode, marker string) string {
 	Must(os.Mkdir(target, 0700))
 	receiptPath := filepath.Join(base, "experiments/vm/evidence/build.json")
 	receipt := ReadJSON(receiptPath)
-	pins := map[string]string{}
-	for _, group := range []struct{ name, base string }{{"product_sources_sha256", base}, {"sources_sha256", filepath.Join(base, "experiments/vm")}, {"external_sources_sha256", filepath.Join(base, "experiments")}, {"artifacts", filepath.Join(base, "experiments/vm")}} {
-		for name, hash := range Map(receipt, group.name) {
-			expected, ok := hash.(string)
-			h.Check("fixture_source_hash", ok)
-			path := filepath.Clean(filepath.Join(group.base, name))
-			relative, err := filepath.Rel(base, path)
+	pins := Object{}
+	for group, directory := range receiptGroups(base) {
+		for name, hash := range Map(receipt, group) {
+			relative, err := filepath.Rel(base, filepath.Join(directory, name))
 			Must(err)
 			h.Check("fixture_source_scope", filepath.IsLocal(relative))
-			pins[relative] = expected
+			pins[relative] = hash
 		}
 	}
 	for _, name := range []string{".build/filegate-vm", ".build/filegate-update", "experiments/host/.build/integrated-watchdog"} {
@@ -169,9 +166,9 @@ func vmFixtureWorkspace(h *Harness, mode, marker string) string {
 		}
 		receipt[field] = Object{"path": binary, "sha256": FileDigest(binary)}
 	}
-	for _, group := range []struct{ name, base string }{{"product_sources_sha256", target}, {"sources_sha256", filepath.Join(target, "experiments/vm")}, {"external_sources_sha256", filepath.Join(target, "experiments")}, {"artifacts", filepath.Join(target, "experiments/vm")}} {
-		for name := range Map(receipt, group.name) {
-			Map(receipt, group.name)[name] = FileDigest(filepath.Join(group.base, name))
+	for group, directory := range receiptGroups(target) {
+		for name := range Map(receipt, group) {
+			Map(receipt, group)[name] = FileDigest(filepath.Join(directory, name))
 		}
 	}
 	if helper := Map(receipt, "product_helper"); helper != nil {
@@ -195,22 +192,14 @@ func vmBrokerCrashOverlay(h *Harness, name, marker string) string {
 
 // vmWaitBrokerCrash waits for the tested broker to exit.
 func vmWaitBrokerCrash(h *Harness, name string) {
-	end := time.Now().Add(75 * time.Second)
-	for time.Now().Before(end) {
-		if !h.ServiceAlive() {
-			h.Check(name+"_broker_crashed_at_selected_window", h.Process.ProcessState.ExitCode() == 91)
-			h.Stop(true)
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	h.Check(name+"_broker_crash_timeout", false)
+	h.Check(name+"_broker_crashed_at_selected_window", h.AwaitExit(75*time.Second) == 91)
+	h.Stop(true)
 }
 
 // vmStartupState captures the VM state observed after startup.
 func vmStartupState(s *vmSuite, name string) (Object, string) {
 	h := s.h
-	rows := vmRows(h, "SELECT data FROM jobs")
+	rows := h.Rows("SELECT data FROM jobs")
 	h.Check(name+"_single_job", len(rows) == 1)
 	job := Map(rows[0], "data")
 	state := s.database(job)
@@ -221,11 +210,11 @@ func vmStartupState(s *vmSuite, name string) (Object, string) {
 }
 
 // vmWaitIdentityExit waits for the observed fixture process identity to exit.
-func vmWaitIdentityExit(h *Harness, name string, id Object, timeout time.Duration) {
+func vmWaitIdentityExit(h *Harness, name string, id Object) {
 	if id == nil {
 		return
 	}
-	end := time.Now().Add(timeout)
+	end := time.Now().Add(15 * time.Second)
 	for time.Now().Before(end) {
 		if hostvm.IdentityReadback(id)["same_identity_live"] == false {
 			h.Check(name, true)

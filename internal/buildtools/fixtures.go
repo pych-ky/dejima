@@ -11,23 +11,6 @@ import (
 	"filegate.local/filegate/internal/av"
 )
 
-// writeFixture writes fixture bytes to a new private file and syncs them.
-func writeFixture(path string, body []byte) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0444)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(body)
-	if err == nil {
-		err = file.Sync()
-	}
-	closed := file.Close()
-	if err != nil {
-		return err
-	}
-	return closed
-}
-
 // GenerateAVFixtures writes the adopted AV inputs and records their observed contract identifiers.
 func GenerateAVFixtures(repository, out, observation string) (map[string]any, error) {
 	folder := filepath.Join(out, "product-fixtures")
@@ -67,7 +50,7 @@ func GenerateAVFixtures(repository, out, observation string) (map[string]any, er
 		body                      []byte
 		required, detected, empty int
 	}{{"clean", "clean.txt", "txt", "clean", clean, 1, 0, 0}, {"marker", "marker.txt", "txt", "detected", marker, 1, 1, 0}, {"zero-byte", "zero-byte.txt", "txt", "clean", nil, 1, 0, 0}, {"zip-mixed", "zip-mixed.zip", "zip", "detected", data.Bytes(), 4, 2, 1}} {
-		if err := writeFixture(filepath.Join(folder, entry.name), entry.body); err != nil {
+		if err := writeNew(filepath.Join(folder, entry.name), entry.body, 0444); err != nil {
 			return nil, err
 		}
 		cases = append(cases, map[string]any{"id": entry.id, "input": entry.name, "expected_type": entry.kind, "sha256": digest(entry.body), "byte_size": len(entry.body), "expected_av_result": entry.result, "expected_required_count": entry.required, "expected_detected_count": entry.detected, "expected_empty_directories": entry.empty})
@@ -76,10 +59,10 @@ func GenerateAVFixtures(repository, out, observation string) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if err = writeFixture(filepath.Join(folder, "manifest.json"), body); err != nil {
+	if err = writeNew(filepath.Join(folder, "manifest.json"), body, 0444); err != nil {
 		return nil, err
 	}
-	if err = writeFixture(filepath.Join(out, "marker.ndb"), definition); err != nil {
+	if err = writeNew(filepath.Join(out, "marker.ndb"), definition, 0444); err != nil {
 		return nil, err
 	}
 	revision := av.CurrentRevision()
@@ -96,7 +79,7 @@ func GenerateAVFixtures(repository, out, observation string) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if err = writeFixture(filepath.Join(out, "product-profile-fixture.json"), body); err != nil {
+	if err = writeNew(filepath.Join(out, "product-profile-fixture.json"), body, 0444); err != nil {
 		return nil, err
 	}
 	files := map[string]string{}
@@ -124,7 +107,7 @@ func GenerateAVFixtures(repository, out, observation string) (map[string]any, er
 	record := map[string]any{"schema": 1, "fixture_definitions_only": true, "official_definitions_adopted": false, "implementation": "go", "observation_path": observation, "observation_sha256": actualObservation, "files_sha256": files, "source_profile": revision}
 	body, err = jsonBytes(record)
 	if err == nil {
-		err = writeFixture(filepath.Join(out, "receipt.json"), body)
+		err = writeNew(filepath.Join(out, "receipt.json"), body, 0444)
 	}
 	return record, err
 }

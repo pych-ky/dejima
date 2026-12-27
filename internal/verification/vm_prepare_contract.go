@@ -3,16 +3,14 @@ package verification
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"filegate.local/filegate/internal/hostvm"
 )
 
 // The proof CLI exposes guard results without changing the product entry point.
@@ -54,10 +52,9 @@ func main() {
 
 // vmProofName generates a random name for a verification artifact.
 func vmProofName(prefix string) string {
-	value := make([]byte, 16)
-	_, err := rand.Read(value)
+	path, err := hostvm.RandomPath(prefix)
 	Must(err)
-	return filepath.Join("/private/tmp", prefix+hex.EncodeToString(value))
+	return path
 }
 
 // runVMPrepareContract verifies preparation against the fixture runtime contract.
@@ -69,16 +66,10 @@ func runVMPrepareContract(h *Harness) {
 	Write(entry, []byte(vmPrepareProofMain))
 	overlay := filepath.Join(h.Out, "prepare-overlay.json")
 	WriteJSON(overlay, Object{"Replace": Object{filepath.Join(h.Root, "cmd/filegate-vm/main.go"): entry}})
-	arguments := []string{"go", "build", "-trimpath", "-buildvcs=false", "-overlay", overlay, "-o", binary, "./cmd/filegate-vm"}
-	built := Execute(h.Root, arguments, nil, 3*time.Minute)
-	Write(filepath.Join(h.Out, "prepare-build.log"), append(built.Stdout, built.Stderr...))
-	h.Record["prepare_cli_build"] = Object{"argv": arguments, "exit_code": built.ExitCode, "overlay_sha256": FileDigest(overlay), "entrypoint_sha256": FileDigest(entry)}
-	h.Check("prepare_proof_cli_build", built.ExitCode == 0)
+	h.goBuild(h.Root, binary, "./cmd/filegate-vm", "prepare-build.log", "prepare_proof_cli_build", 3*time.Minute, "-overlay", overlay)
 	h.Record["prepare_cli_sha256"] = FileDigest(binary)
 	h.Record["evidence_kind"] = "real_Go_prepare_CLI_guards_before_allocation_only"
 	h.Record["allocation_executed"], h.Record["vm_started"] = false, false
-	h.Record["contract_changes"] = []string{"canonical /private/tmp paths are required; /tmp alias is refused", "a missing build receipt stops valid directories before dependencies and allocation", "proof-only main exposes typed errors; the hostvm preparation implementation is unchanged"}
-
 	created := []string{}
 	// Create an isolated preparation directory.
 	directory := func(prefix string) string {
@@ -87,13 +78,9 @@ func runVMPrepareContract(h *Harness) {
 		created = append(created, path)
 		return path
 	}
-	// Write a new preparation fixture file.
+	// Write a preparation fixture file.
 	file := func(path string, body []byte) {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		Must(err)
-		_, err = f.Write(body)
-		Must(err)
-		Must(f.Close())
+		Write(path, body)
 		created = append(created, path)
 	}
 	valid := directory("filegate-vm-")
@@ -130,47 +117,22 @@ func runVMPrepareContract(h *Harness) {
 		{"regular_file", ordinary, "OWNED_PATH_INVALID"},
 		{"missing", missing, "PREPARATION_DIRECTORY_SCOPE_INVALID"},
 	} {
-		command := exec.Command(binary, "--run-directory", test.path)
-		for _, value := range os.Environ() {
-			if !strings.HasPrefix(value, "PATH=") {
-				command.Env = append(command.Env, value)
-			}
-		}
-		command.Env = append(command.Env, "PATH=")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		command := exec.CommandContext(ctx, binary, "--run-directory", test.path)
+		command.Env = append(os.Environ(), "PATH=")
 		var stdout, stderr bytes.Buffer
 		command.Stdout, command.Stderr = &stdout, &stderr
-		err := command.Start()
-		Must(err)
-		done := make(chan error, 1)
-		// Collect the proof command exit status.
-		go func() { done <- command.Wait() }()
-		code := 0
-		select {
-		case err = <-done:
-			if err != nil {
-				status, ok := err.(*exec.ExitError)
-				h.Check(test.name+"_exit_status", ok)
-				code = status.ExitCode()
-			}
-		case <-time.After(5 * time.Second):
-			_ = command.Process.Kill()
-			<-done
-			h.Check(test.name+"_bounded", false)
-		}
+		_ = command.Run()
+		cancel()
+		code := command.ProcessState.ExitCode()
 		row := Object{"id": test.name, "argv": command.Args, "environment_override": Object{"PATH": ""}, "expected_exit": 1, "expected_stderr": test.failure + "\n", "exit_code": code, "stdout": stdout.String(), "stderr": stderr.String()}
 		rows = append(rows, row)
 		h.Record["cases"] = rows
 		WriteJSON(filepath.Join(h.Out, "prepare-cases.json"), rows)
 		h.Check(test.name, code == 1 && stdout.Len() == 0 && stderr.String() == test.failure+"\n", row)
 	}
-	entries, err := os.ReadDir(valid)
-	Must(err)
-	h.Check("valid_directory_remains_empty", len(entries) == 0)
+	h.Check("valid_directory_remains_empty", len(entryNames(valid)) == 0)
 	h.Check("existing_raw_remains_unchanged", FileDigest(raw) == rawSHA)
-	var identity unix.Stat_t
-	Must(unix.Lstat(valid, &identity))
-	h.Record["valid_directory_identity"] = Object{"uid": identity.Uid, "mode": identity.Mode & 07777, "inode": identity.Ino, "device": identity.Dev}
-	h.Record["existing_raw_sha256"] = rawSHA
 	h.Record["unproven"] = []string{"different-owner refusal", "allocation and prepared.json publication", "directory replacement during allocation", "actual QEMU/HVF or guest execution"}
 	for _, c := range slices.Backward(created) {
 		Must(os.Remove(c))

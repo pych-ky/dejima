@@ -33,13 +33,8 @@ func readRelease(ctx context.Context, q queryer, id string) (releaseRecord, erro
 // decodeRelease checks a stored receipt against the indexed release fields.
 func decodeRelease(id string, body []byte, state string, finalized int64) (releaseRecord, error) {
 	var r releaseRecord
-	if strictJSON(body, &r) != nil || r.Receipt.SchemaVersion != "4" || r.Receipt.ReleaseID != id || r.Receipt.State != state || !identifier(id) || !strings.HasPrefix(id, "release_") || !identifier(r.ObjectID) || !validDigest(r.SHA256) || r.ByteSize < 0 || r.ByteSize > MaxInputBytes || r.Generation < 1 || r.TempName != releaseTempName(id, r.Generation) || r.Receipt.DestinationID != r.Destination.ID || !identifier(r.Destination.ID) || !filepath.IsAbs(r.Destination.Path) || filepath.Clean(r.Destination.Path) != r.Destination.Path || r.Receipt.OutputName != id+"."+r.Authorization.Format || !releaseFormat(r.Authorization.Format) || r.Destination.Identity == nil || r.Destination.Staging == nil {
-		return r, storageError()
-	}
-	if r.terminal() != (finalized != 0) || r.Receipt.ResourcesFinalized != r.terminal() || r.Receipt.AbortRequested != (r.AbortRequestedAt != "") {
-		return r, storageError()
-	}
-	if !validReleaseRecord(r) {
+	if strictJSON(body, &r) != nil || r.Receipt.SchemaVersion != "4" || r.Receipt.ReleaseID != id || r.Receipt.State != state || !identifier(id) || !strings.HasPrefix(id, "release_") || !identifier(r.ObjectID) || !validDigest(r.SHA256) || r.ByteSize < 0 || r.ByteSize > MaxInputBytes || r.Generation < 1 || r.TempName != releaseTempName(id, r.Generation) || r.Receipt.DestinationID != r.Destination.ID || !identifier(r.Destination.ID) || !filepath.IsAbs(r.Destination.Path) || filepath.Clean(r.Destination.Path) != r.Destination.Path || r.Receipt.OutputName != id+"."+r.Authorization.Format || !releaseFormat(r.Authorization.Format) ||
+		r.terminal() != (finalized != 0) || r.Receipt.ResourcesFinalized != r.terminal() || r.Receipt.AbortRequested != (r.AbortRequestedAt != "") || !validReleaseRecord(r) {
 		return r, storageError()
 	}
 	return r, nil
@@ -63,7 +58,7 @@ func validReleaseRecord(r releaseRecord) bool {
 	}
 	switch r.Receipt.State {
 	case "PREPARED", "READY", "ABORT_REQUESTED", "REVALIDATION_REQUIRED", "RECOVERY_REQUIRED":
-		return !r.Receipt.ResourcesFinalized && r.Receipt.FinalizedAt == ""
+		return r.Receipt.FinalizedAt == ""
 	case "COMMITTED":
 		return r.Receipt.Success && r.Receipt.PublicationConfirmed && r.Receipt.PublicationStatus == "PUBLISHED" && r.Receipt.FinalValidation == "verified" && r.Receipt.OutputState == "MATCH" && r.Receipt.OutputSyncConfirmation == "confirmed" && r.CleanupConfirmedAt != ""
 	case "ABORTED":
@@ -84,26 +79,13 @@ func writeRelease(ctx context.Context, tx *sql.Tx, r releaseRecord) error {
 		}
 		finalized = at.UnixNano()
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE releases SET state=?,finalized_at=?,data=? WHERE id=?", r.Receipt.State, finalized, encode(r), r.Receipt.ReleaseID); err != nil {
-		return storageError()
-	}
-	return nil
+	return execAll(ctx, tx, statement{"UPDATE releases SET state=?,finalized_at=?,data=? WHERE id=?", []any{r.Receipt.State, finalized, encode(r), r.Receipt.ReleaseID}})
 }
 
 // saveRelease commits an updated release record in its own transaction.
 func (b *Broker) saveRelease(ctx context.Context, r releaseRecord) error {
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if err = writeRelease(ctx, tx, r); err != nil {
-		return err
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+	// Write the record and its receipt.
+	return b.inTx(ctx, func(tx *sql.Tx) error { return writeRelease(ctx, tx, r) })
 }
 
 // releaseTempName derives the temporary filename for a release generation.
@@ -150,7 +132,7 @@ func (b *Broker) Release(ctx context.Context, jobID, destination, key string) (R
 				if err = b.resumeReleaseLocked(ctx, &r); err != nil {
 					receipt := b.releaseReceipt(r)
 					receipt.Replayed = true
-					return receipt, releaseFailure(errorCodeForRelease(err), 409, receipt)
+					return receipt, releaseFailure(errorCodeForRelease(err), receipt)
 				}
 			}
 		}
@@ -158,9 +140,9 @@ func (b *Broker) Release(ctx context.Context, jobID, destination, key string) (R
 		receipt.Replayed = true
 		switch r.Receipt.State {
 		case "ABORTED":
-			return receipt, releaseFailure("RELEASE_ABORTED", 409, receipt)
+			return receipt, releaseFailure("RELEASE_ABORTED", receipt)
 		case "PUBLISHED_UNVERIFIED":
-			return receipt, releaseFailure("RELEASE_OUTPUT_UNVERIFIED", 409, receipt)
+			return receipt, releaseFailure("RELEASE_OUTPUT_UNVERIFIED", receipt)
 		}
 		return receipt, nil
 	}
@@ -179,8 +161,7 @@ func (b *Broker) Release(ctx context.Context, jobID, destination, key string) (R
 	if !Stage0Passed {
 		return ReleaseReceipt{}, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 	}
-	// Admit the authorization transaction within the database budget.
-	authorization, err := b.currentReleaseAuthorization(ctx, j, func(tx *sql.Tx) error { return b.databaseBudget(tx) })
+	authorization, err := b.currentReleaseAuthorization(ctx, j, b.databaseBudget)
 	if err != nil {
 		return ReleaseReceipt{}, err
 	}
@@ -265,7 +246,7 @@ func (b *Broker) AbortRelease(ctx context.Context, id string) (ReleaseReceipt, e
 	}
 	receipt := b.releaseReceipt(r)
 	if r.Receipt.PublicationConfirmed {
-		return receipt, releaseFailure("RELEASE_ALREADY_PUBLISHED", 409, receipt)
+		return receipt, releaseFailure("RELEASE_ALREADY_PUBLISHED", receipt)
 	}
 	return receipt, nil
 }

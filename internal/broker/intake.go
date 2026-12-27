@@ -22,108 +22,14 @@ func (b *Broker) Submit(ctx context.Context, request Request, body io.Reader) (R
 		return Receipt{}, err
 	}
 	b.mu.Lock()
-	if b.closed {
+	reserved, receipt, err := b.reserveIntakeLocked(ctx, r, fingerprint)
+	if reserved == nil {
 		b.mu.Unlock()
-		return Receipt{}, failure("SERVICE_STOPPING", 503)
+		return receipt, err
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	key := hash("intake\x00" + r.IdempotencyKey)
-	var oldFingerprint, oldID string
-	err = tx.QueryRowContext(ctx, "SELECT fingerprint,job_id FROM intakes WHERE key_hash=?", key).Scan(&oldFingerprint, &oldID)
-	if err == nil {
-		j, e := readJob(ctx, tx, oldID)
-		tx.Rollback()
-		b.mu.Unlock()
-		if e != nil {
-			return Receipt{}, e
-		}
-		receipt := receiptFor(j, true)
-		if fingerprint != oldFingerprint {
-			return receipt, &Error{Code: "IDEMPOTENCY_CONFLICT", Status: 409, Receipt: &receipt}
-		}
-		if j.IntakeStatus == "FAILED" || j.IntakeStatus == "CANCELLED" {
-			return receipt, &Error{Code: "INTAKE_TERMINAL_WITHOUT_INPUT", Status: 409, Receipt: &receipt}
-		}
-		return receipt, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	var tombstone string
-	err = tx.QueryRowContext(ctx, "SELECT job_id FROM tombstones WHERE key_hash=?", key).Scan(&tombstone)
-	if err == nil {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, failure("KEY_EXPIRED", 409)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	var outstanding int
-	var queued int
-	var charged int64
-	if tx.QueryRowContext(ctx, "SELECT count(*) FROM reservations").Scan(&outstanding) != nil || tx.QueryRowContext(ctx, "SELECT coalesce(sum(size),0) FROM objects WHERE available=1").Scan(&charged) != nil {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	if r.SourceKind != "url" && (len(b.active) > 0 || outstanding > 0) {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, failure("RESOURCE_BUSY", 429)
-	}
-	if tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM scan_queue)+(SELECT count(*) FROM update_waiters)").Scan(&queued) != nil {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	if queued+outstanding >= 20 {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, failure("RESOURCE_BUSY", 429)
-	}
-	if charged+b.reservedInputBytes(int64(outstanding))+r.inputLimit() > OriginalBudget {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, failure("QUOTA_EXCEEDED", 507)
-	}
-	if err = b.admission(tx, r.inputLimit()); err != nil {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, err
-	}
-	created := time.Now().UTC()
-	j := Job{SchemaVersion: "4", JobID: newID("job"), Phase: "ACQUIRING", Verdict: "UNDECIDED", IntakeStatus: "ACQUIRING", ReasonCodes: []string{}, ExecutionErrors: []string{}, CreatedAt: created.Format(time.RFC3339Nano), Coverage: pendingCoverage(), ConfirmedRejections: []RejectionEvidence{}, RuntimeCleanupComplete: true}
-	j.ParallelScan = r.ParallelScan
+	j := reserved.job
 	if r.SourceKind == "url" {
-		j.Phase = "QUEUED"
-		j.IntakeStatus = "RESERVED"
-	}
-	objectID := newID("object")
-	if _, err = tx.ExecContext(ctx, "INSERT INTO jobs(id,created,data) VALUES(?,?,?)", j.JobID, created.UnixNano(), encode(j)); err == nil {
-		_, err = tx.ExecContext(ctx, "INSERT INTO intakes(key_hash,fingerprint,job_id) VALUES(?,?,?)", key, fingerprint, j.JobID)
-	}
-	if err == nil {
-		_, err = tx.ExecContext(ctx, "INSERT INTO reservations(job_id,object_id) VALUES(?,?)", j.JobID, objectID)
-	}
-	if err == nil {
-		_, err = tx.ExecContext(ctx, "INSERT INTO intake_metadata(job_id,data) VALUES(?,?)", j.JobID, encode(metadataFor(r)))
-	}
-	if err != nil || tx.Commit() != nil {
-		tx.Rollback()
-		b.mu.Unlock()
-		return Receipt{}, storageError()
-	}
-	if r.SourceKind == "url" {
-		b.urlQueue = append(b.urlQueue, urlIntake{request: r, job: j, objectID: objectID})
+		b.urlQueue = append(b.urlQueue, *reserved)
 		b.startNextURLLocked()
 		b.mu.Unlock()
 		return receiptFor(j, false), nil
@@ -133,7 +39,74 @@ func (b *Broker) Submit(ctx context.Context, request Request, body io.Reader) (R
 	run := &ingestRun{cancel: func() { stopCause(context.Canceled) }, stopCause: stopCause, done: make(chan struct{}), extra: r.inputLimit() - MaxInputBytes}
 	b.active[j.JobID] = run
 	b.mu.Unlock()
-	return b.acquireInput(runCtx, r, body, j, objectID, run)
+	return b.acquireInput(runCtx, r, body, j, reserved.objectID, run)
+}
+
+// reserveIntakeLocked records a new job and its reservation, or returns the receipt of the job that already used the key.
+func (b *Broker) reserveIntakeLocked(ctx context.Context, r Request, fingerprint string) (*urlIntake, Receipt, error) {
+	if b.closed {
+		return nil, Receipt{}, failure("SERVICE_STOPPING", 503)
+	}
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, Receipt{}, storageError()
+	}
+	defer tx.Rollback()
+	key := hash("intake\x00" + r.IdempotencyKey)
+	var oldFingerprint, oldID string
+	err = tx.QueryRowContext(ctx, "SELECT fingerprint,job_id FROM intakes WHERE key_hash=?", key).Scan(&oldFingerprint, &oldID)
+	if err == nil {
+		j, e := readJob(ctx, tx, oldID)
+		if e != nil {
+			return nil, Receipt{}, e
+		}
+		receipt := receiptFor(j, true)
+		if fingerprint != oldFingerprint {
+			return nil, receipt, &Error{Code: "IDEMPOTENCY_CONFLICT", Status: 409, Receipt: &receipt}
+		}
+		if j.IntakeStatus == "FAILED" || j.IntakeStatus == "CANCELLED" {
+			return nil, receipt, &Error{Code: "INTAKE_TERMINAL_WITHOUT_INPUT", Status: 409, Receipt: &receipt}
+		}
+		return nil, receipt, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, Receipt{}, storageError()
+	}
+	var expired bool
+	var outstanding, queued int
+	var charged int64
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tombstones WHERE key_hash=?),(SELECT count(*) FROM reservations),
+ (SELECT count(*) FROM scan_queue)+(SELECT count(*) FROM update_waiters),(SELECT coalesce(sum(size),0) FROM objects WHERE available=1)`, key).Scan(&expired, &outstanding, &queued, &charged) != nil {
+		return nil, Receipt{}, storageError()
+	}
+	if expired {
+		return nil, Receipt{}, failure("KEY_EXPIRED", 409)
+	}
+	if r.SourceKind != "url" && (len(b.active) > 0 || outstanding > 0) || queued+outstanding >= 20 {
+		return nil, Receipt{}, failure("RESOURCE_BUSY", 429)
+	}
+	if charged+b.reservedInputBytes(int64(outstanding))+r.inputLimit() > OriginalBudget {
+		return nil, Receipt{}, failure("QUOTA_EXCEEDED", 507)
+	}
+	if err = b.admission(tx, r.inputLimit()); err != nil {
+		return nil, Receipt{}, err
+	}
+	created := time.Now().UTC()
+	j := Job{SchemaVersion: "4", JobID: newID("job"), Phase: "ACQUIRING", Verdict: "UNDECIDED", IntakeStatus: "ACQUIRING", ReasonCodes: []string{}, ExecutionErrors: []string{}, CreatedAt: created.Format(time.RFC3339Nano), Coverage: pendingCoverage(), ConfirmedRejections: []RejectionEvidence{}, RuntimeCleanupComplete: true}
+	j.ParallelScan = r.ParallelScan
+	if r.SourceKind == "url" {
+		j.Phase = "QUEUED"
+		j.IntakeStatus = "RESERVED"
+	}
+	objectID := newID("object")
+	if execAll(ctx, tx,
+		statement{"INSERT INTO jobs(id,created,data) VALUES(?,?,?)", []any{j.JobID, created.UnixNano(), encode(j)}},
+		statement{"INSERT INTO intakes(key_hash,fingerprint,job_id) VALUES(?,?,?)", []any{key, fingerprint, j.JobID}},
+		statement{"INSERT INTO reservations(job_id,object_id) VALUES(?,?)", []any{j.JobID, objectID}},
+		statement{"INSERT INTO intake_metadata(job_id,data) VALUES(?,?)", []any{j.JobID, encode(metadataFor(r))}}) != nil || tx.Commit() != nil {
+		return nil, Receipt{}, storageError()
+	}
+	return &urlIntake{request: r, job: j, objectID: objectID}, Receipt{}, nil
 }
 
 // acquireInput copies the input, verifies its size and digest and advances the intake receipt.
@@ -462,27 +435,20 @@ func (b *Broker) failIntakeLocked(jobID, objectID string, cause error, consumed 
 		}
 		b.recoveryBlocked = true
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		b.recoveryBlocked = true
-		return Receipt{}, storageError()
-	}
-	defer tx.Rollback()
-	if !wasTerminal {
-		if err = writeJob(ctx, tx, j); err != nil {
-			b.recoveryBlocked = true
-			return Receipt{}, storageError()
+	// Record the failure, and free the reservation only after the partial files are gone.
+	if err = b.inTx(ctx, func(tx *sql.Tx) error {
+		if !wasTerminal {
+			if err := writeJob(ctx, tx, j); err != nil {
+				return err
+			}
 		}
-	}
-	if cleaned {
-		if _, err = tx.Exec("DELETE FROM reservations WHERE job_id=?", jobID); err != nil {
-			b.recoveryBlocked = true
-			return Receipt{}, storageError()
+		if !cleaned {
+			return nil
 		}
-	}
-	if tx.Commit() != nil {
+		return execAll(ctx, tx, statement{"DELETE FROM reservations WHERE job_id=?", []any{jobID}})
+	}); err != nil {
 		b.recoveryBlocked = true
-		return Receipt{}, storageError()
+		return Receipt{}, err
 	}
 	receipt := receiptFor(j, false)
 	receipt.BodyConsumed = consumed
@@ -492,53 +458,23 @@ func (b *Broker) failIntakeLocked(jobID, objectID string, cause error, consumed 
 // commitInput commits the verified original and advances the job to scanning.
 func (b *Broker) commitInput(jobID, objectID, digest string, size int64) (Job, error) {
 	ctx := context.Background()
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Job{}, storageError()
-	}
-	defer tx.Rollback()
-	j, err := readJob(ctx, tx, jobID)
-	if err != nil {
-		return Job{}, err
-	}
-	j.InputReceipt = &InputReceipt{ObjectID: objectID, SHA256: digest, ByteSize: size, ContentAvailable: true}
-	j.IntakeStatus = "COMMITTED"
-	j.AttemptID = newID("attempt")
-	j.Phase = "FINISHED"
-	j.Verdict = "HOLD"
-	j.ReasonCodes = []string{"INCOMPLETE_REQUIRED_CHECKS"}
-	j.ExecutionErrors = []string{}
-	j.FinishedAt = nowText()
-	j.Coverage = pendingCoverage()
-	j.ConfirmedRejections = []RejectionEvidence{}
-	j.RuntimeCleanupComplete = true
-	if b.config.VM != nil {
-		j.Phase = "QUEUED_FOR_SCAN"
-		j.Verdict = "UNDECIDED"
-		j.ReasonCodes = []string{}
-		j.FinishedAt = ""
-		j.RuntimeCleanupComplete = false
-	}
-
-	if _, err = tx.Exec("INSERT INTO objects(id,job_id,sha256,size,available) VALUES(?,?,?,?,1)", objectID, jobID, digest, size); err != nil {
-		return Job{}, storageError()
-	}
-	if _, err = tx.Exec("INSERT INTO attempts(id,job_id,data) VALUES(?,?,?)", j.AttemptID, jobID, encode(j)); err != nil {
-		return Job{}, storageError()
-	}
-	if b.config.VM != nil {
-		if _, err = tx.Exec("INSERT INTO scan_queue(job_id,attempt_id) VALUES(?,?)", jobID, j.AttemptID); err != nil {
-			return Job{}, storageError()
+	var j Job
+	// Store the original, queue its first attempt and free the reservation together.
+	if err := b.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if j, err = readJob(ctx, tx, jobID); err != nil {
+			return err
 		}
-	}
-	if err = writeJob(ctx, tx, j); err != nil {
-		return Job{}, storageError()
-	}
-	if _, err = tx.Exec("DELETE FROM reservations WHERE job_id=?", jobID); err != nil {
-		return Job{}, storageError()
-	}
-	if tx.Commit() != nil {
-		return Job{}, storageError()
+		j.InputReceipt = &InputReceipt{ObjectID: objectID, SHA256: digest, ByteSize: size, ContentAvailable: true}
+		j.IntakeStatus = "COMMITTED"
+		if j, err = b.queueAttempt(ctx, tx, j); err != nil {
+			return err
+		}
+		return execAll(ctx, tx,
+			statement{"INSERT INTO objects(id,job_id,sha256,size,available) VALUES(?,?,?,?,1)", []any{objectID, jobID, digest, size}},
+			statement{"DELETE FROM reservations WHERE job_id=?", []any{jobID}})
+	}); err != nil {
+		return Job{}, err
 	}
 	b.wakeScan()
 	return j, nil

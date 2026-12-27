@@ -2,11 +2,12 @@
 package verification
 
 import (
-	"database/sql"
+	"bytes"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 var intakeA = []byte("FileGate synthetic original A for intake recovery.\n")
 var intakeB = []byte("FileGate synthetic replacement B must not replace A.\n")
 var intakeCrashes = []string{"before-complete", "after-complete", "after-link", "after-objects-sync", "after-partial-unlink", "before-commit", "after-commit"}
-var intakeCases = append(append([]string{}, intakeCrashes...), "delete-failed", "delete-cancelled", "terminal-complete-proof", "db-complete-failed", "db-job-failed", "admission-pressure")
+var intakeCases = slices.Concat(intakeCrashes, []string{"delete-failed", "delete-cancelled", "terminal-complete-proof", "db-complete-failed", "db-job-failed", "admission-pressure"})
 
 // init registers the intake recovery suite.
 func init() { Register("intake-recovery", runIntakeRecovery) }
@@ -55,66 +56,24 @@ func (s *intakeSuite) mode(value string) {
 }
 
 // observe stores a labeled intake observation.
-func (s *intakeSuite) observe(label string, value any) any {
+func (s *intakeSuite) observe(label string, value any) {
 	s.observations[label] = value
 	WriteJSON(filepath.Join(s.out, "observations.json"), s.observations)
-	return value
-}
-
-// sql runs a statement against the isolated recovery database.
-func (s *intakeSuite) sql(statement string, args ...any) {
-	db, err := sql.Open("sqlite3", filepath.Join(s.h.Data, "state.sqlite"))
-	Must(err)
-	defer db.Close()
-	_, err = db.Exec(statement, args...)
-	Must(err)
 }
 
 // snapshot records the recovery database and file state.
 func (s *intakeSuite) snapshot(label string) Object {
-	db, err := sql.Open("sqlite3", "file:"+filepath.Join(s.h.Data, "state.sqlite")+"?mode=ro")
-	Must(err)
-	defer db.Close()
 	result := Object{}
 	for _, table := range []string{"jobs", "intakes", "attempts", "objects", "reservations", "runtime_runs", "resource_pins", "scan_queue"} {
-		rows, err := db.Query("SELECT * FROM " + table)
-		Must(err)
-		columns, err := rows.Columns()
-		Must(err)
-		values := []any{}
-		for rows.Next() {
-			data := make([]any, len(columns))
-			pointers := make([]any, len(columns))
-			for i := range data {
-				pointers[i] = &data[i]
-			}
-			Must(rows.Scan(pointers...))
-			value := Object{}
-			for i, column := range columns {
-				item := data[i]
-				if raw, ok := item.([]byte); ok {
-					item = string(raw)
-				}
-				if column == "data" && (table == "jobs" || table == "attempts") {
-					item = Decode([]byte(item.(string)))
-				}
-				value[column] = item
-			}
-			values = append(values, value)
-		}
-		Must(rows.Err())
-		Must(rows.Close())
-		result[table] = values
+		result[table] = s.h.Rows("SELECT * FROM " + table)
 	}
 	for _, directory := range []string{"objects", "partial"} {
-		files := []any{}
-		entries, err := os.ReadDir(filepath.Join(s.h.Data, directory))
-		Must(err)
-		for _, entry := range entries {
-			path := filepath.Join(s.h.Data, directory, entry.Name())
+		files := []Object{}
+		for _, name := range entryNames(filepath.Join(s.h.Data, directory)) {
+			path := filepath.Join(s.h.Data, directory, name)
 			var stat unix.Stat_t
 			Must(unix.Stat(path, &stat))
-			files = append(files, Object{"name": entry.Name(), "bytes": stat.Size, "sha256": FileDigest(path), "device": uint64(stat.Dev), "inode": stat.Ino, "mode": stat.Mode & 07777})
+			files = append(files, Object{"name": name, "bytes": stat.Size, "sha256": FileDigest(path), "device": uint64(stat.Dev), "inode": stat.Ino, "mode": stat.Mode & 07777})
 		}
 		result[directory+"_files"] = files
 	}
@@ -234,22 +193,14 @@ func (s *intakeSuite) crash() {
 		}
 		h.Check("completion_proof_boundary", Str(reserved, "complete_sha") == expected)
 	}
-	expectedPartial := s.name == "before-complete" || s.name == "after-complete" || s.name == "after-link" || s.name == "after-objects-sync"
-	expectedOriginal := s.name != "before-complete" && s.name != "after-complete"
+	files := map[string]struct{ partial, original int }{"before-complete": {1, 0}, "after-complete": {1, 0}, "after-link": {1, 1}, "after-objects-sync": {1, 1}, "after-partial-unlink": {0, 1}, "before-commit": {0, 1}, "after-commit": {0, 1}}[s.name]
 	partial, objects := List(before, "partial_files"), List(before, "objects_files")
 	matches := true
-	for _, row := range append(append([]any{}, partial...), objects...) {
+	for _, row := range slices.Concat(partial, objects) {
 		matches = matches && Str(row, "name") == objectID && Str(row, "sha256") == Digest(intakeA) && Int(row, "bytes") == int64(len(intakeA))
 	}
-	pc, oc := 0, 0
-	if expectedPartial {
-		pc = 1
-	}
-	if expectedOriginal {
-		oc = 1
-	}
-	h.Check("filesystem_boundary", len(partial) == pc && len(objects) == oc && matches)
-	if expectedPartial && expectedOriginal {
+	h.Check("filesystem_boundary", len(partial) == files.partial && len(objects) == files.original && matches)
+	if files.partial == 1 && files.original == 1 {
 		h.Check("published_link_same_inode", Equal(Get(partial[0], "device"), Get(objects[0], "device")) && Equal(Get(partial[0], "inode"), Get(objects[0], "inode")))
 	}
 	s.mode("normal")
@@ -282,22 +233,9 @@ func (s *intakeSuite) deletion() {
 		var c net.Conn
 		var id string
 		metadata, c, id = h.BeginPartial(s.name)
-		deadline := time.Now().Add(3 * time.Second)
-		var before Object
-		one := false
-		for {
-			before = h.CapacitySnapshot(id, "")
-			one = false
-			for _, size := range Map(before, "partial_files") {
-				one = Int(Object{"v": size}, "v") == 1
-			}
-			if len(Map(before, "partial_files")) == 1 && one || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+		before := h.waitPartial(id)
 		s.observe("before_cancel", before)
-		h.Check("cancel_after_partial_write", len(Map(before, "partial_files")) == 1 && one && len(Get(before, "reserved_objects").([]string)) == 1)
+		h.Check("cancel_after_partial_write", singleBytePartial(before) && len(Get(before, "reserved_objects").([]string)) == 1)
 		status, cancel := h.Request("POST", "/v1/jobs/"+id+"/cancel", Object{}, nil, nil)
 		s.observe("cancel_response", []any{status, cancel})
 		job = h.WaitJob(id, true)
@@ -306,8 +244,8 @@ func (s *intakeSuite) deletion() {
 		expected, phase = "CANCELLED", "CANCELLED"
 	} else {
 		metadata = s.metadata(Digest(intakeB))
-		status, response := s.upload(metadata, intakeA)
-		value = response
+		var status int
+		status, value = s.upload(metadata, intakeA)
 		s.observe("hash_mismatch_response", Object{"status": status, "value": value})
 		h.Check("hash_mismatch_rejected", status == 409 && ErrorCode(value) == "INPUT_HASH_MISMATCH")
 		job = Map(value, "error", "receipt", "job")
@@ -320,7 +258,7 @@ func (s *intakeSuite) deletion() {
 	s.blocked("cleanup_pending")
 	h.Stop(false)
 	if s.name == "terminal-complete-proof" {
-		s.sql("UPDATE reservations SET complete_sha=?,complete_size=?", Digest(intakeA), len(intakeA))
+		h.Exec("UPDATE reservations SET complete_sha=?,complete_size=?", Digest(intakeA), len(intakeA))
 		s.observe("fixture_terminal_completion_marker", Object{"sha256": Digest(intakeA), "bytes": len(intakeA), "scope": "isolated fixture DB negative; a terminal failed intake must never publish even with a complete marker"})
 	}
 	s.start()
@@ -344,7 +282,7 @@ func (s *intakeSuite) databaseFailure() {
 	if complete {
 		statement = "CREATE TRIGGER intake_fixture_failure BEFORE UPDATE OF complete_sha ON reservations BEGIN SELECT RAISE(FAIL,'synthetic_complete_failure'); END"
 	}
-	s.sql(statement)
+	s.h.Exec(statement)
 	s.observe("fixture_trigger", statement)
 	expected := Digest(intakeB)
 	if complete {
@@ -363,7 +301,7 @@ func (s *intakeSuite) databaseFailure() {
 	s.h.Check("uncommitted_failure_not_terminal", Str(job, "phase") == "ACQUIRING" && Get(job, "input_receipt") == nil)
 	s.blocked("database_failure")
 	s.replay(metadata, job, 202)
-	s.sql("DROP TRIGGER intake_fixture_failure")
+	s.h.Exec("DROP TRIGGER intake_fixture_failure")
 	s.h.Stop(false)
 	s.start()
 	settled := s.settled(s.snapshot("after_sqlite_recovery"), false)
@@ -379,8 +317,8 @@ func (s *intakeSuite) admission() {
 	s.observe("capacity_rejection", Object{"status": status, "value": value})
 	before := s.snapshot("before_reservation_rejection")
 	empty := true
-	for _, rows := range before {
-		empty = empty && len(rows.([]any)) == 0
+	for name := range before {
+		empty = empty && len(List(before, name)) == 0
 	}
 	s.h.Check("pre_reservation_capacity_rejection_consumes_no_key", status == 507 && ErrorCode(value) == "DISK_PRESSURE" && empty)
 	s.mode("normal")
@@ -393,21 +331,7 @@ func (s *intakeSuite) admission() {
 
 // runIntakeRecovery runs the selected intake recovery cases in isolated state.
 func runIntakeRecovery(h *Harness) {
-	if h.Binary == "" {
-		h.Binary = filepath.Join(h.Out, "filegate")
-	}
-	selected := h.Cases
-	if len(selected) == 0 {
-		selected = intakeCases
-	}
-	known, seen := map[string]bool{}, map[string]bool{}
-	for _, name := range intakeCases {
-		known[name] = true
-	}
-	for _, name := range selected {
-		h.Check("intake_case_"+name, known[name] && !seen[name])
-		seen[name] = true
-	}
+	selected := selectCases(h, intakeCases)
 	h.Record["scope"] = "actual intake service and SQLite crash/recovery with isolated faults; no VM"
 	h.Record["selected_cases"] = selected
 	h.Record["vm_started"] = false
@@ -419,11 +343,7 @@ func runIntakeRecovery(h *Harness) {
 	records := []Object{}
 	for _, name := range selected {
 		fmt.Println(string(Encoded(Object{"event": "STARTING_CASE", "case": name})))
-		directory := filepath.Join(h.Temporary, name)
-		Must(os.Mkdir(directory, 0700))
-		sub := &Harness{Options: h.Options, Data: filepath.Join(directory, "data"), InputDirectory: filepath.Join(directory, "inputs"), Socket: filepath.Join(directory, "data/filegate.sock"), Record: Object{}}
-		sub.Binary = h.Binary
-		Must(os.Mkdir(sub.InputDirectory, 0700))
+		sub := h.newCase(filepath.Join(h.Temporary, name))
 		out := filepath.Join(h.Out, name)
 		Must(os.Mkdir(out, 0700))
 		suite := &intakeSuite{sub, name, out, h.Out, Object{}}
@@ -443,12 +363,8 @@ func runIntakeRecovery(h *Harness) {
 			defer sub.Stop(true)
 			suite.mode("normal")
 			suite.start()
-			crash := false
-			for _, value := range intakeCrashes {
-				crash = crash || value == name
-			}
 			switch {
-			case crash:
+			case slices.Contains(intakeCrashes, name):
 				suite.crash()
 			case strings.HasPrefix(name, "delete-") || name == "terminal-complete-proof":
 				suite.deletion()
@@ -458,12 +374,7 @@ func runIntakeRecovery(h *Harness) {
 				suite.admission()
 			}
 			sub.Stop(false)
-			outputBytes := 0
-			for _, body := range sub.Logs {
-				outputBytes += len(body)
-			}
-			sub.Record["service_output_bytes"] = outputBytes
-			sub.Check("service_output_empty", outputBytes == 0)
+			sub.Check("service_output_empty", len(bytes.Join(sub.Logs, nil)) == 0)
 		}()
 		fmt.Println(string(Encoded(Object{"event": "CASE_FINISHED", "case": name})))
 	}

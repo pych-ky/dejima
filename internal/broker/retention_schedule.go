@@ -61,8 +61,7 @@ func (b *Broker) retentionLoop() {
 				b.mu.Unlock()
 				return
 			}
-			var reason *Error
-			if errors.As(err, &reason) && (reason.Code == "RESOURCE_BUSY" || reason.Code == "HOST_RESOURCE_PRESSURE" || reason.Code == "RESOURCE_MONITOR_FAILED") {
+			if reason, ok := errors.AsType[*Error](err); ok && (reason.Code == "RESOURCE_BUSY" || reason.Code == "HOST_RESOURCE_PRESSURE" || reason.Code == "RESOURCE_MONITOR_FAILED") {
 				delay = time.Minute
 			} else {
 				b.recoveryBlocked = true
@@ -103,12 +102,9 @@ func (b *Broker) maintenanceUnitAdmit(tx *sql.Tx, transientPages int64) error {
 	if transientPages <= 0 {
 		return nil
 	}
-	var pages, free, size, limit int64
-	ctx := context.Background()
-	if tx.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages) != nil || tx.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free) != nil ||
-		tx.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size) != nil || tx.QueryRowContext(ctx, "PRAGMA max_page_count").Scan(&limit) != nil ||
-		size != 4096 || limit != 32768 || pages < 1 || free < 0 || free > pages {
-		return storageError()
+	pages, free, size, limit, err := databasePageUsage(tx)
+	if err != nil {
+		return err
 	}
 	if (pages-free+transientPages)*size > limit*size-(16<<20) && free < transientPages {
 		return errMaintenanceTransient
@@ -137,19 +133,17 @@ func (b *Broker) quiescentCopyAdmit(tx *sql.Tx, transientPages int64) error {
 }
 
 // maintenanceTx writes one new optional maintenance unit after admitting it in the same immediate transaction.
-func (b *Broker) maintenanceTx(ctx context.Context, transientPages int64, write func(*sql.Tx) error) error {
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if err = b.maintenanceUnitAdmit(tx, transientPages); err != nil {
-		return err
-	}
-	if write(tx) != nil || tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+func (b *Broker) maintenanceTx(ctx context.Context, write func(*sql.Tx) error) error {
+	// Admit the unit before its first write.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := b.maintenanceUnitAdmit(tx, 0); err != nil {
+			return err
+		}
+		if write(tx) != nil {
+			return storageError()
+		}
+		return nil
+	})
 }
 
 // rewritePages is the temporary page need of rewriting a stored row of n bytes: the new overflow chain (4,092 bytes per

@@ -6,19 +6,6 @@ import (
 	"strings"
 )
 
-// workspace normalizes a guest workspace observation.
-func workspace(value any) (object, error) {
-	m, ok := value.(object)
-	if !ok || m["event"] != "workspace" || !integer(m["free_bytes"], 0, 1<<32) || !integer(m["free_inodes"], 0, 1<<20) || m["reason"] != nil && !oneOf(m["reason"], "", "WORKSPACE_LIMIT", "WORKSPACE_IO_ERROR", "RESOURCE_MONITOR_FAILED", "WORKSPACE_CONFIGURATION_ERROR") {
-		return nil, errInvalid
-	}
-	reason := m["reason"]
-	if reason == "" {
-		reason = nil
-	}
-	return object{"event": "workspace", "free_bytes": m["free_bytes"], "free_inodes": m["free_inodes"], "reason": reason}, nil
-}
-
 // mounts checks the mount report against the update profile.
 func mounts(value any) bool {
 	text, ok := value.(string)
@@ -28,11 +15,11 @@ func mounts(value any) bool {
 	expected := map[string]string{"/": "overlay", "/.base": "ext4", "/.definitions": "ext4", "/.work": "ext4", "/job": "ext4", "/dev": "devtmpfs", "/proc": "proc", "/sys": "sysfs", "/dev/shm": "tmpfs"}
 	found := map[string]bool{}
 	for line := range strings.SplitSeq(strings.TrimSuffix(text, "\n"), "\n") {
-		parts := strings.SplitN(line, " - ", 2)
-		if len(parts) != 2 {
+		frontPart, backPart, ok := strings.Cut(line, " - ")
+		if !ok {
 			return false
 		}
-		front, back := strings.Fields(parts[0]), strings.Fields(parts[1])
+		front, back := strings.Fields(frontPart), strings.Fields(backPart)
 		if len(front) < 6 || len(back) < 3 {
 			return false
 		}

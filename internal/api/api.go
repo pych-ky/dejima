@@ -285,12 +285,8 @@ func DecodeObject(body []byte, value any) error {
 	if err := decoder.Decode(value); err != nil {
 		return err
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return errors.New("TRAILING_JSON")
-		}
-		return err
+	if decoder.Decode(new(any)) != io.EOF {
+		return errors.New("TRAILING_JSON")
 	}
 	return nil
 }
@@ -309,8 +305,8 @@ func brokerError(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return false
 	}
-	var failure *broker.Error
-	if !errors.As(err, &failure) {
+	failure, ok := errors.AsType[*broker.Error](err)
+	if !ok {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", nil)
 		return true
 	}

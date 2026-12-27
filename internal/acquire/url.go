@@ -235,8 +235,7 @@ func normalizedError(ctx context.Context, err error) error {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return Error("DOWNLOAD_CANCELLED")
 	}
-	var timeout net.Error
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+	if timeout, ok := errors.AsType[net.Error](err); errors.Is(ctx.Err(), context.DeadlineExceeded) || ok && timeout.Timeout() {
 		return Error("DOWNLOAD_TIMEOUT")
 	}
 	return Error("DOWNLOAD_INCOMPLETE")

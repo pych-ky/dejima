@@ -133,6 +133,6 @@ func releaseResponseReceipt(receipt ReleaseReceipt) ReleaseReceipt {
 }
 
 // releaseFailure returns the release reason and receipt in a broker error.
-func releaseFailure(code string, status int, receipt ReleaseReceipt) error {
-	return &Error{Code: code, Status: status, ReleaseReceipt: &receipt}
+func releaseFailure(code string, receipt ReleaseReceipt) error {
+	return &Error{Code: code, Status: 409, ReleaseReceipt: &receipt}
 }

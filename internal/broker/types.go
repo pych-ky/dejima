@@ -1,18 +1,15 @@
 // Job, intake and coverage contracts returned by the broker.
 package broker
 
-import (
-	"fmt"
-
-	"filegate.local/filegate/internal/inspect"
-)
+import "filegate.local/filegate/internal/inspect"
 
 const (
-	MaxInputBytes          = inspect.InputLimit
-	MaxParallelBytes       = inspect.AVInputLimit
-	OriginalBudget   int64 = 5 << 30
-	SafetyMargin     int64 = 2 << 30
-	Stage0Passed           = true
+	MaxInputBytes               = inspect.InputLimit
+	MaxParallelBytes            = inspect.AVInputLimit
+	OriginalBudget        int64 = 5 << 30
+	SafetyMargin          int64 = 2 << 30
+	managementPoolReserve int64 = (128 + 64 + 1 + 128 + 128) << 20
+	Stage0Passed                = true
 )
 
 type Config struct {
@@ -178,6 +175,3 @@ func receiptFor(j Job, replayed bool) Receipt {
 	}
 	return Receipt{SchemaVersion: "4", JobID: j.JobID, IntakeStatus: j.IntakeStatus, Replayed: replayed, InputReceipt: j.InputReceipt, Job: j, HTTPStatus: status}
 }
-
-// newID generates an identifier with the given resource prefix.
-func newID(prefix string) string { return fmt.Sprintf("%s_%s", prefix, randomID()) }

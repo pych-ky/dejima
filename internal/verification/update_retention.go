@@ -2,12 +2,12 @@
 package verification
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,57 +52,28 @@ type retentionAdoption struct {
 	DefinitionImage updatecontrol.DefinitionImageManifest `json:"definition_image"`
 }
 
-// retentionSQL runs a fixture statement against the update database.
-func retentionSQL(h *Harness, query string, args ...any) {
-	db, err := sql.Open("sqlite3", filepath.Join(h.Data, "state.sqlite"))
-	Must(err)
-	defer db.Close()
-	_, err = db.Exec(query, args...)
-	Must(err)
-}
-
 // retentionSnapshot records update retention state and artifacts.
 func retentionSnapshot(h *Harness) Object {
-	rows := h.Query("SELECT data FROM update_control")
-	var raw string
-	switch data := rows[0][0].(type) {
-	case []byte:
-		raw = string(data)
-	case string:
-		raw = data
-	default:
-		panic(Failure{"CONTROL_RAW_TYPE_INVALID"})
+	retention := h.Rows("SELECT update_id,resolved_at,definition_removed,runtime_removed,pending,reason FROM update_retention ORDER BY update_id")
+	for _, row := range retention {
+		if pending := Str(row, "pending"); pending != "" {
+			row["pending"] = Decode([]byte(pending))
+		} else {
+			row["pending"] = nil
+		}
 	}
-	result := Object{"control_raw": raw, "attempts": QueryObjects(h, "SELECT data FROM update_attempts ORDER BY id"), "integrity": h.Query("PRAGMA integrity_check")[0][0]}
-	runtime := []any{}
-	for _, row := range h.Query("SELECT update_id,state FROM update_runtime ORDER BY update_id") {
-		runtime = append(runtime, row)
-	}
-	result["runtime"] = runtime
 	adoptions := []any{}
 	for _, row := range h.Query("SELECT update_id FROM update_adoptions ORDER BY update_id") {
 		adoptions = append(adoptions, row[0])
 	}
-	result["adoptions"] = adoptions
-	retention := []any{}
-	for _, row := range h.Query("SELECT update_id,resolved_at,definition_removed,runtime_removed,pending,reason FROM update_retention ORDER BY update_id") {
-		var pending any
-		if row[4] != nil {
-			switch data := row[4].(type) {
-			case []byte:
-				if len(data) > 0 {
-					pending = Decode(data)
-				}
-			case string:
-				if data != "" {
-					pending = Decode([]byte(data))
-				}
-			}
-		}
-		retention = append(retention, Object{"update_id": row[0], "resolved_at": row[1], "definition_removed": row[2], "runtime_removed": row[3], "pending": pending, "reason": row[5]})
+	return Object{
+		"control_raw": h.Query("SELECT CAST(data AS TEXT) FROM update_control")[0][0],
+		"attempts":    QueryObjects(h, "SELECT data FROM update_attempts ORDER BY id"),
+		"integrity":   h.Query("PRAGMA integrity_check")[0][0],
+		"runtime":     h.Query("SELECT update_id,state FROM update_runtime ORDER BY update_id"),
+		"adoptions":   adoptions,
+		"retention":   retention,
 	}
-	result["retention"] = retention
-	return result
 }
 
 // retentionAttempt seeds an update attempt at the selected age.
@@ -205,9 +176,9 @@ func retentionGeneration(h *Harness, id string, clock updatecontrol.Clock, snaps
 	for name, value := range map[string]any{"watchdog/results.json": native, "stop-proof.json": proof, "slot-owner.json": slot, "cleanup-intent.json": intent, "cleanup-complete.json": complete, "native-intent.json": Object{"config": Object{"owner_kind": "update", "continuous_start_ns": clock.ContinuousNS, "continuous_deadline_ns": a.DeadlineContinuousNS}}, "update-complete.json": receipt} {
 		Write(filepath.Join(runtime, "output", name), Encoded(value))
 	}
-	retentionSQL(h, "INSERT INTO update_attempts VALUES(?,?,0)", id, Encoded(a))
-	retentionSQL(h, "INSERT INTO update_runtime VALUES(?,?,?,'FINISHED')", id, runtime, strings.Repeat("b", 64))
-	retentionSQL(h, "INSERT INTO update_adoptions VALUES(?,?)", id, Encoded(adoption))
+	h.Exec("INSERT INTO update_attempts VALUES(?,?,0)", id, Encoded(a))
+	h.Exec("INSERT INTO update_runtime VALUES(?,?,?,'FINISHED')", id, runtime, strings.Repeat("b", 64))
+	h.Exec("INSERT INTO update_adoptions VALUES(?,?)", id, Encoded(adoption))
 	return updatecontrol.DefinitionSet{UpdateID: id, Generation: 1, Confirmed: clock, ManifestSHA256: adoption.ManifestSHA, ImageManifestSHA256: Digest(Encoded(imageManifest))}
 }
 
@@ -240,8 +211,8 @@ func retentionSeed(h *Harness) (string, string, string, Object, updatecontrol.Cl
 	control["generation"] = 3
 	control["last_update_id"] = last
 	control["definition"] = definition
-	retentionSQL(h, "INSERT INTO update_attempts VALUES(?,?,0)", last, Encoded(retentionAttempt(last, clock, true, false)))
-	retentionSQL(h, "UPDATE update_control SET data=?", Encoded(control))
+	h.Exec("INSERT INTO update_attempts VALUES(?,?,0)", last, Encoded(retentionAttempt(last, clock, true, false)))
+	h.Exec("UPDATE update_control SET data=?", Encoded(control))
 	return old, current, last, job, clock
 }
 
@@ -264,18 +235,7 @@ func retentionFaultBuild(h *Harness, fault string) string {
 
 // runUpdateRetention runs the selected retention and cleanup cases.
 func runUpdateRetention(h *Harness) {
-	selected := h.Cases
-	if len(selected) == 0 {
-		selected = updateRetentionCases
-	}
-	known, seen := map[string]bool{}, map[string]bool{}
-	for _, name := range updateRetentionCases {
-		known[name] = true
-	}
-	for _, name := range selected {
-		h.Check("retention_case_"+name, known[name] && !seen[name])
-		seen[name] = true
-	}
+	selected := selectCases(h, updateRetentionCases)
 	h.Record["scope"] = "synthetic SQLite adoption/stop history; real local service and filesystem retention only; no VM, network, official signature or adoption acceptance"
 	h.Record["synthetic_image_digest_fields"] = true
 	h.Record["selected_cases"] = selected
@@ -286,11 +246,8 @@ func runUpdateRetention(h *Harness) {
 	records := []Object{}
 	h.Record["retain_state"] = true
 	for _, name := range selected {
-		directory := filepath.Join(h.Temporary, name)
-		Must(os.Mkdir(directory, 0700))
-		sub := &Harness{Options: h.Options, Data: filepath.Join(directory, "data"), InputDirectory: filepath.Join(directory, "inputs"), Socket: filepath.Join(directory, "data/filegate.sock"), Record: Object{}}
+		sub := h.newCase(filepath.Join(h.Temporary, name))
 		sub.Binary = faulted
-		Must(os.Mkdir(sub.InputDirectory, 0700))
 		out := filepath.Join(h.Out, name)
 		Must(os.Mkdir(out, 0700))
 		evidence := Object{}
@@ -299,16 +256,7 @@ func runUpdateRetention(h *Harness) {
 			// Stop the case and preserve its retained state.
 			defer func() {
 				failure := recover()
-				// Run broker cleanup before collecting retention evidence.
-				func() {
-					// Record a failed broker cleanup.
-					defer func() {
-						if stopped := recover(); stopped != nil {
-							sub.Record["cleanup_failure"] = failureRecord(stopped)
-						}
-					}()
-					sub.Stop(false)
-				}()
+				h.collect(sub)
 				Write(fault, nil)
 				if Exists(filepath.Join(sub.Data, "state.sqlite")) {
 					evidence["database_backup"] = BackupDatabase(filepath.Join(sub.Data, "state.sqlite"), filepath.Join(out, "state.sqlite"), sub.Process == nil)
@@ -316,17 +264,14 @@ func runUpdateRetention(h *Harness) {
 				WriteJSON(filepath.Join(out, "observations.json"), evidence)
 				WriteJSON(filepath.Join(out, "commands.json"), sub.Commands)
 				Write(filepath.Join(out, "service.log"), bytesJoin(sub.Logs))
-				record := Object{"case": name, "passed": failure == nil && sub.Record["cleanup_failure"] == nil, "checks": sub.Checks, "failure": failureRecordOrNil(failure), "cleanup_failure": sub.Record["cleanup_failure"]}
+				record := Object{"case": name, "passed": failure == nil && h.Record["cleanup_failure"] == nil, "checks": sub.Checks, "cleanup_failure": h.Record["cleanup_failure"]}
 				WriteJSON(filepath.Join(out, "results.json"), record)
 				records = append(records, record)
 				h.Record["cases"] = records
-				h.Checks = append(h.Checks, sub.Checks...)
 				if failure != nil {
 					panic(failure)
 				}
-				if sub.Record["cleanup_failure"] != nil {
-					panic(Failure{"retention_stop_unconfirmed"})
-				}
+				h.Check("retention_stop_confirmed", h.Record["cleanup_failure"] == nil)
 			}()
 			old, current, last, job, clock := retentionSeed(sub)
 			target := filepath.Join(sub.Data, "definitions", old)
@@ -337,10 +282,9 @@ func runUpdateRetention(h *Harness) {
 			unstarted := []string{}
 			recent := ""
 			if name == "recent-and-unstarted" || name == "absent-root-reappeared" {
-				control := Decode([]byte(Str(retentionSnapshot(sub), "control_raw")))
-				var snapshot updatecontrol.Snapshot
-				Must(json.Unmarshal(Encoded(control["snapshot"]), &snapshot))
 				if name == "recent-and-unstarted" {
+					var snapshot updatecontrol.Snapshot
+					Must(json.Unmarshal(Encoded(Get(QueryObjects(sub, "SELECT data FROM update_control")[0], "snapshot")), &snapshot))
 					recent = "update_" + strings.Repeat("4", 32)
 					retentionGeneration(sub, recent, clock, snapshot, false)
 					extra[recent] = true
@@ -365,23 +309,23 @@ func runUpdateRetention(h *Harness) {
 					} else {
 						unstarted = append(unstarted, id)
 					}
-					retentionSQL(sub, "INSERT INTO update_attempts VALUES(?,?,0)", id, Encoded(a))
-					retentionSQL(sub, "INSERT INTO update_runtime VALUES(?,?,?,'FINISHED')", id, runtime, strings.Repeat("b", 64))
+					sub.Exec("INSERT INTO update_attempts VALUES(?,?,0)", id, Encoded(a))
+					sub.Exec("INSERT INTO update_runtime VALUES(?,?,?,'FINISHED')", id, runtime, strings.Repeat("b", 64))
 				}
 			}
 			if name == "protection-and-expiry" {
-				retentionSQL(sub, "INSERT INTO scan_definition_snapshots VALUES(?,?,1,?)", Str(job, "attempt_id"), old, Encoded(Object{}))
+				sub.Exec("INSERT INTO scan_definition_snapshots VALUES(?,?,1,?)", Str(job, "attempt_id"), old, Encoded(Object{}))
 				before := retentionSnapshot(sub)
 				status, _ := sub.Request("POST", "/v1/prune", Object{}, nil, nil)
 				sub.Check("active_scan_generation_protected", status == 200 && Exists(target) && Str(retentionSnapshot(sub), "control_raw") == Str(before, "control_raw"))
-				retentionSQL(sub, "UPDATE scan_definition_snapshots SET active=0")
+				sub.Exec("UPDATE scan_definition_snapshots SET active=0")
 				release := "release_" + strings.Repeat("4", 32)
-				retentionSQL(sub, "INSERT INTO releases VALUES(?,?,?,?,?,0,?)", release, "fixture-release", "fixture", Str(job, "job_id"), "PREPARED", Encoded(Object{}))
-				retentionSQL(sub, "INSERT INTO release_authorizations VALUES(?,1,?,?)", release, Str(job, "attempt_id"), Encoded(Object{}))
+				sub.Exec("INSERT INTO releases VALUES(?,?,?,?,?,0,?)", release, "fixture-release", "fixture", Str(job, "job_id"), "PREPARED", Encoded(Object{}))
+				sub.Exec("INSERT INTO release_authorizations VALUES(?,1,?,?)", release, Str(job, "attempt_id"), Encoded(Object{}))
 				status, _ = sub.Request("POST", "/v1/prune", Object{}, nil, nil)
 				sub.Check("unresolved_release_generation_protected", status == 200 && Exists(target))
-				retentionSQL(sub, "DELETE FROM release_authorizations")
-				retentionSQL(sub, "DELETE FROM releases")
+				sub.Exec("DELETE FROM release_authorizations")
+				sub.Exec("DELETE FROM releases")
 				var a Object
 				for _, value := range List(retentionSnapshot(sub), "attempts") {
 					if Str(value, "update_id") == old {
@@ -389,11 +333,11 @@ func runUpdateRetention(h *Harness) {
 					}
 				}
 				a["state"], a["cleanup_confirmed"], a["reserved_bytes"] = "CLEANUP_PENDING", false, 6<<30
-				retentionSQL(sub, "UPDATE update_attempts SET data=?,reserved_bytes=? WHERE id=?", Encoded(a), 6<<30, old)
+				sub.Exec("UPDATE update_attempts SET data=?,reserved_bytes=? WHERE id=?", Encoded(a), 6<<30, old)
 				status, _ = sub.Request("POST", "/v1/prune", Object{}, nil, nil)
 				sub.Check("unresolved_update_generation_protected", status == 200 && Exists(target))
 				a["state"], a["cleanup_confirmed"], a["reserved_bytes"] = "FINISHED", true, 0
-				retentionSQL(sub, "UPDATE update_attempts SET data=?,reserved_bytes=0 WHERE id=?", Encoded(a), old)
+				sub.Exec("UPDATE update_attempts SET data=?,reserved_bytes=0 WHERE id=?", Encoded(a), old)
 			} else if name == "unknown-file" {
 				Write(filepath.Join(target, "unknown.txt"), []byte("owned synthetic negative marker"))
 			} else if name == "replaced-inode" {
@@ -403,7 +347,7 @@ func runUpdateRetention(h *Harness) {
 				Must(os.Chmod(replacement, 0400))
 				Must(os.Rename(replacement, original))
 			} else if name == "db-failure" {
-				retentionSQL(sub, "CREATE TRIGGER retention_failure BEFORE UPDATE OF pending ON update_retention BEGIN SELECT RAISE(ABORT,'synthetic retention failure'); END")
+				sub.Exec("CREATE TRIGGER retention_failure BEFORE UPDATE OF pending ON update_retention BEGIN SELECT RAISE(ABORT,'synthetic retention failure'); END")
 			}
 			before := retentionSnapshot(sub)
 			evidence["before"] = before
@@ -464,16 +408,12 @@ func runUpdateRetention(h *Harness) {
 					Must(os.Remove(reappeared))
 				}
 			} else if name == "unknown-file" || name == "replaced-inode" || name == "unlink-denied" || name == "db-failure" {
-				retained := false
-				for _, a := range List(after, "attempts") {
-					retained = retained || Str(a, "update_id") == old
-				}
-				sub.Check("uncertain_or_failed_deletion_retained", Exists(target) && retained)
+				sub.Check("uncertain_or_failed_deletion_retained", Exists(target) && slices.Contains(column(List(after, "attempts"), "update_id"), old))
 				if name == "unknown-file" {
 					Must(os.Remove(filepath.Join(target, "unknown.txt")))
 				}
 				if name == "db-failure" {
-					retentionSQL(sub, "DROP TRIGGER retention_failure")
+					sub.Exec("DROP TRIGGER retention_failure")
 				}
 				Write(fault, nil)
 			}
@@ -488,9 +428,7 @@ func runUpdateRetention(h *Harness) {
 				}
 				sub.Check("old_generation_and_history_reclaimed", status == 200 && !Exists(target) && !ids[old])
 				expected := map[string]bool{current: true, last: true}
-				for id := range extra {
-					expected[id] = true
-				}
+				maps.Copy(expected, extra)
 				sub.Check("current_and_last_metadata_protected", Equal(ids, expected) && Exists(filepath.Join(sub.Data, "definitions", current)) && Str(settled, "integrity") == "ok")
 				if name == "recent-and-unstarted" {
 					sub.Check("recent_metadata_retained_heavy_unpinned_removed", !Exists(filepath.Join(sub.Data, "definitions", recent)) && Exists(filepath.Join(sub.Data, "updates", recent)))
@@ -522,12 +460,4 @@ func runUpdateRetention(h *Harness) {
 			}
 		}()
 	}
-}
-
-// failureRecordOrNil formats a failure when present.
-func failureRecordOrNil(value any) any {
-	if value == nil {
-		return nil
-	}
-	return failureRecord(value)
 }

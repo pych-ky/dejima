@@ -4,11 +4,13 @@ package verification
 import (
 	"bufio"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -61,12 +63,8 @@ func buildWithGatesClosed(h *Harness, name, target string, changes map[string]st
 // CapacitySnapshot captures a job, reserved and committed objects, and partial intake files.
 func (h *Harness) CapacitySnapshot(id, reserved string) Object {
 	_, job := h.Request("GET", "/v1/jobs/"+id, nil, nil, nil)
-	rows := h.Query("SELECT object_id FROM reservations WHERE job_id=?", id)
-	objects := h.Query("SELECT count(*) FROM objects WHERE job_id=?", id)
-	reservedObjects := []string{}
-	for _, row := range rows {
-		reservedObjects = append(reservedObjects, row[0].(string))
-	}
+	reservations := h.Rows("SELECT object_id FROM reservations WHERE job_id=?", id)
+	committed := h.Count("SELECT count(*) FROM objects WHERE job_id=?", id)
 	partial := Object{}
 	entries, err := os.ReadDir(filepath.Join(h.Data, "partial"))
 	Must(err)
@@ -75,7 +73,25 @@ func (h *Harness) CapacitySnapshot(id, reserved string) Object {
 		Must(err)
 		partial[entry.Name()] = info.Size()
 	}
-	return Object{"job": job, "reserved_objects": reservedObjects, "committed_objects": objects[0][0], "partial_files": partial, "reserved_object_published": reserved != "" && Exists(filepath.Join(h.Data, "objects", reserved))}
+	return Object{"job": job, "reserved_objects": column(List(reservations), "object_id"), "committed_objects": committed, "partial_files": partial, "reserved_object_published": reserved != "" && Exists(filepath.Join(h.Data, "objects", reserved))}
+}
+
+// singleBytePartial checks whether a snapshot holds one partial file of one byte.
+func singleBytePartial(snapshot Object) bool {
+	sizes := slices.Collect(maps.Values(Map(snapshot, "partial_files")))
+	return len(sizes) == 1 && Int(sizes[0]) == 1
+}
+
+// waitPartial waits up to three seconds until the first byte of an upload is stored.
+func (h *Harness) waitPartial(id string) Object {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snapshot := h.CapacitySnapshot(id, "")
+		if singleBytePartial(snapshot) || time.Now().After(deadline) {
+			return snapshot
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // CapacitySuccess confirms a successful intake preserves the original and keeps its release gate closed.
@@ -120,9 +136,6 @@ func init() { Register("intake-capacity", runCapacity) }
 
 // runCapacity checks how stalled intake responds to resource faults and cancellation.
 func runCapacity(h *Harness) {
-	if h.Binary == "" {
-		h.Binary = filepath.Join(h.Out, "filegate")
-	}
 	fault := filepath.Join(h.Out, "capacity-fault.txt")
 	path := filepath.Join(h.Root, "internal/broker/filesystem.go")
 	marker := "\tif unix.Statfs(path, &st) != nil {"
@@ -141,32 +154,11 @@ func runCapacity(h *Harness) {
 		status         int
 	}{{"pressure", "DISK_PRESSURE", 507}, {"monitor", "RESOURCE_MONITOR_FAILED", 503}} {
 		metadata, c, id := h.BeginPartial("capacity-" + test.mode)
-		deadline := time.Now().Add(3 * time.Second)
-		var before Object
-		for time.Now().Before(deadline) {
-			before = h.CapacitySnapshot(id, "")
-			one := false
-			for _, size := range Map(before, "partial_files") {
-				one = Int(Object{"v": size}, "v") == 1
-			}
-			if Str(before, "job", "phase") == "ACQUIRING" && len(Map(before, "partial_files")) == 1 && one {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		sizes := Map(before, "partial_files")
-		one := false
-		for _, size := range sizes {
-			one = Int(Object{"v": size}, "v") == 1
-		}
-		h.Check(test.mode+"_waiting_after_first_byte", Str(before, "job", "phase") == "ACQUIRING" && len(Get(before, "reserved_objects").([]string)) == 1 && len(sizes) == 1 && one && Int(before, "committed_objects") == 0)
+		before := h.waitPartial(id)
+		h.Check(test.mode+"_waiting_after_first_byte", Str(before, "job", "phase") == "ACQUIRING" && len(Get(before, "reserved_objects").([]string)) == 1 && singleBytePartial(before) && Int(before, "committed_objects") == 0)
 		time.Sleep(1100 * time.Millisecond)
 		before = h.CapacitySnapshot(id, "")
-		one = false
-		for _, size := range Map(before, "partial_files") {
-			one = Int(Object{"v": size}, "v") == 1
-		}
-		h.Check(test.mode+"_healthy_stalled_read_remains_active", Str(before, "job", "phase") == "ACQUIRING" && len(Map(before, "partial_files")) == 1 && one)
+		h.Check(test.mode+"_healthy_stalled_read_remains_active", Str(before, "job", "phase") == "ACQUIRING" && singleBytePartial(before))
 		object := Get(before, "reserved_objects").([]string)[0]
 		observation := Object{"mode": test.mode, "expected_error": test.expected, "sent_body_bytes": 1, "declared_body_bytes": 1048576, "before": before}
 		observations = append(observations, observation)

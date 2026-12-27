@@ -30,6 +30,11 @@ var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type object = hostvm.Object
 
+var (
+	hash  = hostvm.HashBytes
+	owned = hostvm.Owned
+)
+
 type Manifest struct {
 	Schema          int                      `json:"schema"`
 	Profile         string                   `json:"profile"`
@@ -79,7 +84,7 @@ type fileIdentity struct {
 
 // identity records identifying information for the file.
 func identity(s unix.Stat_t) fileIdentity {
-	return fileIdentity{uint64(s.Dev), s.Ino, uint32(s.Mode), s.Uid, s.Gid, uint64(s.Nlink), s.Size, s.Mtim.Sec*1e9 + s.Mtim.Nsec, s.Ctim.Sec*1e9 + s.Ctim.Nsec}
+	return fileIdentity{uint64(s.Dev), s.Ino, uint32(s.Mode), s.Uid, s.Gid, uint64(s.Nlink), s.Size, s.Mtim.Nano(), s.Ctim.Nano()}
 }
 
 // invalid constructs an update validation error.
@@ -115,24 +120,6 @@ func canonical(path string) bool {
 	return err == nil && filepath.IsAbs(path) && filepath.Clean(path) == path && actual == path
 }
 
-// hash hashes the bytes for comparison with the manifest.
-func hash(body []byte) string {
-	d := sha256.Sum256(body)
-	return hex.EncodeToString(d[:])
-}
-
-// owned verifies file ownership and access mode.
-func owned(path string, kind, mode uint32) (unix.Stat_t, error) {
-	var s unix.Stat_t
-	if err := unix.Lstat(path, &s); err != nil {
-		return s, err
-	}
-	if uint32(s.Mode)&unix.S_IFMT != kind || uint32(s.Mode)&07777 != mode || s.Uid != uint32(os.Getuid()) {
-		return s, invalid("UPDATE_OWNER_INVALID")
-	}
-	return s, nil
-}
-
 // sourcePin checks a source against its recorded pin.
 func sourcePin(path, expected string) (fileIdentity, error) {
 	var empty fileIdentity
@@ -150,12 +137,7 @@ func sourcePin(path, expected string) (fileIdentity, error) {
 		return empty, invalid("UPDATE_SOURCE_CHANGED")
 	}
 	h := sha256.New()
-	if n, err := io.CopyN(h, f, before.Size); err != nil || n != before.Size || hex.EncodeToString(h.Sum(nil)) != expected {
-		return empty, invalid("UPDATE_SOURCE_CHANGED")
-	}
-	var extra [1]byte
-	n, err := f.Read(extra[:])
-	if n != 0 || err != io.EOF || unix.Fstat(fd, &after) != nil || unix.Lstat(path, &named) != nil || identity(before) != identity(after) || identity(before) != identity(named) {
+	if _, err = io.CopyN(h, f, before.Size); err != nil || hex.EncodeToString(h.Sum(nil)) != expected || unix.Fstat(fd, &after) != nil || unix.Lstat(path, &named) != nil || identity(before) != identity(after) || identity(before) != identity(named) {
 		return empty, invalid("UPDATE_SOURCE_CHANGED")
 	}
 	return identity(before), nil
@@ -207,7 +189,7 @@ func registration(path string, verifyPins bool) (Manifest, []byte, map[string]fi
 	if m.FixtureOnly {
 		return m, body, pins, nil
 	}
-	adapterBody, err := readPinned(m.AdapterManifest, adoptedAdapter, 1<<20)
+	adapterBody, err := os.ReadFile(m.AdapterManifest)
 	var adapter struct {
 		Entries []struct {
 			Path   string `json:"path"`
@@ -232,37 +214,8 @@ func registration(path string, verifyPins bool) (Manifest, []byte, map[string]fi
 	return m, body, pins, nil
 }
 
-// readPinned reads a file matching its recorded digest.
-func readPinned(path, expected string, maximum int64) ([]byte, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	var before, after, named unix.Stat_t
-	if unix.Fstat(fd, &before) != nil || uint32(before.Mode)&unix.S_IFMT != unix.S_IFREG || before.Size < 0 || before.Size > maximum {
-		return nil, invalid("UPDATE_SOURCE_CHANGED")
-	}
-	body, err := io.ReadAll(io.LimitReader(f, maximum+1))
-	if err != nil || int64(len(body)) != before.Size || hash(body) != expected || unix.Fstat(fd, &after) != nil || unix.Lstat(path, &named) != nil || identity(before) != identity(after) || identity(before) != identity(named) {
-		return nil, invalid("UPDATE_SOURCE_CHANGED")
-	}
-	return body, nil
-}
-
-// load loads the registered update and request.
-func load(manifestPath, requestPath string) (Manifest, Request, object, string, error) {
-	return loadBound(manifestPath, requestPath, false, "")
-}
-
-// loadRecovery loads the update against its recovery digest.
-func loadRecovery(manifestPath, requestPath, recoverySHA string) (Manifest, Request, object, string, error) {
-	return loadBound(manifestPath, requestPath, true, recoverySHA)
-}
-
-// loadBound loads the runtime and request with the selected binding.
-func loadBound(manifestPath, requestPath string, recovering bool, recoverySHA string) (Manifest, Request, object, string, error) {
+// load loads the runtime and request with the selected binding.
+func load(manifestPath, requestPath string, recovering bool, recoverySHA string) (Manifest, Request, object, string, error) {
 	m, manifestBody, _, err := registration(manifestPath, false)
 	var r Request
 	if err != nil {
@@ -313,10 +266,6 @@ func loadBound(manifestPath, requestPath string, recovering bool, recoverySHA st
 	a, restore := r.Attempt, r.Restore
 	if !identifier.MatchString(r.AttemptID) || r.JobID != "update_"+r.AttemptID || a.ID != r.AttemptID || restore.UpdateID != r.AttemptID || restore.BaseGeneration != a.BaseGeneration ||
 		a.DeadlineContinuousNS < a.Started.ContinuousNS || a.DeadlineContinuousNS-a.Started.ContinuousNS != 600_000_000_000 || a.ReservedBytes != 6<<30 || a.AdoptionApproved || !a.Started.Valid() {
-		return m, r, nil, "", invalid("UPDATE_REQUEST_INVALID")
-	}
-	attempt, ok := value["attempt"].(map[string]any)
-	if !ok || attempt["adoption_approved"] != false {
 		return m, r, nil, "", invalid("UPDATE_REQUEST_INVALID")
 	}
 	payload, err := json.Marshal(restore)

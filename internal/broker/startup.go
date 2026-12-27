@@ -3,9 +3,6 @@ package broker
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,11 +12,8 @@ import (
 )
 
 type startupIntent struct {
-	Schema        int    `json:"schema"`
-	JobID         string `json:"job_id"`
-	AttemptID     string `json:"attempt_id"`
-	InputSHA256   string `json:"input_sha256"`
-	ByteSize      int64  `json:"byte_size"`
+	Schema int `json:"schema"`
+	evidenceIdentity
 	RequestSHA256 string `json:"request_sha256"`
 	LockDevice    uint64 `json:"lock_device"`
 	LockInode     uint64 `json:"lock_inode"`
@@ -55,10 +49,7 @@ func (b *Broker) prepareStartup(run *scanRun) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(request)
-	input := run.job.InputReceipt
-	intent := startupIntent{Schema: 2, JobID: run.job.JobID, AttemptID: run.job.AttemptID,
-		InputSHA256: input.SHA256, ByteSize: input.ByteSize, RequestSHA256: hex.EncodeToString(digest[:]),
+	intent := startupIntent{Schema: 2, evidenceIdentity: run.identity(), RequestSHA256: hashBytes(request),
 		LockDevice: uint64(identity.Dev), LockInode: identity.Ino}
 	if err = writePrivate(filepath.Join(run.directory, "launch-intent.json"), intent); err != nil {
 		return nil, err
@@ -96,22 +87,11 @@ func (b *Broker) recoverStartup(run *scanRun, state string) (bool, error) {
 			return false, nil
 		}
 		var intent startupIntent
-		if err != nil || strictJSON(body, &intent) != nil || run.job.InputReceipt == nil {
-			return true, failure("VM_STOP_FAILED", 503)
-		}
-		if _, err = requiredFields(body, "schema", "job_id", "attempt_id", "input_sha256", "byte_size", "request_sha256", "lock_device", "lock_inode"); err != nil {
-			return true, failure("VM_STOP_FAILED", 503)
-		}
-		if intent.Schema == 1 {
-			return false, nil
-		}
-		input := run.job.InputReceipt
-		if intent.Schema != 2 || intent.JobID != run.job.JobID || intent.AttemptID != run.job.AttemptID || intent.InputSHA256 != input.SHA256 || intent.ByteSize != input.ByteSize || !validDigest(intent.RequestSHA256) {
+		if err != nil || strictObject(body, &intent) != nil || intent.Schema != 2 || intent.evidenceIdentity != run.identity() {
 			return true, failure("VM_STOP_FAILED", 503)
 		}
 		request, err := readPrivate(filepath.Join(run.directory, "request.json"), 16<<10)
-		digest := sha256.Sum256(request)
-		if err != nil || hex.EncodeToString(digest[:]) != intent.RequestSHA256 {
+		if err != nil || hashBytes(request) != intent.RequestSHA256 {
 			return true, failure("VM_STOP_FAILED", 503)
 		}
 		lock, err := openPrivate(filepath.Join(run.directory, "producer.lock"), os.O_RDWR, 0)
@@ -157,8 +137,7 @@ func (b *Broker) recoverStartup(run *scanRun, state string) (bool, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return true, failure("VM_STOP_FAILED", 503)
 		}
-		digest = sha256.Sum256(body)
-		intentDigest = hex.EncodeToString(digest[:])
+		intentDigest = hashBytes(body)
 		authority = "producer_exited_before_resources"
 	}
 	allowed := map[string]int64{"request.json": 16 << 10, "producer.lock": 0, "launch-intent.json": 16 << 10, "startup-recovery.json": 16 << 10, "startup-recovery.json.pending": 16 << 10}
@@ -199,13 +178,8 @@ func (b *Broker) recoverStartup(run *scanRun, state string) (bool, error) {
 		if err = os.Rename(pending, path); err != nil {
 			return true, err
 		}
-		err = syncDirectory(run.directory)
-	} else {
-		expected, _ := json.Marshal(proof)
-		if err != nil || !bytes.Equal(body, expected) {
-			return true, failure("VM_STOP_FAILED", 503)
-		}
-		err = syncDirectory(run.directory)
+	} else if err != nil || !bytes.Equal(body, encode(proof)) {
+		return true, failure("VM_STOP_FAILED", 503)
 	}
-	return true, err
+	return true, syncDirectory(run.directory)
 }

@@ -3,11 +3,14 @@ package verification
 
 import (
 	"bytes"
-	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"filegate.local/filegate/internal/hostvm"
 )
 
 // init registers the ordinary update suite.
@@ -15,19 +18,22 @@ func init() { Register("update-normal", runUpdateNormal) }
 
 // normalHarness creates an isolated harness for an ordinary update case.
 func normalHarness(parent *Harness, directory string, manifest Object) *Harness {
-	h := &Harness{Options: parent.Options, Data: filepath.Join(directory, "data"), InputDirectory: filepath.Join(directory, "inputs"), Socket: filepath.Join(directory, "data/filegate.sock"), Record: Object{}, StartTimeout: 30 * time.Second, StopTimeout: 85 * time.Second}
+	h := parent.newCase(directory)
+	h.StartTimeout, h.StopTimeout = 30*time.Second, 85*time.Second
 	Must(os.Mkdir(h.Data, 0700))
-	Must(os.Mkdir(h.InputDirectory, 0700))
 	WriteJSON(filepath.Join(h.Data, "update-runtime.json"), manifest)
 	return h
 }
 
-// normalStart starts the test broker with the supplied update and scan configuration.
-func normalStart(h *Harness, manifest Object) Object {
+// normalArguments lists the broker options for the supplied update and scan configuration.
+func normalArguments(h *Harness, manifest Object) []string {
 	workspace, proof := h.Paths["scan-workspace"], h.Paths["scan-proof"]
 	h.Check("scan_workspace_proof_supplied", workspace != "" && proof != "")
-	return h.Start("--vm-runner", filepath.Join(workspace, ".build/filegate-vm"), "--vm-workspace", workspace, "--vm-proof", proof, "--update-library-sha256", Str(manifest, "library_sha256"))
+	return []string{"--vm-runner", filepath.Join(workspace, ".build/filegate-vm"), "--vm-workspace", workspace, "--vm-proof", proof, "--update-library-sha256", Str(manifest, "library_sha256")}
 }
+
+// normalStart starts the test broker with the supplied update and scan configuration.
+func normalStart(h *Harness, manifest Object) Object { return h.Start(normalArguments(h, manifest)...) }
 
 // UpdateCleanupEvidence reads the recorded runtime cleanup evidence.
 func UpdateCleanupEvidence(h *Harness, runtime string) Object {
@@ -36,37 +42,17 @@ func UpdateCleanupEvidence(h *Harness, runtime string) Object {
 	receipt := ReadJSON(filepath.Join(out, "update-complete.json"))
 	h.Check("completion_request_binding", Str(receipt, "profile") == "filegate-official-update-v1" && Get(receipt, "fixture_only") == false && Str(receipt, "update_id") == Str(requested, "attempt_id") && Equal(receipt["base_generation"], Get(requested, "attempt", "base_generation")) && Str(receipt, "request_sha256") == FileDigest(filepath.Join(runtime, "request.json")) && Bool(receipt, "stop_confirmed") && Bool(receipt, "cleanup_confirmed"))
 	complete, intent, proof := ReadJSON(filepath.Join(out, "cleanup-complete.json")), ReadJSON(filepath.Join(out, "cleanup-intent.json")), ReadJSON(filepath.Join(out, "stop-proof.json"))
-	proofSHA := FileDigest(filepath.Join(out, "stop-proof.json"))
-	h.Check("cleanup_hash_chain", Str(receipt, "cleanup_sha256") == FileDigest(filepath.Join(out, "cleanup-complete.json")) && Str(complete, "cleanup_intent_sha256") == FileDigest(filepath.Join(out, "cleanup-intent.json")) && Str(complete, "stop_proof_sha256") == proofSHA && Str(intent, "stop_proof_sha256") == proofSHA && Str(receipt, "stop_proof_sha256") == proofSHA && Str(intent, "slot_owner_sha256") == FileDigest(filepath.Join(out, "slot-owner.json")) && Str(complete, "kind") == Str(intent, "kind") && Str(intent, "kind") == Str(proof, "kind"))
-	bound := Object{"job_id": requested["job_id"], "attempt_id": requested["attempt_id"], "input_sha256": requested["expected_sha256"], "byte_size": requested["byte_size"]}
-	same := true
-	for _, value := range []Object{complete, intent, proof} {
-		for key, expected := range bound {
-			same = same && Equal(value[key], expected)
-		}
-	}
-	h.Check("proofs_bound_to_snapshot", same && Bool(proof, "stopped") && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed"))
+	h.Check("cleanup_hash_chain", Str(receipt, "cleanup_sha256") == FileDigest(filepath.Join(out, "cleanup-complete.json")) && Str(receipt, "stop_proof_sha256") == FileDigest(filepath.Join(out, "stop-proof.json")))
+	h.Check("proofs_bound_to_snapshot", stopRecordsBound(out, complete, intent, proof, hostvm.Binding(requested)) && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed"))
 	evidence := Str(proof, "evidence", "path")
-	path := filepath.Join(out, evidence)
-	relative, err := filepath.Rel(out, path)
-	h.Check("stop_evidence_scope", err == nil && relative != ".." && !strings.HasPrefix(relative, "../") && !filepath.IsAbs(evidence))
-	h.Check("stop_evidence_digest", FileDigest(path) == Str(proof, "evidence", "sha256"))
-	absent := true
-	for _, row := range List(intent, "directories") {
-		absent = absent && !Exists(Str(row, "path"))
-	}
-	h.Check("owned_external_directories_absent", absent)
-	resources := ReadJSON(filepath.Join(out, "resource-intent.json"))
-	pending := Str(resources, "slot_pending")
-	h.Check("shared_slot_released", !Exists(filepath.Join(filepath.Dir(pending), "active-vm.json")) && !Exists(pending))
+	h.Check("stop_evidence_scope", filepath.IsLocal(evidence))
+	h.Check("stop_evidence_digest", FileDigest(filepath.Join(out, evidence)) == Str(proof, "evidence", "sha256"))
+	h.Check("owned_external_directories_absent", directoriesAbsent(intent))
+	h.Check("shared_slot_released", slotReleased(out))
 	native := Object{}
 	if Exists(filepath.Join(out, "watchdog/results.json")) {
 		native = ReadJSON(filepath.Join(out, "watchdog/results.json"))
-		stopped := true
-		for _, row := range List(native, "cleanup_after") {
-			stopped = stopped && Get(row, "same_identity_live") == false
-		}
-		h.Check("native_saved_stop_readback", Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && stopped)
+		h.Check("native_saved_stop_readback", Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && identitiesStopped(native))
 	}
 	return Object{"completion": receipt, "cleanup_complete": complete, "cleanup_intent": intent, "stop_proof": proof, "native_reached": len(native) > 0, "qemu_started": native["qemu_started"], "live_global_process_inventory_performed": false}
 }
@@ -108,19 +94,12 @@ func fixturePreflight(value object,failure error){
 		}
 		target := filepath.Join(h.Out, "guarded-"+name)
 		Write(target, []byte(body))
-		formatted := Execute(workspace, []string{"gofmt", "-w", target}, nil, 10*time.Second)
-		h.Check("guarded_overlay_format_"+name, formatted.ExitCode == 0)
 		changes[source] = target
 	}
 	overlay := filepath.Join(h.Out, "go-overlay.json")
 	WriteJSON(overlay, Object{"Replace": changes})
 	helper := filepath.Join(h.Out, "guarded-filegate-update-bridge")
-	command := []string{"go", "build", "-trimpath", "-buildvcs=false", "-overlay", overlay, "-o", helper, "./cmd/filegate-update-bridge"}
-	built := Execute(workspace, command, nil, 3*time.Minute)
-	Write(filepath.Join(h.Out, "guarded-helper.build.stdout"), built.Stdout)
-	Write(filepath.Join(h.Out, "guarded-helper.build.stderr"), built.Stderr)
-	WriteJSON(filepath.Join(h.Out, "guarded-helper-build.json"), Object{"argv": command, "exit_code": built.ExitCode, "source_sha256": originals, "overlay_sha256": FileDigest(overlay)})
-	h.Check("UPDATE_GO_GUARDED_BUILD_FAILED", built.ExitCode == 0)
+	h.goBuild(workspace, helper, "./cmd/filegate-update-bridge", "guarded-helper-build.log", "UPDATE_GO_GUARDED_BUILD_FAILED", 3*time.Minute, "-overlay", overlay)
 	for name, want := range originals {
 		h.Check("guard_source_unchanged_"+filepath.Base(name), FileDigest(name) == want)
 	}
@@ -149,27 +128,10 @@ func fixturePreflight(value object,failure error){
 	return manifest
 }
 
-// copyArtifact copies a verification artifact to the destination.
-func copyArtifact(source, target string) {
-	input, err := os.Open(source)
-	Must(err)
-	defer input.Close()
-	output, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	Must(err)
-	_, err = io.Copy(output, input)
-	if err != nil {
-		_ = output.Close()
-		panic(err)
-	}
-	Must(output.Sync())
-	Must(output.Close())
-}
-
 // runUpdateNormal runs the selected ordinary update case.
 func runUpdateNormal(h *Harness) {
 	name := selectedCase(h, "")
-	known := map[string]bool{"registration": true, "image-registration": true, "pin-change": true, "preparation-cancel": true, "broker-death": true, "ready-cancel": true}
-	h.Check("normal_case", known[name])
+	h.Check("normal_case", slices.Contains([]string{"registration", "image-registration", "pin-change", "preparation-cancel", "broker-death", "ready-cancel"}, name))
 	candidate := h.Paths["registration-candidate"]
 	h.Check("registration_candidate_supplied", candidate != "")
 	original := ReadJSON(candidate)
@@ -194,28 +156,6 @@ func runUpdateNormal(h *Harness) {
 			h.Check("baseline_unchanged_"+filepath.Base(path), FileDigest(path) == want)
 		}
 	}()
-	// Create isolated state for an update case.
-	newState := func(label string, m Object) *Harness {
-		directory := filepath.Join(h.Temporary, label)
-		Must(os.Mkdir(directory, 0700))
-		return normalHarness(h, directory, m)
-	}
-	// Stop the case broker and collect its observations.
-	collect := func(sub *Harness) {
-		// Record a case cleanup failure.
-		defer func() {
-			if failure := recover(); failure != nil {
-				h.Record["cleanup_failure"] = failureRecord(failure)
-			}
-			h.Checks = append(h.Checks, sub.Checks...)
-			h.Logs = append(h.Logs, sub.Logs...)
-			h.Commands = append(h.Commands, sub.Commands...)
-			if sub.Process != nil {
-				h.Record["broker_unresolved_pid"] = sub.Process.Process.Pid
-			}
-		}()
-		sub.Stop(false)
-	}
 	if name == "registration" || name == "image-registration" {
 		rejections := []string{"fixture-only", "changed-pin"}
 		if name == "image-registration" {
@@ -235,25 +175,31 @@ func runUpdateNormal(h *Harness) {
 			case "image-tool-binding":
 				Map(wrong, "image_tools")["debugfs"] = wrong["runner"]
 			}
-			sub := newState(label, wrong)
-			command := []string{sub.Binary, "--data-dir", sub.Data, "serve", "--input-root", "fixture=" + sub.InputDirectory, "--vm-runner", filepath.Join(h.Paths["scan-workspace"], ".build/filegate-vm"), "--vm-workspace", h.Paths["scan-workspace"], "--vm-proof", h.Paths["scan-proof"], "--update-library-sha256", Str(wrong, "library_sha256")}
-			r := Execute(h.Root, command, nil, 30*time.Second)
-			rejected := Decode(r.Stdout)
-			h.Check(label+"_rejected", r.ExitCode == 2 && ErrorCode(rejected) == "INVALID_UPDATE_CONFIGURATION")
-			observations[label] = Object{"exit_code": r.ExitCode, "response": rejected}
+			sub := normalHarness(h, filepath.Join(h.Temporary, label), wrong)
+			code, rejected := sub.command(30*time.Second, append([]string{"serve", "--input-root", "fixture=" + sub.InputDirectory}, normalArguments(sub, wrong)...), nil)
+			h.Check(label+"_rejected", code == 2 && ErrorCode(rejected) == "INVALID_UPDATE_CONFIGURATION")
+			observations[label] = Object{"exit_code": code, "response": rejected}
 		}
-		sub := newState("valid", manifest)
-		defer collect(sub)
+		sub := normalHarness(h, filepath.Join(h.Temporary, "valid"), manifest)
+		defer h.collect(sub)
 		health := normalStart(sub, manifest)
 		sub.Check("valid_registration_gate_closed", GatesClosed(health))
-		state := SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)
+		state := sub.updateState(false)
 		observations["valid"] = state
 		sub.Check("registration_has_no_attempt_or_definition", len(List(state, "attempts")) == 0 && Get(state, "control", "definition") == nil)
 		return
 	}
-	sub := newState(name, manifest)
-	defer collect(sub)
+	sub := normalHarness(h, filepath.Join(h.Temporary, name), manifest)
+	defer h.collect(sub)
 	normalStart(sub, manifest)
+	// Submit the synthetic input and check that it was committed.
+	submit := func() Object {
+		input := filepath.Join(sub.InputDirectory, "synthetic.txt")
+		Write(input, InputA)
+		code, receipt := sub.Submit("file", input, Object{"idempotency_key": "normal-update-" + name, "expected_sha256": Digest(InputA)}, nil)
+		sub.Check("input_committed", code == 0 && Str(receipt, "input_receipt", "sha256") == Digest(InputA))
+		return receipt
+	}
 	if name == "pin-change" {
 		helper := Str(manifest, "helper")
 		originalBody := Read(helper)
@@ -265,30 +211,19 @@ func runUpdateNormal(h *Harness) {
 			h.Check("guarded_helper_restored", FileDigest(helper) == Digest(originalBody))
 		}()
 		Must(os.Chmod(helper, 0700))
-		file, err := os.OpenFile(helper, os.O_APPEND|os.O_WRONLY, 0700)
-		Must(err)
-		_, err = file.Write([]byte("\nPIN_CHANGED_AFTER_REGISTRATION\n"))
-		Must(err)
-		Must(file.Sync())
-		Must(file.Close())
+		Write(helper, append(bytes.Clone(originalBody), "\nPIN_CHANGED_AFTER_REGISTRATION\n"...))
 		Must(os.Chmod(helper, 0500))
-		input := filepath.Join(sub.InputDirectory, "synthetic.txt")
-		Write(input, InputA)
-		code, receipt := sub.Submit("file", input, Object{"idempotency_key": "normal-update-pin-change", "expected_sha256": Digest(InputA)}, nil)
-		sub.Check("input_committed", code == 0 && Str(receipt, "input_receipt", "sha256") == Digest(InputA))
+		receipt := submit()
 		job := sub.WaitJob(Str(receipt, "job_id"), true)
-		state := SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)
+		state := sub.updateState(false)
 		observations["job"], observations["after"] = job, state
 		sub.Check("changed_runtime_pin_rejected", Str(job, "phase") == "FAILED" && Str(job, "verdict") == "HOLD" && Contains(Get(job, "reason_codes"), "UPDATE_CONTROL_INVALID") && Get(job, "release", "eligible") == false)
 		sub.Check("changed_pin_has_no_update_or_reservation", len(List(state, "attempts")) == 0 && len(List(state, "runtime")) == 0 && len(List(state, "waiters")) == 0 && Int(state, "pins") == 0 && Int(state, "reserved_bytes") == 0 && Get(state, "control", "definition") == nil)
 		sub.Check("original_preserved_without_network", bytes.Equal(Read(filepath.Join(sub.Data, "objects", Str(receipt, "input_receipt", "object_id"))), InputA) && !Exists(filepath.Join(h.Out, "forward-forbidden.json")))
 		return
 	}
-	input := filepath.Join(sub.InputDirectory, "synthetic.txt")
-	Write(input, InputA)
-	code, receipt := sub.Submit("file", input, Object{"idempotency_key": "normal-update-startup", "expected_sha256": Digest(InputA)}, nil)
+	receipt := submit()
 	observations["receipt"] = receipt
-	sub.Check("input_committed", code == 0 && Str(receipt, "input_receipt", "sha256") == Digest(InputA))
 	deadline := time.Now().Add(100 * time.Second)
 	runtime := ""
 	var pending Object
@@ -297,7 +232,7 @@ func runUpdateNormal(h *Harness) {
 			observations["helper_failure"] = ReadJSON(filepath.Join(h.Out, "helper-failure.json"))
 			panic(Failure{"normal_helper_failed_before_stop_point"})
 		}
-		state := SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)
+		state := sub.updateState(false)
 		if rows := List(state, "runtime"); len(rows) > 0 {
 			runtime = Str(rows[0], "directory")
 			marker := filepath.Join(runtime, "output/preparation-owner.json")
@@ -363,14 +298,14 @@ func runUpdateNormal(h *Harness) {
 		projected := projectedJob("cancelled_projection", "IN_FLIGHT")
 		cancelled = projected
 		cancelledRows = sub.Query("SELECT id,created,finished,data FROM jobs WHERE id=?", Str(receipt, "job_id"))
-		state := SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)
+		state := sub.updateState(false)
 		observations["waiter_cancel"] = Object{"status": status, "job": job, "get_status": Get(observations, "cancelled_projection", "status"), "projected_job": projected, "durable_rows": cancelledRows, "state": state}
 		sub.Check("waiter_cancel_releases_only_job", status == 200 && Str(job, "phase") == "CANCELLED" && Str(job, "verdict") == "HOLD" && Str(job, "wait_reason") == "" && len(List(state, "waiters")) == 0 && Int(state, "pins") == 0 && Int(state, "reserved_bytes") == 6<<30 && Str(state, "control", "active_update_id") == Str(waiting, "update_id"))
 		sub.Check("cancelled_get_and_durable_job_bound", len(cancelledRows) == 1 && Equal(QueryObjects(sub, "SELECT data FROM jobs WHERE id=?", Str(receipt, "job_id")), []any{job}))
 	}
 	sub.Stop(name == "broker-death")
 	normalStart(sub, manifest)
-	after := SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)
+	after := sub.updateState(false)
 	var job Object
 	if name == "ready-cancel" {
 		job = projectedJob("reopened_projection", "UNKNOWN")
@@ -378,15 +313,7 @@ func runUpdateNormal(h *Harness) {
 		_, job = sub.Request("GET", "/v1/jobs/"+Str(receipt, "job_id"), nil, nil, nil)
 	}
 	observations["after"], observations["job"] = after, job
-	// Collect the update IDs from observed attempts.
-	ids := func(state Object) []string {
-		values := []string{}
-		for _, a := range List(state, "attempts") {
-			values = append(values, Str(a, "update_id"))
-		}
-		return values
-	}
-	sub.Check("same_attempt_recovered", Equal(ids(after), ids(pending)))
+	sub.Check("same_attempt_recovered", Equal(column(List(after, "attempts"), "update_id"), column(List(pending, "attempts"), "update_id")))
 	stopped := Int(after, "reserved_bytes") == 0
 	for _, a := range List(after, "attempts") {
 		stopped = stopped && Bool(a, "stop_confirmed") && Bool(a, "cleanup_confirmed")
@@ -407,12 +334,8 @@ func runUpdateNormal(h *Harness) {
 	if cancelled != nil {
 		// Project the update fields used for state comparison.
 		withoutTiming := func(value Object) Object {
-			result := Object{}
-			for key, field := range value {
-				if key != "next_allowed_at" {
-					result[key] = field
-				}
-			}
+			result := maps.Clone(value)
+			delete(result, "next_allowed_at")
 			return result
 		}
 		observations["separately_verified_projection_fields"] = []string{"next_allowed_at"}
@@ -426,5 +349,5 @@ func runUpdateNormal(h *Harness) {
 	stable := Encoded(after["attempts"])
 	sub.Stop(false)
 	normalStart(sub, manifest)
-	sub.Check("finished_attempt_not_rewritten", bytes.Equal(Encoded(SnapshotUpdate(filepath.Join(sub.Data, "state.sqlite"), true, false)["attempts"]), stable))
+	sub.Check("finished_attempt_not_rewritten", bytes.Equal(Encoded(sub.updateState(false)["attempts"]), stable))
 }

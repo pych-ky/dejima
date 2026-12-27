@@ -4,7 +4,6 @@ package broker
 import (
 	"context"
 	"database/sql"
-	"errors"
 	updatecontrol "filegate.local/filegate/internal/update"
 )
 
@@ -13,16 +12,9 @@ func (b *Broker) prepareUpdateScanLocked(id string) (bool, error) {
 	if b.updates == nil || !b.updates.enabled {
 		return true, nil
 	}
-	now, err := updatecontrol.ReadClock()
+	control, err := b.updates.readControl()
 	if err != nil {
-		return false, failure(err.Error(), 503)
-	}
-	control, err := b.updates.store.Read(now)
-	if err != nil {
-		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
-			return false, failure(string(updateError), 503)
-		}
-		return false, storageError()
+		return false, err
 	}
 	fresh, err := b.freshScanDefinition(control, nil)
 	if err != nil {
@@ -38,7 +30,7 @@ func (b *Broker) prepareUpdateScanLocked(id string) (bool, error) {
 		return false, b.parkUpdateJobLocked(id, control.ActiveUpdateID)
 	}
 	if control.State == "READY" && control.ActiveUpdateID == "" {
-		updateID, err := b.startUpdateLocked(now)
+		updateID, err := b.startUpdateLocked(control.Clock)
 		if err == nil {
 			return false, b.parkUpdateJobLocked(id, updateID)
 		}
@@ -60,92 +52,71 @@ func (b *Broker) prepareUpdateScanLocked(id string) (bool, error) {
 // parkUpdateJobLocked records a job waiting for a usable definition.
 func (b *Broker) parkUpdateJobLocked(id, updateID string) error {
 	ctx := context.Background()
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	j, err := readJob(ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	if j.Terminal() {
-		return failure("STALE_ATTEMPT", 409)
-	}
-	j.Phase, j.WaitReason, j.UpdateID = "QUEUED_FOR_SCAN", "DEFINITION_UPDATE", updateID
-	if _, err = tx.Exec("INSERT INTO update_waiters(attempt_id,job_id,update_id) VALUES(?,?,?)", j.AttemptID, id, updateID); err != nil {
-		return storageError()
-	}
-	if _, err = tx.Exec("INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", j.AttemptID, j.InputReceipt.ObjectID); err != nil {
-		return storageError()
-	}
-	if _, err = tx.Exec("DELETE FROM scan_queue WHERE job_id=? AND attempt_id=?", id, j.AttemptID); err != nil {
-		return storageError()
-	}
-	if writeJobAndAttempt(ctx, tx, j) != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+	// Move the job from the scan queue to the waiters.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		j, err := readJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if j.Terminal() {
+			return failure("STALE_ATTEMPT", 409)
+		}
+		j.Phase, j.WaitReason, j.UpdateID = "QUEUED_FOR_SCAN", "DEFINITION_UPDATE", updateID
+		if err = writeJobAndAttempt(ctx, tx, j); err != nil {
+			return err
+		}
+		return execAll(ctx, tx,
+			statement{"INSERT INTO update_waiters(attempt_id,job_id,update_id) VALUES(?,?,?)", []any{j.AttemptID, id, updateID}},
+			statement{"INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", []any{j.AttemptID, j.InputReceipt.ObjectID}},
+			statement{"DELETE FROM scan_queue WHERE job_id=? AND attempt_id=?", []any{id, j.AttemptID}})
+	})
 }
 
 // settleUpdateJobLocked moves a waiting job forward or records why it cannot resume.
 func (b *Broker) settleUpdateJobLocked(id, attemptID, updateID string, fresh bool, reason string) error {
 	ctx := context.Background()
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	j, err := readJob(ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	if attemptID == "" {
-		attemptID = j.AttemptID
-	}
-	if !j.Terminal() && j.AttemptID == attemptID {
-		j.UpdateID = updateID
-		j.WaitReason = ""
-		if fresh {
-			j.Phase, j.RuntimeCleanupComplete = "QUEUED_FOR_SCAN", false
-			if _, err = tx.Exec("INSERT OR IGNORE INTO scan_queue(job_id,attempt_id) VALUES(?,?)", id, attemptID); err != nil {
-				return storageError()
-			}
-		} else {
-			j.Phase, j.FinishedAt, j.RuntimeCleanupComplete = "FAILED", nowText(), true
-			if len(j.ConfirmedRejections) == 0 {
-				j.Verdict = "HOLD"
-			}
-			if reason == "CANCELLED" {
-				j.Phase = "CANCELLED"
-				j.ExecutionErrors = append(j.ExecutionErrors, reason)
-				j.ReasonCodes = append(j.ReasonCodes, reason)
+	// Settle the job and drop its waiter and pin together.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		j, err := readJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if attemptID == "" {
+			attemptID = j.AttemptID
+		}
+		if !j.Terminal() && j.AttemptID == attemptID {
+			j.UpdateID = updateID
+			j.WaitReason = ""
+			queue := "DELETE FROM scan_queue WHERE job_id=? AND attempt_id=?"
+			if fresh {
+				j.Phase, j.RuntimeCleanupComplete = "QUEUED_FOR_SCAN", false
+				queue = "INSERT OR IGNORE INTO scan_queue(job_id,attempt_id) VALUES(?,?)"
 			} else {
-				j.ExecutionErrors = append(j.ExecutionErrors, "DATABASE_STALE", reason)
-				j.ReasonCodes = append(j.ReasonCodes, "DATABASE_STALE", reason)
+				j.Phase, j.FinishedAt, j.RuntimeCleanupComplete = "FAILED", nowText(), true
+				if len(j.ConfirmedRejections) == 0 {
+					j.Verdict = "HOLD"
+				}
+				if reason == "CANCELLED" {
+					j.Phase = "CANCELLED"
+					j.ExecutionErrors = append(j.ExecutionErrors, reason)
+					j.ReasonCodes = append(j.ReasonCodes, reason)
+				} else {
+					j.ExecutionErrors = append(j.ExecutionErrors, "DATABASE_STALE", reason)
+					j.ReasonCodes = append(j.ReasonCodes, "DATABASE_STALE", reason)
+				}
+				j.Coverage.AVResult = "inconclusive"
 			}
-			j.Coverage.AVResult = "inconclusive"
-			if _, err = tx.Exec("DELETE FROM scan_queue WHERE job_id=? AND attempt_id=?", id, attemptID); err != nil {
-				return storageError()
+			if err = writeJobAndAttempt(ctx, tx, j); err != nil {
+				return err
+			}
+			if err = execAll(ctx, tx, statement{queue, []any{id, attemptID}}); err != nil {
+				return err
 			}
 		}
-		if writeJobAndAttempt(ctx, tx, j) != nil {
-			return storageError()
-		}
-	}
-	if _, err = tx.Exec("DELETE FROM resource_pins WHERE owner_id=?", attemptID); err != nil {
-		return storageError()
-	}
-	if _, err = tx.Exec("DELETE FROM update_waiters WHERE attempt_id=?", attemptID); err != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+		return execAll(ctx, tx,
+			statement{"DELETE FROM resource_pins WHERE owner_id=?", []any{attemptID}},
+			statement{"DELETE FROM update_waiters WHERE attempt_id=?", []any{attemptID}})
+	})
 }
 
 // resolveUpdateWaitersLocked settles jobs waiting on the current definition control state.

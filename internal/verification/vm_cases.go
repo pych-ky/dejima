@@ -7,7 +7,6 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -113,19 +112,11 @@ func runVM(h *Harness) {
 	_, err := writer.Write(document)
 	Must(err)
 	Must(writer.Close())
-	Write(filepath.Join(h.InputDirectory, "data.json"), document)
-	Write(filepath.Join(h.InputDirectory, "document.png"), document)
-	invalid := []byte(`{"count":1,"count":2}`)
-	Write(filepath.Join(h.InputDirectory, "invalid.json"), invalid)
-	Write(filepath.Join(h.InputDirectory, "data.bin.png"), binary)
-	Write(filepath.Join(h.InputDirectory, "data.unknown"), compressed.Bytes())
-	pdf, attached := vmPDF(nil), vmPDF(document)
-	Write(filepath.Join(h.InputDirectory, "plain.pdf"), pdf)
-	Write(filepath.Join(h.InputDirectory, "attached.pdf"), attached)
-	broken := vmOutlinePDF("/Annots[5 0 R]")
-	Write(filepath.Join(h.InputDirectory, "broken.pdf"), broken)
-	mixed := vmMixedZIP(root, vmOutlinePDF(""), document)
-	Write(filepath.Join(h.InputDirectory, "mixed.zip"), mixed)
+	// Write a generated input and describe it for submission.
+	input := func(name string, body []byte) Object {
+		Write(filepath.Join(h.InputDirectory, name), body)
+		return vmEntryInput(name, "", body)
+	}
 	h.Check("existing_fixture_expectations", Str(text, "expected", "text_validation") == "ACCEPT_TXT_STRUCTURE" && Str(archive, "expected", "zip_validation") == "BLOCK" && Str(archive, "expected", "reason") == "UNSAFE_ARCHIVE_PATH")
 	h.Check("gates_closed", GatesClosed(s.start()))
 	var blocked Object
@@ -135,15 +126,15 @@ func runVM(h *Harness) {
 		code          int
 		input         Object
 	}{{"normal-txt", "HOLD", 10, text}, {"unsafe-zip", "BLOCK", 20, archive},
-		{"json", "HOLD", 10, vmEntryInput("data.json", "", document)},
-		{"renamed-json", "HOLD", 10, vmEntryInput("document.png", "", document)},
-		{"invalid-json", "HOLD", 10, vmEntryInput("invalid.json", "", invalid)},
-		{"pdf", "HOLD", 10, vmEntryInput("plain.pdf", "", pdf)},
-		{"attached-pdf", "HOLD", 10, vmEntryInput("attached.pdf", "", attached)},
-		{"broken-pdf", "HOLD", 10, vmEntryInput("broken.pdf", "", broken)},
-		{"mixed-zip", "HOLD", 10, vmEntryInput("mixed.zip", "", mixed)},
-		{"unknown-binary", "HOLD", 10, vmEntryInput("data.bin.png", "", binary)},
-		{"scan-only-gzip", "HOLD", 10, vmEntryInput("data.unknown", "", compressed.Bytes())}} {
+		{"json", "HOLD", 10, input("data.json", document)},
+		{"renamed-json", "HOLD", 10, input("document.png", document)},
+		{"invalid-json", "HOLD", 10, input("invalid.json", []byte(`{"count":1,"count":2}`))},
+		{"pdf", "HOLD", 10, input("plain.pdf", vmPDF(nil))},
+		{"attached-pdf", "HOLD", 10, input("attached.pdf", vmPDF(document))},
+		{"broken-pdf", "HOLD", 10, input("broken.pdf", vmOutlinePDF("/Annots[5 0 R]"))},
+		{"mixed-zip", "HOLD", 10, input("mixed.zip", vmMixedZIP(root, vmOutlinePDF(""), document))},
+		{"unknown-binary", "HOLD", 10, input("data.bin.png", binary)},
+		{"scan-only-gzip", "HOLD", 10, input("data.unknown", compressed.Bytes())}} {
 		fmt.Println(string(Encoded(Object{"event": "STARTING_CASE", "case": test.name})))
 		receipt, directory := s.submit(test.input, test.name)
 		code, job := vmWaitCLI(h, Str(receipt, "job_id"))
@@ -213,11 +204,7 @@ func runVM(h *Harness) {
 	s.runner = Object{"pid": pid, "start_abstime": identity["start_abstime"]}
 	h.Stop(true)
 	s.stopped(directory)
-	end := time.Now().Add(15 * time.Second)
-	for time.Now().Before(end) && hostvm.IdentityReadback(s.runner)["same_identity_live"] != false {
-		time.Sleep(50 * time.Millisecond)
-	}
-	h.Check("orphan_runner_exited", hostvm.IdentityReadback(s.runner)["same_identity_live"] == false)
+	vmWaitIdentityExit(h, "orphan_runner_exited", s.runner)
 	s.start()
 	job := vmWaitJob(h, Str(receipt, "job_id"), 45*time.Second)
 	h.Check("broker_death_recovers_hold", Str(job, "phase") == "FAILED" && Str(job, "verdict") == "HOLD" && Contains(Get(job, "execution_errors"), "INTERRUPTED"))
@@ -244,7 +231,7 @@ func runVMDocuments(h *Harness) {
 		if reason != "" {
 			reasons = append(reasons, reason)
 		}
-		h.Check(name+"_profile_result", Get(report, "result", "structure_status") == Get(expected, "product_validation") && Equal(Get(report, "result", "reason_codes"), reasons) && len(db["rejection_evidence"].([]Object)) == 0)
+		h.Check(name+"_profile_result", Get(report, "result", "structure_status") == Get(expected, "product_validation") && Equal(Get(report, "result", "reason_codes"), reasons) && len(List(db, "rejection_evidence")) == 0)
 		if Str(expected, "product_validation") == "ACCEPT_FORMAT_STRUCTURE" {
 			manifest := List(report, "result", "manifest")
 			valid := Bool(report, "manifest_complete") && len(manifest) > 0 && Str(manifest[0], "format") == Str(test, "kind") && Str(manifest[0], "kind") == "container"
@@ -290,13 +277,14 @@ func runVMURL(h *Harness) {
 	buildWithGatesClosed(h, "url-network", binary, map[string]string{source: NetworkFactory(info)})
 	h.Binary = binary
 	var suite *vmSuite
+	// Start the broker without extra options for an intake-only run.
+	start := func() Object { return h.Start() }
 	if !h.IntakeOnly {
 		suite = newVMSuite(h)
 		defer suite.finish()
-		h.Check("gates_closed", GatesClosed(suite.start()))
-	} else {
-		h.Check("gates_closed", GatesClosed(h.Start()))
+		start = suite.start
 	}
+	h.Check("gates_closed", GatesClosed(start()))
 	defer h.Stop(false)
 	// Submit a URL to the local verification transport.
 	submit := func(path, expected string) (int, Object) {
@@ -329,19 +317,11 @@ func runVMURL(h *Harness) {
 		failed := vmWaitJob(h, Str(submitted, "job_id"), 30*time.Second)
 		h.Check(test.path+"_failed_without_original", Str(failed, "phase") == "FAILED" && Str(failed, "verdict") == "HOLD" && Get(failed, "input_receipt") == nil && Contains(Get(failed, "execution_errors"), test.reason) && Bool(failed, "runtime_cleanup_complete") && Get(failed, "release", "eligible") == false)
 	}
-	metadata := vmRows(h, "SELECT data FROM intake_metadata WHERE job_id=?", Str(first, "job_id"))
+	metadata := h.Rows("SELECT data FROM intake_metadata WHERE job_id=?", Str(first, "job_id"))
 	h.Check("response_mime_persisted", len(metadata) == 1 && Str(metadata[0], "data", "declared_media_type") == "text/plain")
-	partials, err := os.ReadDir(filepath.Join(h.Data, "partial"))
-	Must(err)
-	objects, err := os.ReadDir(filepath.Join(h.Data, "objects"))
-	Must(err)
-	h.Check("only_success_commits_original", vmScalar(h, "SELECT count(*) FROM reservations") == 0 && len(partials) == 0 && len(objects) == 1)
+	h.Check("only_success_commits_original", h.Count("SELECT count(*) FROM reservations") == 0 && len(entryNames(filepath.Join(h.Data, "partial"))) == 0 && len(entryNames(filepath.Join(h.Data, "objects"))) == 1)
 	h.Stop(false)
-	if suite != nil {
-		suite.start()
-	} else {
-		h.Start()
-	}
+	start()
 	code, replay = submit("ok", Str(info, "sha256"))
 	h.Check("url_replay_survives_restart", code == 0 && Bool(replay, "replayed") && Get(replay, "job_id") == Get(first, "job_id") && Equal(Get(replay, "input_receipt"), receipt) && Str(replay, "job", "verdict") == "HOLD")
 	code, unspecified := h.CLIInput([]byte("https://example.com/ok\n"), "submit", "url", "--url-stdin", "--idempotency-key", "url-no-type")

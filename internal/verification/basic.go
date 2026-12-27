@@ -3,12 +3,13 @@ package verification
 
 import (
 	"bytes"
-	"encoding/base64"
+	"context"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -47,26 +48,18 @@ func (h *Harness) StalledWait(id string, snapshot bool) (bool, int, Object, time
 	// Resume the test broker when the wait check ends.
 	defer func() { Must(h.Process.Process.Signal(syscall.SIGCONT)) }()
 	started := time.Now()
-	cmd := exec.Command(h.Binary, "--data-dir", h.Data, "wait", id, "--require-pass", "--timeout", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, h.Binary, "--data-dir", h.Data, "wait", id, "--require-pass", "--timeout", "1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	Must(cmd.Start())
-	done := make(chan error, 1)
-	// Wait for the CLI child process to exit.
-	go func() { done <- cmd.Wait() }()
 	if snapshot {
 		time.Sleep(200 * time.Millisecond)
 		Must(h.Process.Process.Signal(syscall.SIGSTOP))
 	}
-	completed := true
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		completed = false
-		Must(cmd.Process.Kill())
-		<-done
-	}
+	_ = cmd.Wait()
 	code := cmd.ProcessState.ExitCode()
 	h.Responses = append(h.Responses, stdout.Bytes(), stderr.Bytes())
 	h.Commands = append(h.Commands, Object{"operation": "wait", "exit_code": code})
@@ -74,7 +67,7 @@ func (h *Harness) StalledWait(id string, snapshot bool) (bool, int, Object, time
 	if stdout.Len() > 0 {
 		value = Decode(stdout.Bytes())
 	}
-	return completed, code, value, time.Since(started)
+	return ctx.Err() == nil, code, value, time.Since(started)
 }
 
 // runBasic checks synthetic intake and HOLD decisions across the basic interfaces.
@@ -142,7 +135,7 @@ func runBasic(h *Harness) {
 	code, waited = h.CLI("wait", failedID, "--require-pass", "--timeout", "0")
 	h.Check("wait_failed_exit30", code == 30 && Str(waited, "verdict") == "HOLD")
 	uploadMetadata := Object{"source_kind": "upload", "idempotency_key": "upload-first", "display_name": "synthetic.txt", "expected_sha256": Digest(InputA)}
-	headers := map[string]string{"Content-Type": "application/octet-stream", "FileGate-Metadata": base64.RawURLEncoding.EncodeToString(Encoded(uploadMetadata))}
+	headers := map[string]string{"Content-Type": "application/octet-stream", "FileGate-Metadata": base64Raw(uploadMetadata)}
 	status, uploaded := h.Request("POST", "/v1/uploads", nil, headers, InputA)
 	h.Check("upload_committed_hold", status == 202 && Str(uploaded, "input_receipt", "sha256") == Digest(InputA) && Str(uploaded, "job", "verdict") == "HOLD")
 	for _, framing := range []string{"length", "chunked"} {
@@ -154,8 +147,7 @@ func runBasic(h *Harness) {
 	pendingMetadata, connection, pendingID := h.BeginPartial("concurrent-key")
 	status, pendingReplay, closed, _ := h.UnreadUpload(pendingMetadata, "chunked")
 	h.Check("concurrent_same_key_202", status == 202 && Str(pendingReplay, "job_id") == pendingID && Get(pendingReplay, "input_receipt") == nil && Get(pendingReplay, "body_consumed") == false && closed)
-	other := Object{}
-	maps.Copy(other, pendingMetadata)
+	other := maps.Clone(pendingMetadata)
 	other["idempotency_key"] = "busy-key"
 	status, busy, closed, duration := h.UnreadUpload(other, "length")
 	h.Check("concurrent_other_key_busy", status == 429 && ErrorCode(busy) == "RESOURCE_BUSY" && closed && duration < 1500*time.Millisecond)
@@ -221,15 +213,12 @@ func runBasic(h *Harness) {
 	h.Check("crashed_partial_recovers_hold", Str(recovered, "phase") == "FAILED" && Str(recovered, "verdict") == "HOLD" && Get(recovered, "input_receipt") == nil && Contains(Get(recovered, "reason_codes"), "INTERRUPTED"))
 	status, old, closed, _ = h.UnreadUpload(crashMetadata, "length")
 	h.Check("crashed_intake_key_fixed", status == 409 && ErrorCode(old) == "INTAKE_TERMINAL_WITHOUT_INPUT" && closed)
-	rows := h.Query("SELECT count(*) FROM reservations")
-	partial, err := os.ReadDir(filepath.Join(h.Data, "partial"))
-	Must(err)
-	h.Check("reservations_and_partial_reclaimed", len(rows) == 1 && rows[0][0] == int64(0) && len(partial) == 0)
+	h.Check("reservations_and_partial_reclaimed", h.Count("SELECT count(*) FROM reservations") == 0 && len(entryNames(filepath.Join(h.Data, "partial"))) == 0)
 	basicURLQueue(h)
 	basicMCP(h, source, jobID)
 	basicPagination(h)
 	h.Stop(false)
-	combined := bytes.Join(append(append([][]byte{}, h.Logs...), h.Responses...), []byte{'\n'})
+	combined := bytesJoin(h.Logs, h.Responses)
 	privacy := true
 	for _, marker := range [][]byte{[]byte("PRIVATE_BODY_MARKER"), []byte("PRIVATE_FILENAME_MARKER"), []byte("PRIVATE_URL_QUERY_MARKER"), []byte(h.InputDirectory)} {
 		privacy = privacy && !bytes.Contains(combined, marker)
@@ -247,16 +236,16 @@ func basicPagination(h *Harness) {
 		status, rejected, closed, _ := h.UnreadUpload(metadata, "length")
 		h.Check("metadata_"+field+"_rejected_before_body", status == 400 && closed && ErrorCode(rejected) == "INVALID_REQUEST")
 		metadata[field] = string(bytes.Repeat([]byte{'a'}, maximum))
-		status, accepted := h.Request("POST", "/v1/uploads", nil, map[string]string{"Content-Type": "application/octet-stream", "FileGate-Metadata": base64.RawURLEncoding.EncodeToString(Encoded(metadata))}, InputA)
+		status, accepted := h.Request("POST", "/v1/uploads", nil, map[string]string{"Content-Type": "application/octet-stream", "FileGate-Metadata": base64Raw(metadata)}, InputA)
 		h.Check("metadata_"+field+"_boundary_reuses_unconsumed_key", status == 202 && Bool(accepted, "current_input_checked") && Str(accepted, "input_receipt", "sha256") == Digest(InputA))
 	}
-	created := map[string]bool{}
+	created := []string{}
 	for i := range 105 {
 		status, receipt := h.Request("POST", "/v1/jobs", Object{"source_kind": "local", "root_id": "fixture", "source": "pages.txt", "idempotency_key": fmt.Sprint("page-", i)}, nil, nil)
 		if status != 202 {
 			panic(Failure{"pagination_input_creation"})
 		}
-		created[Str(receipt, "job_id")] = true
+		created = append(created, Str(receipt, "job_id"))
 	}
 	status, first := h.Request("GET", "/v1/jobs", nil, nil, nil)
 	h.Check("list_default_page_is_bounded", status == 200 && len(List(first, "jobs")) == 100 && Str(first, "next_cursor") != "")
@@ -272,9 +261,7 @@ func basicPagination(h *Harness) {
 		if status != 200 || len(List(page, "jobs")) > 17 {
 			panic(Failure{"pagination_page_bound"})
 		}
-		for _, job := range List(page, "jobs") {
-			actual = append(actual, Str(job, "job_id"))
-		}
+		actual = append(actual, column(List(page, "jobs"), "job_id")...)
 		pages++
 		if page["next_cursor"] == nil {
 			break
@@ -284,37 +271,16 @@ func basicPagination(h *Harness) {
 			panic(Failure{"pagination_no_progress"})
 		}
 	}
-	rows := h.Query("SELECT id FROM jobs ORDER BY created DESC,id DESC")
-	expected := []string{}
-	seen := map[string]bool{}
-	duplicates := false
-	for _, id := range actual {
-		if seen[id] {
-			duplicates = true
-		}
-		seen[id] = true
-	}
-	for _, row := range rows {
-		expected = append(expected, row[0].(string))
-	}
+	expected := column(List(h.Rows("SELECT id FROM jobs ORDER BY created DESC,id DESC")), "id")
 	allCreated := true
-	for id := range created {
-		allCreated = allCreated && seen[id]
+	for _, id := range created {
+		allCreated = allCreated && slices.Contains(actual, id)
 	}
-	h.Check("list_cursor_has_no_duplicates_or_omissions", Equal(actual, expected) && !duplicates && allCreated, Object{"jobs": len(actual), "pages": pages})
+	h.Check("list_cursor_has_no_duplicates_or_omissions", Equal(actual, expected) && allCreated, Object{"jobs": len(actual), "pages": pages})
 	code, cli := h.CLI("list", "--cursor", Str(first, "next_cursor"), "--limit", "11")
-	ids := []string{}
-	for _, job := range List(cli, "jobs") {
-		ids = append(ids, Str(job, "job_id"))
-	}
-	h.Check("list_cli_cursor", code == 0 && Equal(ids, expected[100:111]))
+	h.Check("list_cli_cursor", code == 0 && Equal(column(List(cli, "jobs"), "job_id"), expected[100:111]))
 	code, replies := h.MCP(append(MCPInit(), MCPCall(2, "list_jobs", Object{"cursor": Str(first, "next_cursor"), "limit": 11})))
-	page := MCPValue(replies[2])
-	ids = nil
-	for _, job := range List(page, "jobs") {
-		ids = append(ids, Str(job, "job_id"))
-	}
-	h.Check("list_mcp_cursor", code == 0 && Get(replies[2], "result", "isError") == false && Equal(ids, expected[100:111]))
+	h.Check("list_mcp_cursor", code == 0 && Get(replies[2], "result", "isError") == false && Equal(column(List(MCPValue(replies[2]), "jobs"), "job_id"), expected[100:111]))
 	for name, query := range map[string]string{"unknown": "unknown=1", "duplicate": "limit=1&limit=2", "zero": "limit=0", "large": "limit=101", "empty": "cursor=", "invalid": "cursor=not-a-cursor"} {
 		status, value := h.Request("GET", "/v1/jobs?"+query, nil, nil, nil)
 		h.Check("list_query_rejects_"+name, status == 400 && (ErrorCode(value) == "INVALID_REQUEST" || ErrorCode(value) == "INVALID_CURSOR"))
@@ -339,12 +305,8 @@ func basicMCP(h *Harness, source, jobID string) {
 	}
 	h.Check("mcp_handshake_and_tools", code == 0 && Str(replies[0], "error", "message") == "NOT_INITIALIZED" && Str(replies[1], "result", "protocolVersion") == "2025-06-18" && len(tools) == 10 && Equal(Get(tools["get_release"], "inputSchema", "required"), []string{"release_id"}) && Equal(Get(tools["abort_release"], "inputSchema", "required"), []string{"release_id"}) && Int(tools["wait_job"], "inputSchema", "properties", "timeout", "maximum") == 30 && Equal(Get(tools["submit_file"], "inputSchema", "required"), []string{"path", "idempotency_key"}))
 	h.Check("mcp_product_flow_hold", Str(job, "verdict") == "HOLD" && Get(job, "release", "eligible") == false && Bool(replies[4], "result", "isError") && ErrorCode(released) == "INCOMPLETE_REQUIRED_CHECKS" && Str(submitted, "input_receipt", "sha256") == Digest(InputA) && Str(submitted, "job", "verdict") == "HOLD")
-	listed := MCPValue(replies[6])
 	waited := MCPValue(replies[7])
-	found := false
-	for _, job := range List(listed, "jobs") {
-		found = found || Str(job, "job_id") == jobID
-	}
+	found := slices.Contains(column(List(MCPValue(replies[6]), "jobs"), "job_id"), jobID)
 	h.Check("mcp_optional_arguments_and_meta", Get(replies[6], "result", "isError") == false && found && Get(replies[3], "result", "isError") == false)
 	h.Check("mcp_wait_default_and_upper_bound", Get(replies[7], "result", "isError") == false && Str(waited, "job_id") == jobID && Str(waited, "verdict") == "HOLD" && Bool(replies[8], "result", "isError"))
 	h.Check("mcp_unknown_tool_arguments_rejected", Bool(replies[9], "result", "isError"))
@@ -387,17 +349,13 @@ func basicURLQueue(h *Harness) {
 		ids = append(ids, Str(receipt, "job_id"))
 	}
 	status, limited := h.Request("POST", "/v1/jobs/url", request, map[string]string{"Idempotency-Key": "url-over-capacity"}, nil)
-	pending := h.Query("SELECT count(*) FROM reservations")
+	pending := h.Count("SELECT count(*) FROM reservations")
 	_, listed := h.Request("GET", "/v1/jobs", nil, nil, nil)
-	idSet := map[string]bool{}
-	for _, id := range ids {
-		idSet[id] = true
-	}
 	queued := 0
 	allQueued := true
 	active := []string{}
 	for _, job := range List(listed, "jobs") {
-		if idSet[Str(job, "job_id")] {
+		if slices.Contains(ids, Str(job, "job_id")) {
 			queued++
 			allQueued = allQueued && Str(job, "phase") == "QUEUED" && Get(job, "input_receipt") == nil
 		}
@@ -405,7 +363,7 @@ func basicURLQueue(h *Harness) {
 			active = append(active, Str(job, "job_id"))
 		}
 	}
-	h.Check("url_queue_limit_and_single_ingest", status == 429 && ErrorCode(limited) == "RESOURCE_BUSY" && pending[0][0] == int64(20) && queued == 19 && allQueued && Equal(active, []string{activeID}), Object{"queued_job_ids": ids})
+	h.Check("url_queue_limit_and_single_ingest", status == 429 && ErrorCode(limited) == "RESOURCE_BUSY" && pending == 20 && queued == 19 && allQueued && Equal(active, []string{activeID}), Object{"queued_job_ids": ids})
 	allCancelled := true
 	for _, id := range ids {
 		status, job := h.Request("POST", "/v1/jobs/"+id+"/cancel", Object{}, nil, nil)
@@ -425,6 +383,5 @@ func basicURLQueue(h *Harness) {
 	recovered := h.WaitJob(Str(crash, "job_id"), true)
 	h.Check("url_crash_recovers_without_fetch", Str(recovered, "phase") == "FAILED" && Str(recovered, "verdict") == "HOLD" && Get(recovered, "input_receipt") == nil && Contains(Get(recovered, "execution_errors"), "INTERRUPTED"))
 	status, old = h.Request("POST", "/v1/jobs/url", request, map[string]string{"Idempotency-Key": "url-crash"}, nil)
-	pending = h.Query("SELECT count(*) FROM reservations")
-	h.Check("url_crash_key_and_reservation_recovery", status == 409 && ErrorCode(old) == "INTAKE_TERMINAL_WITHOUT_INPUT" && Str(old, "error", "receipt", "job_id") == Str(crash, "job_id") && pending[0][0] == int64(0))
+	h.Check("url_crash_key_and_reservation_recovery", status == 409 && ErrorCode(old) == "INTAKE_TERMINAL_WITHOUT_INPUT" && Str(old, "error", "receipt", "job_id") == Str(crash, "job_id") && h.Count("SELECT count(*) FROM reservations") == 0)
 }

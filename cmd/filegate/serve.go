@@ -133,13 +133,12 @@ func serve(data string, args []string) (exitCode int) {
 		}
 		close(stopped)
 	}()
-	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-		stop()
-		<-stopped
-		return failure("SERVICE_FAILED")
-	}
+	err = server.Serve(listener)
 	stop()
 	<-stopped
+	if err != nil && err != http.ErrServerClosed {
+		return failure("SERVICE_FAILED")
+	}
 	return 0
 }
 

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"filegate.local/filegate/internal/inspect"
 )
 
 // projectDisplayName fills the job's display name according to the configured name-sharing policy.
@@ -22,7 +24,7 @@ func (b *Broker) projectDisplayName(ctx context.Context, job *Job) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	var metadata scanMetadata
+	var metadata inspect.Metadata
 	if err != nil || len(body) > 16<<10 || json.Unmarshal(body, &metadata) != nil || len(metadata.DisplayName) > 2048 {
 		return storageError()
 	}

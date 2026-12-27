@@ -11,9 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"filegate.local/filegate/internal/vmbridge"
 
 	"golang.org/x/sys/unix"
 )
@@ -26,108 +26,11 @@ var errInvalid = errors.New("UPDATE_BRIDGE_INVALID")
 
 type object = map[string]any
 
-// decode decodes one JSON value with the protocol checks.
-func decode(data []byte) (any, error) {
-	if !utf8.Valid(data) || !validEscapes(data) {
-		return nil, errInvalid
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber()
-	value, err := tokenValue(d, 0)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = d.Token(); err != io.EOF {
-		return nil, errInvalid
-	}
-	return value, nil
-}
-
-// encoding/json replaces unpaired surrogates; the bridge must reject them.
-func validEscapes(data []byte) bool {
-	for i := 0; i < len(data); i++ {
-		if data[i] != '\\' || i+1 == len(data) {
-			continue
-		}
-		if data[i+1] != 'u' || i+6 > len(data) {
-			i++
-			continue
-		}
-		code, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 16)
-		if err != nil {
-			return false
-		}
-		if code >= 0xdc00 && code <= 0xdfff {
-			return false
-		}
-		if code >= 0xd800 && code <= 0xdbff {
-			if i+12 > len(data) || data[i+6] != '\\' || data[i+7] != 'u' {
-				return false
-			}
-			low, err := strconv.ParseUint(string(data[i+8:i+12]), 16, 16)
-			if err != nil || low < 0xdc00 || low > 0xdfff {
-				return false
-			}
-			i += 6
-		}
-		i += 5
-	}
-	return true
-}
-
-// tokenValue reads the next JSON value with its nesting limit.
-func tokenValue(d *json.Decoder, depth int) (any, error) {
-	if depth > 64 {
-		return nil, errInvalid
-	}
-	t, err := d.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch t {
-	case json.Delim('{'):
-		m := object{}
-		for d.More() {
-			key, err := d.Token()
-			if err != nil {
-				return nil, err
-			}
-			name, ok := key.(string)
-			if !ok {
-				return nil, errInvalid
-			}
-			if _, exists := m[name]; exists {
-				return nil, errInvalid
-			}
-			v, err := tokenValue(d, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			m[name] = v
-		}
-		if end, err := d.Token(); err != nil || end != json.Delim('}') {
-			return nil, errInvalid
-		}
-		return m, nil
-	case json.Delim('['):
-		items := []any{}
-		for d.More() {
-			v, err := tokenValue(d, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			items = append(items, v)
-		}
-		if end, err := d.Token(); err != nil || end != json.Delim(']') {
-			return nil, errInvalid
-		}
-		return items, nil
-	case json.Delim('}'), json.Delim(']'):
-		return nil, errInvalid
-	default:
-		return t, nil
-	}
-}
+// The update bridge shares the scan bridge's strict JSON and workspace checks.
+var (
+	decode    = vmbridge.DecodeObject
+	workspace = vmbridge.NormalizeWorkspace
+)
 
 // encoded encodes the protocol message.
 func encoded(value any) ([]byte, error) {

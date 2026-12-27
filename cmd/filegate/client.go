@@ -34,15 +34,9 @@ func writeClientConfig(data string, config clientConfig) error {
 		return err
 	}
 	defer os.Remove(temporary.Name())
-	if _, err = temporary.Write(body); err == nil {
-		err = temporary.Sync()
-	}
-	closeErr := temporary.Close()
-	if err != nil {
+	_, err = temporary.Write(body)
+	if err = errors.Join(err, temporary.Sync(), temporary.Close()); err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	if err = os.Rename(temporary.Name(), filepath.Join(data, "client.json")); err != nil {
 		return err
@@ -51,12 +45,7 @@ func writeClientConfig(data string, config clientConfig) error {
 	if err != nil {
 		return err
 	}
-	err = directory.Sync()
-	closeErr = directory.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // localInput chooses the most specific configured input root for a path.

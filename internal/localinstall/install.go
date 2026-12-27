@@ -103,55 +103,31 @@ func regular(file *os.File) (unix.Stat_t, error) {
 	return info, nil
 }
 
-// sameFile compares file identity and metadata used to detect modification.
-func sameFile(a, b unix.Stat_t) bool {
-	return a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Nlink == b.Nlink && a.Uid == b.Uid && a.Gid == b.Gid && a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
-}
-
-// hashFile reads the expected bytes and rechecks the source metadata.
-func hashFile(file *os.File, before unix.Stat_t) (string, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
+// hashFile returns the digest of the whole file.
+func hashFile(file *os.File) (string, error) {
 	hash := sha256.New()
-	if _, err := io.CopyN(hash, file, before.Size); err != nil {
-		return "", err
-	}
-	after, err := regular(file)
-	if err != nil || !sameFile(before, after) {
-		return "", installError("SOURCE_CHANGED_DURING_COPY")
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	_, err := io.Copy(hash, file)
+	return hex.EncodeToString(hash.Sum(nil)), err
 }
 
-// manifestFields checks for the exact set of unique non-null manifest fields.
-func manifestFields(body []byte) bool {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	first, err := decoder.Token()
-	if err != nil || first != json.Delim('{') {
-		return false
+// manifestBody encodes the record stored beside an installed binary.
+func manifestBody(expected string, stage3 bool) []byte {
+	body, _ := json.Marshal(manifest{Schema: 1, BinarySHA256: expected, Distribution: "local-development", Stage3Completed: stage3})
+	return append(body, '\n')
+}
+
+// installedHash checks the owner, mode, and link count of an installed file and returns its digest.
+func installedHash(directory *os.File, name string, mode uint32) (string, error) {
+	file, err := openAt(int(directory.Fd()), name, unix.O_RDONLY, 0)
+	if err != nil {
+		return "", err
 	}
-	seen := map[string]bool{}
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, ok := token.(string)
-		if err != nil || !ok || seen[key] {
-			return false
-		}
-		switch key {
-		case "schema", "binary_sha256", "distribution", "stage3_completed":
-		default:
-			return false
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return false
-		}
-		seen[key] = true
+	defer file.Close()
+	info, err := regular(file)
+	if err != nil || info.Uid != uint32(os.Geteuid()) || uint32(info.Mode)&07777 != mode || info.Nlink != 1 {
+		return "", installError("INSTALLED_FILE_INVALID")
 	}
-	last, err := decoder.Token()
-	var extra any
-	return err == nil && last == json.Delim('}') && len(seen) == 4 && decoder.Decode(&extra) == io.EOF
+	return hashFile(file)
 }
 
 // validateVersion checks the installed binary and its manifest.
@@ -161,43 +137,17 @@ func validateVersion(versions *os.File, expected string, newTarget bool) error {
 		return err
 	}
 	defer directory.Close()
-	file, err := openAt(int(directory.Fd()), "filegate", unix.O_RDONLY, 0)
-	if err != nil {
+	if sum, err := installedHash(directory, "filegate", 0500); err != nil || sum != expected {
 		return installError("INSTALLED_BINARY_INVALID")
 	}
-	info, err := regular(file)
-	if err != nil || info.Uid != uint32(os.Geteuid()) || info.Mode&07777 != 0500 || info.Nlink != 1 {
-		file.Close()
-		return installError("INSTALLED_BINARY_INVALID")
+	sum, err := installedHash(directory, "manifest.json", 0600)
+	// A retained version keeps the acceptance flag recorded when it was installed.
+	for _, stage3 := range []bool{true, false} {
+		if known := sha256.Sum256(manifestBody(expected, stage3)); err == nil && sum == hex.EncodeToString(known[:]) && (!newTarget || stage3 == stage3Completed(expected)) {
+			return nil
+		}
 	}
-	actual, err := hashFile(file, info)
-	closeErr := file.Close()
-	if err != nil || closeErr != nil || actual != expected {
-		return installError("INSTALLED_BINARY_INVALID")
-	}
-	file, err = openAt(int(directory.Fd()), "manifest.json", unix.O_RDONLY, 0)
-	if err != nil {
-		return installError("INSTALLED_MANIFEST_INVALID")
-	}
-	defer file.Close()
-	info, err = regular(file)
-	if err != nil || info.Uid != uint32(os.Geteuid()) || info.Mode&07777 != 0600 || info.Nlink != 1 || info.Size > 4096 {
-		return installError("INSTALLED_MANIFEST_INVALID")
-	}
-	body, err := io.ReadAll(io.LimitReader(file, 4097))
-	var value manifest
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	after, statErr := regular(file)
-	decodeErr := decoder.Decode(&value)
-	expectedStage3 := value.Stage3Completed
-	if newTarget {
-		expectedStage3 = stage3Completed(expected)
-	}
-	if err != nil || len(body) > 4096 || statErr != nil || !sameFile(info, after) || !manifestFields(body) || decodeErr != nil || value != (manifest{Schema: 1, BinarySHA256: expected, Distribution: "local-development", Stage3Completed: expectedStage3}) {
-		return installError("INSTALLED_MANIFEST_INVALID")
-	}
-	return nil
+	return installError("INSTALLED_MANIFEST_INVALID")
 }
 
 // openParent checks the destination path and opens the installation parent.
@@ -229,40 +179,31 @@ func openParent(prefix string) (*os.File, string, error) {
 			break
 		}
 	}
-	directory, err := os.Open("/")
-	if err != nil {
-		return nil, "", err
-	}
-	for part := range strings.SplitSeq(strings.TrimPrefix(parent, "/"), "/") {
-		if part == "" {
-			continue
-		}
-		next, e := openAt(int(directory.Fd()), part, unix.O_RDONLY|unix.O_DIRECTORY, 0)
-		directory.Close()
-		if e != nil {
-			return nil, "", e
-		}
-		directory = next
-	}
-	return directory, filepath.Base(canonical), nil
+	directory, err := os.OpenFile(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	return directory, filepath.Base(canonical), err
 }
 
 // randomName creates a random staging name with the supplied prefix.
-func randomName(prefix string) (string, error) {
+func randomName(prefix string) string {
 	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", err
-	}
-	return prefix + hex.EncodeToString(value[:]), nil
+	rand.Read(value[:])
+	return prefix + hex.EncodeToString(value[:])
 }
 
-// stageVersion writes and verifies a version before publishing its directory.
-func stageVersion(source, versions *os.File, original unix.Stat_t, expected string) (err error) {
-	name, err := randomName(".install-")
+// stageFile writes a new file in the staging directory and flushes it to storage.
+func stageFile(directory *os.File, name string, mode os.FileMode, content io.Reader) error {
+	file, err := openAt(int(directory.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	if err = unix.Mkdirat(int(versions.Fd()), name, 0700); err != nil {
+	_, err = io.Copy(file, content)
+	return errors.Join(err, file.Chmod(mode), syncFile(file), file.Close())
+}
+
+// stageVersion writes and verifies a version before publishing its directory.
+func stageVersion(source, versions *os.File, expected string) error {
+	name := randomName(".install-")
+	if err := unix.Mkdirat(int(versions.Fd()), name, 0700); err != nil {
 		return err
 	}
 	directory, err := privateAt(int(versions.Fd()), name)
@@ -271,113 +212,25 @@ func stageVersion(source, versions *os.File, original unix.Stat_t, expected stri
 	}
 	defer directory.Close()
 	published := false
-	var directoryInfo unix.Stat_t
-	if err = unix.Fstat(int(directory.Fd()), &directoryInfo); err != nil {
-		return err
-	}
-	created := map[string]unix.Stat_t{}
 	// Remove this staging directory only if publication did not complete.
 	defer func() {
-		if published {
-			return
-		}
-		// Only this invocation's two known files are eligible for temporary cleanup.
-		for child, owned := range created {
-			var named unix.Stat_t
-			e := unix.Fstatat(int(directory.Fd()), child, &named, unix.AT_SYMLINK_NOFOLLOW)
-			if errors.Is(e, unix.ENOENT) {
-				continue
-			}
-			if e != nil || named.Dev != owned.Dev || named.Ino != owned.Ino || named.Nlink != 1 || named.Uid != owned.Uid || named.Mode&unix.S_IFMT != unix.S_IFREG {
-				err = installError("LOCAL_INSTALL_FAILED")
-				continue
-			}
-			if e = unix.Unlinkat(int(directory.Fd()), child, 0); e != nil {
-				err = e
-			}
-		}
-		if e := directory.Sync(); e != nil {
-			err = e
-		}
-		var named unix.Stat_t
-		if e := unix.Fstatat(int(versions.Fd()), name, &named, unix.AT_SYMLINK_NOFOLLOW); e != nil || named.Dev != directoryInfo.Dev || named.Ino != directoryInfo.Ino || named.Mode&unix.S_IFMT != unix.S_IFDIR {
-			err = installError("LOCAL_INSTALL_FAILED")
-			return
-		}
-		if e := unix.Unlinkat(int(versions.Fd()), name, unix.AT_REMOVEDIR); e != nil {
-			err = e
-		} else if e = versions.Sync(); e != nil {
-			err = e
+		if !published {
+			unix.Unlinkat(int(directory.Fd()), "filegate", 0)
+			unix.Unlinkat(int(directory.Fd()), "manifest.json", 0)
+			unix.Unlinkat(int(versions.Fd()), name, unix.AT_REMOVEDIR)
 		}
 	}()
-	target, err := openAt(int(directory.Fd()), "filegate", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
-	if err != nil {
+	if _, err = source.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	var owned unix.Stat_t
-	if err = unix.Fstat(int(target.Fd()), &owned); err != nil {
-		target.Close()
+	if err = stageFile(directory, "filegate", 0500, source); err != nil {
 		return err
 	}
-	created["filegate"] = owned
-	if _, err = source.Seek(0, io.SeekStart); err == nil {
-		_, err = io.CopyN(target, source, original.Size)
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		err = installError("SOURCE_CHANGED_DURING_COPY")
-	}
-	after, statErr := regular(source)
-	if err == nil && (statErr != nil || !sameFile(original, after)) {
-		err = installError("SOURCE_CHANGED_DURING_COPY")
-	}
-	if err == nil {
-		err = target.Chmod(0500)
-	}
-	if err == nil {
-		err = syncFile(target)
-	}
-	closeErr := target.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	target, err = openAt(int(directory.Fd()), "filegate", unix.O_RDONLY, 0)
-	if err != nil {
-		return err
-	}
-	info, err := regular(target)
-	actual := ""
-	if err == nil {
-		actual, err = hashFile(target, info)
-	}
-	closeErr = target.Close()
-	if err != nil || closeErr != nil || actual != expected {
+	if sum, err := installedHash(directory, "filegate", 0500); err != nil || sum != expected {
 		return installError("SOURCE_CHANGED_DURING_COPY")
 	}
-	body, err := json.Marshal(manifest{Schema: 1, BinarySHA256: expected, Distribution: "local-development", Stage3Completed: stage3Completed(expected)})
-	if err != nil {
+	if err = stageFile(directory, "manifest.json", 0600, bytes.NewReader(manifestBody(expected, stage3Completed(expected)))); err != nil {
 		return err
-	}
-	target, err = openAt(int(directory.Fd()), "manifest.json", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	if err = unix.Fstat(int(target.Fd()), &owned); err != nil {
-		target.Close()
-		return err
-	}
-	created["manifest.json"] = owned
-	if _, err = target.Write(append(body, '\n')); err == nil {
-		err = syncFile(target)
-	}
-	closeErr = target.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	if err = directory.Sync(); err != nil {
 		return err
@@ -404,11 +257,10 @@ func Install(source, prefix, expected string) (Result, error) {
 	}
 	original := os.NewFile(uintptr(fd), "source")
 	defer original.Close()
-	info, err := regular(original)
-	if err != nil {
+	if _, err = regular(original); err != nil {
 		return result, err
 	}
-	actual, err := hashFile(original, info)
+	actual, err := hashFile(original)
 	if err != nil {
 		return result, err
 	}
@@ -446,11 +298,10 @@ func Install(source, prefix, expected string) (Result, error) {
 	var link [256]byte
 	n, err := unix.Readlinkat(int(root.Fd()), "current", link[:])
 	if err == nil {
-		value := string(link[:n])
-		if n == len(link) || !strings.HasPrefix(value, "versions/") || !digestPattern.MatchString(strings.TrimPrefix(value, "versions/")) {
+		hash, ok := strings.CutPrefix(string(link[:n]), "versions/")
+		if n == len(link) || !ok || !digestPattern.MatchString(hash) {
 			return result, installError("CURRENT_VERSION_INVALID")
 		}
-		hash := strings.TrimPrefix(value, "versions/")
 		if err = validateVersion(versions, hash, false); err != nil {
 			return result, err
 		}
@@ -461,7 +312,7 @@ func Install(source, prefix, expected string) (Result, error) {
 	var existing unix.Stat_t
 	err = unix.Fstatat(int(versions.Fd()), expected, &existing, unix.AT_SYMLINK_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
-		if err = stageVersion(original, versions, info, expected); err != nil {
+		if err = stageVersion(original, versions, expected); err != nil {
 			return result, err
 		}
 	} else if err != nil {
@@ -470,10 +321,7 @@ func Install(source, prefix, expected string) (Result, error) {
 	if err = validateVersion(versions, expected, true); err != nil {
 		return result, err
 	}
-	pointer, err := randomName(".current-")
-	if err != nil {
-		return result, err
-	}
+	pointer := randomName(".current-")
 	if err = unix.Symlinkat("versions/"+expected, int(root.Fd()), pointer); err != nil {
 		return result, err
 	}

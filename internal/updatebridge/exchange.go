@@ -120,12 +120,7 @@ func receive(connection net.Conn, reader *bufio.Reader) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, err := decode(body)
-	m, ok := v.(object)
-	if err != nil || !ok {
-		return nil, errInvalid
-	}
-	return m, nil
+	return decode(body)
 }
 
 // send sends a message to the connected guest.
@@ -137,17 +132,8 @@ func send(connection net.Conn, value any) error {
 	if err = connection.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
-	for len(body) > 0 {
-		n, err := connection.Write(body)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		body = body[n:]
-	}
-	return nil
+	_, err = connection.Write(body)
+	return err
 }
 
 type candidate struct {
@@ -321,7 +307,7 @@ func (x *exchange) transfer(input io.Reader) error {
 			}
 			stem, _, _ := strings.Cut(name, ".")
 			for _, row := range candidates {
-				if strings.SplitN(row["name"].(string), ".", 2)[0] == stem {
+				if existing, _, _ := strings.Cut(row["name"].(string), "."); existing == stem {
 					return errInvalid
 				}
 			}

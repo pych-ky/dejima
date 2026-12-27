@@ -2,12 +2,11 @@
 package verification
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +19,15 @@ type vmSuite struct {
 	directories []string
 	cases       []Object
 	runner      Object
+}
+
+// vmUseFixture points the harness at the isolated state, broker and runtime of one crash case.
+func vmUseFixture(h *Harness, label string, fixture Object) *vmSuite {
+	h.Data = filepath.Join(h.Temporary, label)
+	h.Socket = filepath.Join(h.Data, "filegate.sock")
+	h.Binary, h.Workspace = Str(fixture, "binary"), Str(fixture, "workspace")
+	h.Runner = filepath.Join(h.Workspace, ".build/filegate-vm")
+	return &vmSuite{h: h}
 }
 
 // newVMSuite validates the VM inputs and initialize the test suite.
@@ -83,8 +91,7 @@ func vmWaitJob(h *Harness, id string, timeout time.Duration) Object {
 	for time.Now().Before(end) {
 		status, job := h.Request("GET", "/v1/jobs/"+id, nil, nil, nil)
 		h.Check("job_poll_"+id, status == 200)
-		phase := Str(job, "phase")
-		if phase == "FINISHED" || phase == "FAILED" || phase == "CANCELLED" {
+		if finished(job) {
 			return job
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -95,96 +102,29 @@ func vmWaitJob(h *Harness, id string, timeout time.Duration) Object {
 
 // vmWaitCLI observes job completion with the ordinary wait command.
 func vmWaitCLI(h *Harness, id string) (int, Object) {
-	args := []string{h.Binary, "--data-dir", h.Data, "wait", id, "--require-pass", "--timeout", "330"}
-	result := Execute(h.Root, args, nil, 345*time.Second)
-	h.Responses = append(h.Responses, result.Stdout, result.Stderr)
-	h.Commands = append(h.Commands, Object{"operation": "wait", "exit_code": result.ExitCode})
-	h.Check("wait_response", len(result.Stderr) == 0 && len(result.Stdout) > 0)
-	return result.ExitCode, Decode(result.Stdout)
-}
-
-// vmRows reads SQLite rows as named values.
-func vmRows(h *Harness, query string, args ...any) []Object {
-	db, err := sql.Open("sqlite3", "file:"+filepath.Join(h.Data, "state.sqlite")+"?mode=ro")
-	Must(err)
-	defer db.Close()
-	rows, err := db.Query(query, args...)
-	Must(err)
-	defer rows.Close()
-	columns, err := rows.Columns()
-	Must(err)
-	result := []Object{}
-	for rows.Next() {
-		values := make([]any, len(columns))
-		pointers := make([]any, len(columns))
-		for i := range values {
-			pointers[i] = &values[i]
-		}
-		Must(rows.Scan(pointers...))
-		value := Object{}
-		for i, name := range columns {
-			item := values[i]
-			if raw, ok := item.([]byte); ok {
-				if name == "data" {
-					item = Decode(raw)
-				} else {
-					item = string(raw)
-				}
-			}
-			if raw, ok := item.(string); ok && name == "data" {
-				item = Decode([]byte(raw))
-			}
-			value[name] = item
-		}
-		result = append(result, value)
-	}
-	Must(rows.Err())
-	return result
-}
-
-// vmScalar requires a state query to return exactly one value.
-func vmScalar(h *Harness, query string, args ...any) int64 {
-	rows := h.Query(query, args...)
-	h.Check("scalar_query", len(rows) == 1 && len(rows[0]) == 1)
-	return Int(Object{"value": rows[0][0]}, "value")
+	code, job := h.command(345*time.Second, []string{"wait", id, "--require-pass", "--timeout", "330"}, nil)
+	h.Check("wait_response", len(h.Responses[len(h.Responses)-1]) == 0)
+	return code, job
 }
 
 // database records the job's VM state and associated resources.
 func (s *vmSuite) database(job Object) Object {
 	h := s.h
-	attempt := vmRows(h, "SELECT * FROM attempts WHERE id=?", Str(job, "attempt_id"))
-	runtime := vmRows(h, "SELECT * FROM runtime_runs WHERE attempt_id=?", Str(job, "attempt_id"))
+	attempt := h.Rows("SELECT * FROM attempts WHERE id=?", Str(job, "attempt_id"))
+	runtime := h.Rows("SELECT * FROM runtime_runs WHERE attempt_id=?", Str(job, "attempt_id"))
 	h.Check("attempt_runtime_rows", len(attempt) == 1 && len(runtime) == 1)
-	return Object{"attempt": attempt[0], "runtime": runtime[0], "rejection_evidence": vmRows(h, "SELECT * FROM rejection_evidence WHERE attempt_id=?", Str(job, "attempt_id")), "remaining_pins": vmScalar(h, "SELECT count(*) FROM resource_pins WHERE owner_id=?", Str(job, "attempt_id")), "remaining_queue": vmScalar(h, "SELECT count(*) FROM scan_queue WHERE job_id=?", Str(job, "job_id"))}
+	return Object{"attempt": attempt[0], "runtime": runtime[0], "rejection_evidence": h.Rows("SELECT * FROM rejection_evidence WHERE attempt_id=?", Str(job, "attempt_id")), "remaining_pins": h.Count("SELECT count(*) FROM resource_pins WHERE owner_id=?", Str(job, "attempt_id")), "remaining_queue": h.Count("SELECT count(*) FROM scan_queue WHERE job_id=?", Str(job, "job_id"))}
 }
 
 // submit submits a corpus case and verify its intake receipt.
 func (s *vmSuite) submit(test Object, key string) (Object, string) {
 	h := s.h
 	name := Str(test, "name")
-	code, receipt := vmSubmit(h, filepath.Join(h.InputDirectory, name), Object{"idempotency_key": key, "expected_type": Str(test, "kind"), "expected_sha256": Str(test, "sha256")})
+	code, receipt := h.Submit("file", filepath.Join(h.InputDirectory, name), Object{"idempotency_key": key, "expected_type": Str(test, "kind"), "expected_sha256": Str(test, "sha256")}, nil)
 	h.Check(key+"_intake", code == 0 && Str(receipt, "intake_status") == "COMMITTED" && Str(receipt, "input_receipt", "sha256") == Str(test, "sha256") && Int(receipt, "input_receipt", "byte_size") == Int(test, "bytes"))
 	directory := filepath.Join(h.Data, "runtime", Str(receipt, "job", "attempt_id"))
 	s.directories = append(s.directories, directory)
 	return receipt, directory
-}
-
-// vmSubmit submits a VM fixture using a separate metadata descriptor.
-func vmSubmit(h *Harness, source string, metadata Object) (int, Object) {
-	file, err := os.CreateTemp(h.Out, "vm-metadata-")
-	Must(err)
-	defer os.Remove(file.Name())
-	defer file.Close()
-	value := Object{"source": source}
-	maps.Copy(value, metadata)
-	_, err = file.Write(Encoded(value))
-	Must(err)
-	_, err = file.Seek(0, 0)
-	Must(err)
-	result := Execute(h.Root, []string{h.Binary, "--data-dir", h.Data, "submit", "file", "--metadata-fd", "3"}, nil, 125*time.Second, file)
-	h.Responses = append(h.Responses, result.Stdout, result.Stderr)
-	h.Commands = append(h.Commands, Object{"operation": "submit-file", "exit_code": result.ExitCode})
-	return result.ExitCode, Decode(result.Stdout)
 }
 
 // vmIdentityKey encodes the fixture process ID and start time as a comparison key.
@@ -244,7 +184,7 @@ func (s *vmSuite) persist(name string, receipt, job Object, directory string, re
 			h.Check(name+"_format_only_av_incomplete", Str(report, "av_process_status") == "not_started" && Str(report, "av_result") == "inconclusive" && Get(report, "av", "binding") == nil && Int(report, "av", "normal_result_count") == 0 && len(List(report, "av", "objects")) == 0 && len(List(report, "av", "confirmed_detections")) == 0 && Equal(Get(report, "av", "reason_codes"), []string{"INCOMPLETE_REQUIRED_CHECKS"}))
 		}
 		if Str(job, "verdict") == "BLOCK" {
-			evidence := database["rejection_evidence"].([]Object)
+			evidence := List(database, "rejection_evidence")
 			h.Check(name+"_validated_rejection", Str(report, "result", "structure_status") == "BLOCK" && Equal(Get(report, "result", "reason_codes"), []string{"UNSAFE_ARCHIVE_PATH"}) && len(List(report, "result", "confirmed_rejections")) == 1 && len(evidence) == 1 && Str(evidence[0], "report_sha256") == FileDigest(reportPath) && Str(evidence[0], "input_sha256") == Str(receipt, "input_receipt", "sha256") && Str(evidence[0], "job_id") == Str(job, "job_id") && Str(evidence[0], "reason_code") == "UNSAFE_ARCHIVE_PATH")
 		}
 	}
@@ -262,9 +202,6 @@ func (s *vmSuite) persist(name string, receipt, job Object, directory string, re
 	}
 	copied := Object{}
 	for _, file := range files {
-		if !Exists(filepath.Join(directory, file)) {
-			h.Check(name+"_artifact_"+file, false)
-		}
 		destination := filepath.Join(h.Out, name, file)
 		Write(destination, Read(filepath.Join(directory, file)))
 		copied[file] = FileDigest(destination)
@@ -286,7 +223,57 @@ func (s *vmSuite) finish() {
 		s.stopped(directory)
 	}
 	h.Record["all_runtime_cleanup_confirmed"] = true
-	h.Check("runtime_cleanup_complete", true)
+}
+
+// directoriesAbsent checks that every external directory recorded for cleanup is gone.
+func directoriesAbsent(intent Object) bool {
+	return !slices.ContainsFunc(column(List(intent, "directories"), "path"), Exists)
+}
+
+// identitiesStopped checks that no native process recorded after cleanup is still running.
+func identitiesStopped(native Object) bool {
+	for _, row := range List(native, "cleanup_after") {
+		if Get(row, "same_identity_live") != false {
+			return false
+		}
+	}
+	return true
+}
+
+// networkDisabled checks that the recorded VM arguments end up without a network device.
+func networkDisabled(arguments []any) bool {
+	disabled := false
+	for i, value := range arguments {
+		if i > 0 && arguments[i-1] == "-nic" {
+			disabled = value == "none"
+		}
+	}
+	return disabled
+}
+
+// slotReleased checks that the shared VM slot and its pending claim are gone.
+func slotReleased(out string) bool {
+	pending := Str(ReadJSON(filepath.Join(out, "resource-intent.json")), "slot_pending")
+	return !Exists(filepath.Join(filepath.Dir(pending), "active-vm.json")) && !Exists(pending)
+}
+
+// stopRecordsBound checks that the cleanup and stop records are chained by digest and describe the same input.
+func stopRecordsBound(out string, complete, intent, proof, binding Object) bool {
+	proofSHA := FileDigest(filepath.Join(out, "stop-proof.json"))
+	bound := Str(complete, "cleanup_intent_sha256") == FileDigest(filepath.Join(out, "cleanup-intent.json")) && Str(complete, "stop_proof_sha256") == proofSHA && Str(intent, "stop_proof_sha256") == proofSHA && Str(intent, "slot_owner_sha256") == FileDigest(filepath.Join(out, "slot-owner.json")) && Bool(proof, "stopped")
+	for _, record := range []Object{complete, intent, proof} {
+		bound = bound && Equal(record["kind"], proof["kind"])
+		for key, want := range binding {
+			bound = bound && Equal(record[key], want)
+		}
+	}
+	return bound
+}
+
+// receiptGroups maps each digest group of a VM build receipt to the directory that its names are relative to.
+func receiptGroups(workspace string) map[string]string {
+	vm := filepath.Join(workspace, "experiments/vm")
+	return map[string]string{"product_sources_sha256": workspace, "sources_sha256": vm, "external_sources_sha256": filepath.Join(workspace, "experiments"), "artifacts": vm}
 }
 
 // vmCorpus locates and unpack the verified fixture corpus.

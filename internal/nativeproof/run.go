@@ -4,7 +4,6 @@ package nativeproof
 import (
 	"context"
 	"flag"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,22 +24,9 @@ func Run(ctx context.Context, args []string) (int, error) {
 	out := flags.String("out", "", "external output directory")
 	build := flags.String("native-build", "", "Go native monitor build directory")
 	fault := flags.String("fault", "", "native resource fixture hook value (resource only)")
-	proof := flags.String("adopted-proof", "", "adopted launchagent_death proof (reuse only)")
-	receipt := flags.String("baseline-receipt", "", "adopted scan build receipt (reuse only)")
 	resource := command == "resource" || command == "--locked-resource"
-	reuse := command == "reuse"
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *repo == "" || *out == "" || (command != "build" && !reuse && *build == "") || reuse && *build != "" || resource != (*fault != "") || *fault != "" && resourceExpectations[*fault] == nil || reuse != (*proof != "" && *receipt != "") || !reuse && (*proof != "" || *receipt != "") {
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *repo == "" || *out == "" || command != "build" && *build == "" || resource != (*fault != "") || *fault != "" && resourceExpectations[*fault] == nil {
 		return 2, failure("NATIVE_PROOF_ARGUMENTS_INVALID")
-	}
-	if reuse {
-		report, err := Reuse(*repo, *out, *receipt, *proof)
-		if err != nil {
-			return 1, err
-		}
-		if report != nil {
-			emit(object{"passed": report["passed"], "reuse": filepath.Join(*out, "reuse.json")})
-		}
-		return 0, nil
 	}
 	if command == "build" {
 		report, err := Build(ctx, *repo, *out)
@@ -203,7 +189,7 @@ func locked(ctx context.Context, repo, build, out string, recover bool, fault st
 		return 1, err
 	}
 	if report["passed"] != true {
-		return 1, fmt.Errorf("NATIVE_PROOF_NOT_QUALIFIED")
+		return 1, failure("NATIVE_PROOF_NOT_QUALIFIED")
 	}
 	return 0, nil
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // verifyObject checks the retained original against its expected digest and size.
@@ -104,8 +105,7 @@ func (b *Broker) recover() error {
 				code = "CANCELLED"
 			}
 			_, err = b.failIntakeLocked(r.job, r.object, failure(code, 409), false)
-			var expected *Error
-			if !errors.As(err, &expected) || expected.Receipt == nil {
+			if expected, ok := errors.AsType[*Error](err); !ok || expected.Receipt == nil {
 				return storageError()
 			}
 		}
@@ -166,13 +166,7 @@ func (b *Broker) recover() error {
 			if j.InputReceipt != nil {
 				j.InputReceipt.ContentAvailable = false
 			}
-			found := false
-			for _, reason := range j.ReasonCodes {
-				if reason == code {
-					found = true
-				}
-			}
-			if !found {
+			if !slices.Contains(j.ReasonCodes, code) {
 				j.ReasonCodes = append(j.ReasonCodes, code)
 			}
 			if _, e = b.db.Exec("UPDATE jobs SET data=? WHERE id=?", encode(j), o.job); e != nil {
@@ -197,30 +191,31 @@ func (b *Broker) recover() error {
 // Cancel requests cancellation of the selected job.
 func (b *Broker) Cancel(ctx context.Context, id string) (Job, error) {
 	b.mu.Lock()
+	j, closer, err := b.cancelLocked(ctx, id)
+	b.mu.Unlock()
+	if closer != nil {
+		closer.Close()
+	}
+	return j, err
+}
+
+// cancelLocked records the cancellation and returns the active input for the caller to close after unlocking.
+func (b *Broker) cancelLocked(ctx context.Context, id string) (Job, io.Closer, error) {
 	if b.closed {
-		b.mu.Unlock()
-		return Job{}, failure("SERVICE_STOPPING", 503)
+		return Job{}, nil, failure("SERVICE_STOPPING", 503)
 	}
 	j, err := readJob(ctx, b.db, id)
-	if err != nil {
-		b.mu.Unlock()
-		return Job{}, err
-	}
-	if j.Terminal() {
-		b.mu.Unlock()
-		return j, nil
+	if err != nil || j.Terminal() {
+		return j, nil, err
 	}
 	for index, queued := range b.urlQueue {
 		if queued.job.JobID == id {
-			copy(b.urlQueue[index:], b.urlQueue[index+1:])
-			b.urlQueue[len(b.urlQueue)-1] = urlIntake{}
-			b.urlQueue = b.urlQueue[:len(b.urlQueue)-1]
+			b.urlQueue = slices.Delete(b.urlQueue, index, index+1)
 			receipt, cancelErr := b.failIntakeLocked(id, queued.objectID, failure("CANCELLED", 409), false)
-			b.mu.Unlock()
 			if receipt.JobID == id {
-				return receipt.Job, nil
+				return receipt.Job, nil, nil
 			}
-			return Job{}, cancelErr
+			return Job{}, nil, cancelErr
 		}
 	}
 	if j.Phase == "WAITING_FOR_UPDATE" || j.Phase == "QUEUED_FOR_SCAN" && j.WaitReason == "DEFINITION_UPDATE" {
@@ -228,38 +223,28 @@ func (b *Broker) Cancel(ctx context.Context, id string) (Job, error) {
 		if err == nil {
 			j, err = readJob(ctx, b.db, id)
 		}
-		b.mu.Unlock()
-		return j, err
+		return j, nil, err
 	}
 	if j.IntakeStatus == "COMMITTED" {
 		if run := b.scanActive; run != nil && run.job.JobID == id {
 			if _, err = b.db.ExecContext(ctx, "UPDATE runtime_runs SET cancel_requested=1 WHERE attempt_id=?", j.AttemptID); err != nil {
-				b.mu.Unlock()
-				return Job{}, storageError()
+				return Job{}, nil, storageError()
 			}
 			run.stop()
-		} else {
-			if err = b.finishQueued(id, "CANCELLED"); err == nil {
-				j, err = readJob(ctx, b.db, id)
-			}
+		} else if err = b.finishQueued(id, "CANCELLED"); err == nil {
+			j, err = readJob(ctx, b.db, id)
 		}
-		b.mu.Unlock()
-		return j, err
+		return j, nil, err
 	}
 	if _, err = b.db.ExecContext(ctx, "UPDATE reservations SET cancel_requested=1 WHERE job_id=?", id); err != nil {
-		b.mu.Unlock()
-		return Job{}, storageError()
+		return Job{}, nil, storageError()
 	}
-	var closer io.Closer
-	if run := b.active[id]; run != nil {
-		run.cancel()
-		closer = run.closer
+	run := b.active[id]
+	if run == nil {
+		return j, nil, nil
 	}
-	b.mu.Unlock()
-	if closer != nil {
-		closer.Close()
-	}
-	return j, nil
+	run.cancel()
+	return j, run.closer, nil
 }
 
 // Rescan queues a new attempt for an available stored original.
@@ -292,14 +277,10 @@ func (b *Broker) Rescan(ctx context.Context, id string) (Job, error) {
 	}
 	if b.config.VM != nil {
 		var queued int
-		if tx.QueryRow("SELECT (SELECT count(*) FROM scan_queue)+(SELECT count(*) FROM update_waiters)").Scan(&queued) != nil {
+		if tx.QueryRow("SELECT (SELECT count(*) FROM scan_queue)+(SELECT count(*) FROM update_waiters)+(SELECT count(*) FROM reservations)").Scan(&queued) != nil {
 			return Job{}, storageError()
 		}
-		var acquiring int
-		if tx.QueryRow("SELECT count(*) FROM reservations").Scan(&acquiring) != nil {
-			return Job{}, storageError()
-		}
-		if queued+acquiring >= 20 {
+		if queued >= 20 {
 			return Job{}, failure("RESOURCE_BUSY", 429)
 		}
 	}
@@ -308,7 +289,7 @@ func (b *Broker) Rescan(ctx context.Context, id string) (Job, error) {
 		return Job{}, err
 	}
 	j.Retry = nil
-	j, err = b.queueRescan(ctx, tx, j)
+	j, err = b.queueAttempt(ctx, tx, j)
 	if err != nil || tx.Commit() != nil {
 		return Job{}, storageError()
 	}
@@ -316,8 +297,8 @@ func (b *Broker) Rescan(ctx context.Context, id string) (Job, error) {
 	return j, nil
 }
 
-// The old attempt and the single replacement queue entry commit atomically.
-func (b *Broker) queueRescan(ctx context.Context, tx *sql.Tx, j Job) (Job, error) {
+// queueAttempt starts a fresh attempt; any old attempt and its single replacement queue entry commit atomically.
+func (b *Broker) queueAttempt(ctx context.Context, tx *sql.Tx, j Job) (Job, error) {
 	j.StopFailure, j.Progress, j.NextAllowedAt = "", nil, nil
 	j.AttemptID = newID("attempt")
 	j.UpdateID, j.WaitReason = "", ""

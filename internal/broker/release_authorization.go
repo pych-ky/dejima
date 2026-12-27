@@ -24,14 +24,6 @@ func completeScanReport(report scanReport) bool {
 		a.NormalResultCount == r.RequiredAVInputCount && report.avValidation.NormalResultCount == r.RequiredAVInputCount
 }
 
-// decodeScanRelease applies the stored snapshot's strict JSON, schema, size and attempt bounds; currentness is checked separately.
-func decodeScanRelease(body []byte, attempt string) (scanReleaseSnapshot, bool) {
-	var snapshot scanReleaseSnapshot
-	ok := len(body) <= 1<<20 && strictJSONKeys(body, &snapshot, 4096) == nil && snapshot.Schema >= 1 && snapshot.Schema <= 3 &&
-		(snapshot.Schema != 1 || len(body) <= 256<<10) && snapshot.AttemptID == attempt
-	return snapshot, ok
-}
-
 // readScanRelease loads the stored scan authorization snapshot for an attempt.
 func (b *Broker) readScanRelease(attempt string) (scanReleaseSnapshot, error) {
 	row, err := loadScanRelease(context.Background(), b.db, attempt)
@@ -40,11 +32,6 @@ func (b *Broker) readScanRelease(attempt string) (scanReleaseSnapshot, error) {
 		return snapshot, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 	}
 	return snapshot, nil
-}
-
-// validateScanRelease is the full check used when a scan result is accepted and by every real release step.
-func (b *Broker) validateScanRelease(run *scanRun, report scanReport) (scanReleaseSnapshot, error) {
-	return b.validateScanReleaseView(run, report, nil)
 }
 
 // snapshotCurrent keeps the full current() unless a list or detail request passes its view, which decides each attempt once.
@@ -165,13 +152,9 @@ func (b *Broker) validateScanReleaseView(run *scanRun, report scanReport, v *rel
 	if actualErr != nil || plannedErr != nil || !bytes.Equal(actual, planned) {
 		return s, invalid
 	}
-	// A view reuses the summary bytes only when they are the results.json just read; otherwise results.json is read again.
+	// The summary bytes are kept only when they are the results.json just read; otherwise results.json is read again.
 	var summaryBody []byte
-	keep := &summaryBody
-	if v == nil {
-		keep = nil
-	}
-	summary, err := readRuntimeSummaryKeeping(run, keep)
+	summary, err := readRuntimeSummaryKeeping(run, &summaryBody)
 	if err != nil || !summary.Passed || !summary.ReportAccepted || summary.ReportSHA256 == nil || summary.NativeEvidence == nil || summary.Termination.ReasonCode != "EXCHANGE_COMPLETE" {
 		return s, invalid
 	}
@@ -182,7 +165,7 @@ func (b *Broker) validateScanReleaseView(run *scanRun, report scanReport, v *rel
 		return s, invalid
 	}
 	s.ReportSHA256 = *summary.ReportSHA256
-	s.SummarySHA256 = releaseDigest(summaryBody)
+	s.SummarySHA256 = hashBytes(summaryBody)
 	return s, nil
 }
 
@@ -265,9 +248,8 @@ func (b *Broker) authorizedReleaseBinding(ctx context.Context, j Job, admit func
 	}
 	run := &scanRun{job: j, directory: directory, definition: definition}
 	verified, err := b.validateScanReleaseView(run, report, v)
-	// A view returns the same request-local decode for both reads, so only the two digests validation recomputes can differ.
-	if err != nil || v == nil && !bytes.Equal(encode(saved), encode(verified)) ||
-		v != nil && (verified.ReportSHA256 != saved.ReportSHA256 || verified.SummarySHA256 != saved.SummarySHA256) {
+	// Both reads return the same stored row, so only the two digests validation recomputes can differ.
+	if err != nil || verified.ReportSHA256 != saved.ReportSHA256 || verified.SummarySHA256 != saved.SummarySHA256 {
 		return releaseBinding{}, invalid
 	}
 	now, err := updatecontrol.ReadClock()
@@ -308,7 +290,7 @@ func (b *Broker) authorizedReleaseBinding(ctx context.Context, j Job, admit func
 	}
 	a := definition.Binding
 	return releaseBinding{AttemptID: j.AttemptID, PolicySHA256: hash(formatPolicy), WorkerSHA256: saved.WorkerSHA256,
-		EngineSHA256: a.BinarySHA256, BuildSHA256: releaseDigest(encode([]string{saved.BuildSHA256, a.ScannerManifestSHA256})),
+		EngineSHA256: a.BinarySHA256, BuildSHA256: hashBytes(encode([]string{saved.BuildSHA256, a.ScannerManifestSHA256})),
 		ConfigSHA256: a.ConfigurationSHA256, DefinitionsSHA256: a.DefinitionSetSHA256, FormatsSHA256: saved.FormatsSHA256,
 		ObservationsSHA256: a.ObservationSHA256, ReportSHA256: digest, AuthorizedAt: checked.Format(time.RFC3339Nano),
 		ExpiresAt: finished.Add(24 * time.Hour).UTC().Format(time.RFC3339Nano), Format: report.Result.Manifest[0].Format}, nil

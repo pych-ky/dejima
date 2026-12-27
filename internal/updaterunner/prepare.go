@@ -7,12 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"filegate.local/filegate/internal/av"
@@ -94,17 +95,13 @@ func checkedCache(requestPath string, r Request, value object, verifyContents bo
 	defer f.Close()
 	var before, after, named unix.Stat_t
 	if unix.Fstat(fd, &before) != nil || uint32(before.Mode)&unix.S_IFMT != unix.S_IFREG || uint32(before.Mode)&07777 != 0400 || before.Uid != uint32(os.Getuid()) || before.Nlink != 1 ||
-		uint64(before.Dev) != d.Image.Device || before.Ino != d.Image.Inode || before.Size != d.Image.Bytes || before.Mtim.Sec*1e9+before.Mtim.Nsec != d.Image.ModifiedNS || before.Ctim.Sec*1e9+before.Ctim.Nsec != d.Image.ChangedNS {
+		uint64(before.Dev) != d.Image.Device || before.Ino != d.Image.Inode || before.Size != d.Image.Bytes || before.Mtim.Nano() != d.Image.ModifiedNS || before.Ctim.Nano() != d.Image.ChangedNS {
 		return nil, invalid("UPDATE_CACHE_IDENTITY_CHANGED")
 	}
 	if verifyContents {
 		h := sha256.New()
-		if n, err := io.CopyN(h, f, before.Size); err != nil || n != before.Size || hex.EncodeToString(h.Sum(nil)) != d.Image.SHA256 {
+		if _, err = io.CopyN(h, f, before.Size); err != nil || hex.EncodeToString(h.Sum(nil)) != d.Image.SHA256 {
 			return nil, invalid("UPDATE_CACHE_HASH_CHANGED")
-		}
-		var extra [1]byte
-		if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
-			return nil, invalid("UPDATE_CACHE_CHANGED")
 		}
 	}
 	if unix.Fstat(fd, &after) != nil || unix.Lstat(d.ImagePath, &named) != nil || identity(before) != identity(after) || identity(before) != identity(named) {
@@ -114,6 +111,7 @@ func checkedCache(requestPath string, r Request, value object, verifyContents bo
 }
 
 var shellSafe = regexp.MustCompile(`^[a-zA-Z0-9_@%+=:,./-]+$`)
+var runDirPattern = regexp.MustCompile(`^filegate-vm-[0-9a-f]{32}$`)
 
 // shellQuote quotes a command argument for the shell.
 func shellQuote(value string) string {
@@ -164,9 +162,20 @@ func pinnedTools(m Manifest) (qemuruntime.Manifest, error) {
 	return tools, nil
 }
 
+// verifyPins checks that every pinned path still matches its recorded identity.
+func verifyPins(pins map[string]fileIdentity) error {
+	for path, expected := range pins {
+		var current unix.Stat_t
+		if unix.Lstat(path, &current) != nil || identity(current) != expected {
+			return invalid("UPDATE_SOURCE_CHANGED")
+		}
+	}
+	return nil
+}
+
 // checkedRun checks the private run directory.
 func checkedRun(path string) error {
-	if !canonical(path) || filepath.Dir(path) != "/private/tmp" || !regexp.MustCompile(`^filegate-vm-[0-9a-f]{32}$`).MatchString(filepath.Base(path)) {
+	if !canonical(path) || filepath.Dir(path) != "/private/tmp" || !runDirPattern.MatchString(filepath.Base(path)) {
 		return invalid("UPDATE_RUN_DIRECTORY_INVALID")
 	}
 	if _, err := owned(path, unix.S_IFDIR, 0700); err != nil {
@@ -185,7 +194,7 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 	if err != nil {
 		return err
 	}
-	_, r, value, requestSHA, err := load(manifestPath, requestPath)
+	_, r, value, requestSHA, err := load(manifestPath, requestPath, false, "")
 	if err != nil {
 		return err
 	}
@@ -200,13 +209,7 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 		if _, err = runtime.PrepareFixture(ctx, run, "freshclam-adapter"); err != nil {
 			return err
 		}
-		for path, expected := range pins {
-			var current unix.Stat_t
-			if unix.Lstat(path, &current) != nil || identity(current) != expected {
-				return invalid("UPDATE_SOURCE_CHANGED")
-			}
-		}
-		return nil
+		return verifyPins(pins)
 	}
 	cache, err := checkedCache(requestPath, r, value, true)
 	if err != nil {
@@ -242,17 +245,14 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 	if err != nil || raw.Size != rawBytes || raw.Blocks*512 < rawBytes {
 		return invalid("UPDATE_RAW_INVALID")
 	}
-	for path, expected := range pins {
-		var current unix.Stat_t
-		if unix.Lstat(path, &current) != nil || identity(current) != expected {
-			return invalid("UPDATE_SOURCE_CHANGED")
-		}
+	if err = verifyPins(pins); err != nil {
+		return err
 	}
 	currentCache, err := checkedCache(requestPath, r, value, false)
 	if err != nil || !hostvm.Equal(currentCache, cache) {
 		return invalid("UPDATE_CACHE_CHANGED")
 	}
-	record := object{"schema": 4, "profile": m.Profile, "run_directory": run, "definition_cache": cache, "argv": qemuArguments(qemu, run, requestPath, requestSHA, m, cache), "qemu_sha256": m.SHA256[qemu], "qemu_version": strings.SplitN(string(version), "\n", 2)[0], "raw": object{"size": raw.Size, "allocated_bytes": raw.Blocks * 512}, "artifacts_sha256": b.ArtifactsSHA256, "pin_identities": pins, "manifest_sha256": r.ManifestSHA256, "request_path": requestPath, "request_sha256": requestSHA}
+	record := object{"schema": 4, "profile": m.Profile, "run_directory": run, "definition_cache": cache, "argv": qemuArguments(qemu, run, requestPath, requestSHA, m, cache), "qemu_sha256": m.SHA256[qemu], "qemu_version": versionLine, "raw": object{"size": raw.Size, "allocated_bytes": raw.Blocks * 512}, "artifacts_sha256": b.ArtifactsSHA256, "pin_identities": pins, "manifest_sha256": r.ManifestSHA256, "request_path": requestPath, "request_sha256": requestSHA}
 	body, err := json.Marshal(record)
 	if err != nil || len(body) > 1<<20 {
 		return invalid("UPDATE_PREPARED_LIMIT")
@@ -262,19 +262,11 @@ func Prepare(ctx context.Context, manifestPath, requestPath, run string) error {
 		return err
 	}
 	file := os.NewFile(uintptr(fd), "prepared")
-	n, err := file.Write(body)
-	if err == nil && n != len(body) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
+	if _, err = file.Write(body); err == nil {
 		err = file.Sync()
 	}
-	closeErr := file.Close()
-	if err != nil {
+	if err = errors.Join(err, file.Close()); err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return hostvm.SyncDirectory(run)
 }
@@ -300,7 +292,7 @@ func PreparedConfig(runtime *hostvm.Runtime, path, manifestPath, requestPath str
 	if _, err = owned(run, unix.S_IFDIR, 0700); err != nil || path != filepath.Join(run, "prepared.json") {
 		return nil, invalid("UPDATE_RUN_DIRECTORY_INVALID")
 	}
-	_, _, requested, currentRequestSHA, err := load(manifestPath, requestPath)
+	_, _, requested, currentRequestSHA, err := load(manifestPath, requestPath, false, "")
 	if err != nil || currentRequestSHA != requestSHA {
 		return nil, invalid("UPDATE_REQUEST_BINDING_CHANGED")
 	}
@@ -310,7 +302,7 @@ func PreparedConfig(runtime *hostvm.Runtime, path, manifestPath, requestPath str
 	}
 	var argv []string
 	body, err = json.Marshal(p["argv"])
-	if err != nil || json.Unmarshal(body, &argv) != nil || len(argv) == 0 || !reflect.DeepEqual(argv, qemuArguments(argv[0], run, requestPath, requestSHA, m, cache)) || hostvm.Str(p, "request_path") != requestPath {
+	if err != nil || json.Unmarshal(body, &argv) != nil || len(argv) == 0 || !slices.Equal(argv, qemuArguments(argv[0], run, requestPath, requestSHA, m, cache)) || hostvm.Str(p, "request_path") != requestPath {
 		return nil, invalid("UPDATE_ARGUMENTS_CHANGED")
 	}
 	qemu := argv[0]

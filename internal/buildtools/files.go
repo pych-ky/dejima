@@ -145,13 +145,9 @@ func atomicFile(path string, body []byte, mode os.FileMode) error {
 	return syncDirectory(filepath.Dir(path))
 }
 
-// saveNewJSON records JSON at a new path and syncs the file and parent directory.
-func saveNewJSON(path string, value any) error {
-	body, err := jsonBytes(value)
-	if err != nil {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+// writeNew writes and syncs a file that must not exist yet.
+func writeNew(path string, body []byte, mode os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -159,12 +155,20 @@ func saveNewJSON(path string, value any) error {
 	if err == nil {
 		err = file.Sync()
 	}
-	closed := file.Close()
+	if closed := file.Close(); err == nil {
+		err = closed
+	}
+	return err
+}
+
+// saveNewJSON records JSON at a new path and syncs the file and parent directory.
+func saveNewJSON(path string, value any) error {
+	body, err := jsonBytes(value)
+	if err == nil {
+		err = writeNew(path, body, 0600)
+	}
 	if err != nil {
 		return err
-	}
-	if closed != nil {
-		return closed
 	}
 	return syncDirectory(filepath.Dir(path))
 }

@@ -15,12 +15,8 @@ func privateDirectory(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return storageError()
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-		return failure("INVALID_STORE_PERMISSIONS", 503)
-	}
 	var stat unix.Stat_t
-	if unix.Lstat(path, &stat) != nil || stat.Uid != uint32(os.Geteuid()) {
+	if unix.Lstat(path, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFDIR || stat.Mode&0077 != 0 || stat.Uid != uint32(os.Geteuid()) {
 		return failure("INVALID_STORE_PERMISSIONS", 503)
 	}
 	return nil
@@ -84,12 +80,8 @@ func syncDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	err = f.Sync()
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	defer f.Close()
+	return f.Sync()
 }
 
 // checkFree requires sufficient free bytes for the requested operation.
@@ -100,7 +92,7 @@ func checkFree(path string, remaining int64) error {
 	}
 	available := uint64(st.Bavail) * uint64(st.Bsize)
 	// The broker reserves the management pools before accepting another object.
-	if available < uint64(SafetyMargin+remaining+((128+64+1+128+128)<<20)) {
+	if available < uint64(SafetyMargin+remaining+managementPoolReserve) {
 		return failure("DISK_PRESSURE", 507)
 	}
 	return nil

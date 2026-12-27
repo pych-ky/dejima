@@ -153,7 +153,8 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return nil, 0, errors.New("INVALID_ARGUMENT")
 		}
 	}
-	if name == "submit_url" {
+	switch name {
+	case "submit_url":
 		var p struct {
 			URL          string  `json:"url"`
 			Key          string  `json:"idempotency_key"`
@@ -165,8 +166,7 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return nil, 0, errors.New("INVALID_ARGUMENT")
 		}
 		return call(ctx, c, "POST", "/v1/jobs/url", broker.Request{SourceKind: "url", URL: p.URL, IdempotencyKey: p.Key, ExpectedType: &p.ExpectedType, ExpectedSHA256: p.Hash})
-	}
-	if name == "submit_file" {
+	case "submit_file":
 		var p struct {
 			Path         string  `json:"path"`
 			Key          string  `json:"idempotency_key"`
@@ -184,21 +184,16 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return nil, 0, err
 		}
 		return call(ctx, c, "POST", "/v1/jobs", broker.Request{SourceKind: "local", RootID: rootID, Source: source, IdempotencyKey: p.Key, ExpectedType: p.ExpectedType, ExpectedSHA256: p.Hash})
-	}
-	if name == "wait_job" {
+	case "wait_job":
 		p := struct {
 			JobID   string `json:"job_id"`
 			Timeout int    `json:"timeout"`
 		}{Timeout: 30}
-		if api.DecodeObject(args, &p) != nil || !validID(p.JobID) {
-			return nil, 0, errors.New("INVALID_ARGUMENT")
-		}
-		if p.Timeout < 0 || p.Timeout > 30 {
+		if api.DecodeObject(args, &p) != nil || !validID(p.JobID) || p.Timeout < 0 || p.Timeout > 30 {
 			return nil, 0, errors.New("INVALID_ARGUMENT")
 		}
 		return waitJob(ctx, c, p.JobID, time.Duration(p.Timeout)*time.Second)
-	}
-	if name == "get_release" || name == "abort_release" {
+	case "get_release", "abort_release":
 		var p struct {
 			ReleaseID string `json:"release_id"`
 		}
@@ -210,8 +205,7 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return call(ctx, c, "POST", path+"/abort", struct{}{})
 		}
 		return call(ctx, c, "GET", path, nil)
-	}
-	if name == "release_file" {
+	case "release_file":
 		var p struct {
 			JobID       string `json:"job_id"`
 			Destination string `json:"destination_id"`
@@ -221,8 +215,7 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return nil, 0, err
 		}
 		return call(ctx, c, "POST", "/v1/releases", map[string]string{"job_id": p.JobID, "destination": p.Destination, "idempotency_key": p.Key})
-	}
-	if name == "list_jobs" {
+	case "list_jobs":
 		p := struct {
 			Cursor string `json:"cursor"`
 			Limit  int    `json:"limit"`
@@ -236,23 +229,19 @@ func mcpCall(c *http.Client, data, name string, args json.RawMessage) (json.RawM
 			return nil, 0, err
 		}
 		return call(ctx, c, "GET", path, nil)
-	}
-	if name != "get_job" && name != "cancel_job" && name != "rescan_job" {
-		return nil, 0, errors.New("UNKNOWN_TOOL")
-	}
-	var p struct {
-		JobID string `json:"job_id"`
-	}
-	if err := api.DecodeObject(args, &p); err != nil || !validID(p.JobID) {
-		return nil, 0, errors.New("INVALID_ARGUMENT")
-	}
-	path := "/v1/jobs/" + p.JobID
-	switch name {
-	case "get_job":
-		return call(ctx, c, "GET", path, nil)
-	case "cancel_job":
-		return call(ctx, c, "POST", path+"/cancel", struct{}{})
+	case "get_job", "cancel_job", "rescan_job":
+		var p struct {
+			JobID string `json:"job_id"`
+		}
+		if err := api.DecodeObject(args, &p); err != nil || !validID(p.JobID) {
+			return nil, 0, errors.New("INVALID_ARGUMENT")
+		}
+		path := "/v1/jobs/" + p.JobID
+		if name == "get_job" {
+			return call(ctx, c, "GET", path, nil)
+		}
+		return call(ctx, c, "POST", path+"/"+strings.TrimSuffix(name, "_job"), struct{}{})
 	default:
-		return call(ctx, c, "POST", path+"/rescan", struct{}{})
+		return nil, 0, errors.New("UNKNOWN_TOOL")
 	}
 }

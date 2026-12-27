@@ -4,10 +4,12 @@ package broker
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"filegate.local/filegate/internal/hostvm"
+	"filegate.local/filegate/internal/inspect"
 	updatecontrol "filegate.local/filegate/internal/update"
 	"io"
 	"os"
@@ -45,8 +47,8 @@ func (r *scanRun) stopFor(reason string) {
 }
 
 // metadataFor derives format metadata from the intake request.
-func metadataFor(r Request) scanMetadata {
-	var m scanMetadata
+func metadataFor(r Request) inspect.Metadata {
+	var m inspect.Metadata
 	if r.SourceKind == "local" {
 		m.DisplayName = filepath.Base(r.Source)
 	}
@@ -97,32 +99,30 @@ func (b *Broker) configureVM() error {
 	}
 	for _, path := range []string{vm.RunnerPath, vm.Proof} {
 		info, e := os.Lstat(path)
-		if e != nil || !info.Mode().IsRegular() {
+		if e != nil || !info.Mode().IsRegular() || path == vm.RunnerPath && info.Mode().Perm()&0111 == 0 {
 			return failure("INVALID_VM_CONFIGURATION", 400)
 		}
-	}
-	info, err := os.Lstat(vm.RunnerPath)
-	if err != nil || info.Mode().Perm()&0111 == 0 {
-		return failure("INVALID_VM_CONFIGURATION", 400)
 	}
 	var data, work unix.Stat_t
 	if unix.Stat(b.config.DataDir, &data) != nil || unix.Stat(vm.Workspace, &work) != nil || data.Dev != work.Dev || work.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return failure("INVALID_VM_CONFIGURATION", 400)
 	}
+	var proofErr, runtimeErr error
 	b.runnerSHA, err = digestFile(vm.RunnerPath)
-	if err != nil {
-		return failure("INVALID_VM_CONFIGURATION", 400)
-	}
-	b.proofSHA, err = digestFile(vm.Proof)
-	if err != nil {
-		return failure("INVALID_VM_CONFIGURATION", 400)
-	}
-	b.vmRuntime, err = hostvm.New(vm.Workspace)
-	if err != nil {
+	b.proofSHA, proofErr = digestFile(vm.Proof)
+	b.vmRuntime, runtimeErr = hostvm.New(vm.Workspace)
+	if err != nil || proofErr != nil || runtimeErr != nil {
 		return failure("INVALID_VM_CONFIGURATION", 400)
 	}
 	b.config.VM = &vm
 	return nil
+}
+
+// runnerUnchanged checks that the runner and its launch proof still match the digests bound at startup.
+func (b *Broker) runnerUnchanged() bool {
+	runner, runnerErr := digestFile(b.config.VM.RunnerPath)
+	proof, proofErr := digestFile(b.config.VM.Proof)
+	return runnerErr == nil && proofErr == nil && runner == b.runnerSHA && proof == b.proofSHA
 }
 
 // wakeScan signals the scan loop that its queue or control state may have changed.
@@ -235,30 +235,18 @@ func (b *Broker) prepareScan(id string) (*scanRun, error) {
 	if err = b.verifyObject(filepath.Join(b.config.DataDir, "objects", j.InputReceipt.ObjectID), j.InputReceipt.SHA256, j.InputReceipt.ByteSize); err != nil {
 		return nil, failure("INPUT_HASH_MISMATCH", 409)
 	}
-	var reports int64
-	if b.db.QueryRow("SELECT coalesce(sum(report_reserved+control_reserved),0) FROM runtime_runs").Scan(&reports) != nil {
-		return nil, storageError()
-	}
-	if reports+reportLimit+controlReservation > 1<<30 {
-		return nil, failure("QUOTA_EXCEEDED", 507)
-	}
 	pending, err := b.pendingRuntime(b.db)
 	if err != nil {
 		return nil, err
 	}
-	pending += rawReservation + reportLimit + controlReservation
 	inputs, err := b.pendingInputs(b.db)
 	if err != nil {
 		return nil, err
 	}
-	pending += inputs
-	if err = checkFree(b.config.DataDir, pending); err != nil {
+	if err = checkFree(b.config.DataDir, pending+inputs+rawReservation+reportLimit+controlReservation); err != nil {
 		return nil, err
 	}
-	if sha, e := digestFile(b.config.VM.RunnerPath); e != nil || sha != b.runnerSHA {
-		return nil, failure("VM_START_FAILED", 503)
-	}
-	if sha, e := digestFile(b.config.VM.Proof); e != nil || sha != b.proofSHA {
+	if !b.runnerUnchanged() {
 		return nil, failure("VM_START_FAILED", 503)
 	}
 	definition, err := b.scanDefinition()
@@ -280,28 +268,20 @@ func (b *Broker) prepareScan(id string) (*scanRun, error) {
 		return nil, storageError()
 	}
 	defer tx.Rollback()
-	// The new attempt reuses the stored original, so it charges no new original bytes; its raw, report and control space is checked above,
-	// and the shared run-evidence pool again in this transaction.
+	// The new attempt reuses the stored original, so it charges no new original bytes; its raw, report and control space is checked above.
 	if err = b.scanStartAdmission(tx); err != nil {
 		return nil, err
 	}
-	if _, err = tx.Exec("INSERT INTO runtime_runs(attempt_id,job_id,state,directory,raw_reserved,report_reserved,control_reserved) VALUES(?,?,'RESERVED',?,?,?,?)", j.AttemptID, j.JobID, directory, rawReservation, reportLimit, controlReservation); err != nil {
-		return nil, storageError()
-	}
-	if _, err = tx.Exec("INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", j.AttemptID, j.InputReceipt.ObjectID); err != nil {
-		return nil, storageError()
-	}
-	if releaseSnapshot != nil {
-		if err = storeScanRelease(tx, *releaseSnapshot, true); err != nil {
-			return nil, storageError()
-		}
-	}
+	statements := []statement{
+		{"INSERT INTO runtime_runs(attempt_id,job_id,state,directory,raw_reserved,report_reserved,control_reserved) VALUES(?,?,'RESERVED',?,?,?,?)", []any{j.AttemptID, j.JobID, directory, rawReservation, reportLimit, controlReservation}},
+		{"INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", []any{j.AttemptID, j.InputReceipt.ObjectID}}}
 	if definition != nil {
-		if _, err = tx.Exec("INSERT INTO scan_definition_snapshots(attempt_id,update_id,active,data) VALUES(?,?,1,?)", j.AttemptID, definition.UpdateID, encode(definition)); err != nil {
+		statements = append(statements, statement{"INSERT INTO scan_definition_snapshots(attempt_id,update_id,active,data) VALUES(?,?,1,?)", []any{j.AttemptID, definition.UpdateID, encode(definition)}})
+		if storeScanRelease(tx, *releaseSnapshot, true) != nil {
 			return nil, storageError()
 		}
 	}
-	if writeJobAndAttempt(ctx, tx, j) != nil {
+	if execAll(ctx, tx, statements...) != nil || writeJobAndAttempt(ctx, tx, j) != nil {
 		return nil, storageError()
 	}
 	if tx.Commit() != nil {
@@ -318,37 +298,29 @@ func (b *Broker) prepareScan(id string) (*scanRun, error) {
 // finishQueued settles a queued scan that cannot start.
 func (b *Broker) finishQueued(id, reason string) error {
 	ctx := context.Background()
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	j, err := readJob(ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	j.Phase = "FAILED"
-	if reason == "CANCELLED" {
-		j.Phase = "CANCELLED"
-	}
-	if len(j.ConfirmedRejections) == 0 {
-		j.Verdict = "HOLD"
-	}
-	j.ExecutionErrors = append(j.ExecutionErrors, reason)
-	j.ReasonCodes = append(j.ReasonCodes, reason)
-	j.FinishedAt = nowText()
-	j.RuntimeCleanupComplete = true
-	j.Coverage.AVResult = "inconclusive"
-	if writeJobAndAttempt(ctx, tx, j) != nil {
-		return storageError()
-	}
-	if _, err = tx.Exec("DELETE FROM scan_queue WHERE job_id=?", id); err != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+	// Fail or cancel the job and remove it from the queue.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		j, err := readJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		j.Phase = "FAILED"
+		if reason == "CANCELLED" {
+			j.Phase = "CANCELLED"
+		}
+		if len(j.ConfirmedRejections) == 0 {
+			j.Verdict = "HOLD"
+		}
+		j.ExecutionErrors = append(j.ExecutionErrors, reason)
+		j.ReasonCodes = append(j.ReasonCodes, reason)
+		j.FinishedAt = nowText()
+		j.RuntimeCleanupComplete = true
+		j.Coverage.AVResult = "inconclusive"
+		if err = writeJobAndAttempt(ctx, tx, j); err != nil {
+			return err
+		}
+		return execAll(ctx, tx, statement{"DELETE FROM scan_queue WHERE job_id=?", []any{id}})
+	})
 }
 
 // acceptReport validates and stores a report for the active scan attempt.
@@ -396,7 +368,7 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 		}
 	}
 	j.Coverage.AVNormalResultCount = report.avValidation.NormalResultCount
-	rejections := append(append([]formatRejection(nil), report.Result.ConfirmedRejections...), report.avValidation.ConfirmedRejections...)
+	rejections := slices.Concat(report.Result.ConfirmedRejections, report.avValidation.ConfirmedRejections)
 	if len(rejections) != 0 {
 		for _, e := range rejections {
 			rejection := RejectionEvidence{EvidenceID: newID("evidence"), ObjectID: e.ObjectID, ReasonCode: e.ReasonCode}
@@ -419,13 +391,8 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 			j.ReasonCodes = append(j.ReasonCodes, code)
 		}
 	}
-	if writeJobAndAttempt(ctx, tx, j) != nil {
-		return report, digest, storageError()
-	}
-	if _, err = tx.Exec("UPDATE runtime_runs SET report_sha256=? WHERE attempt_id=?", digest, j.AttemptID); err != nil {
-		return report, digest, storageError()
-	}
-	if tx.Commit() != nil {
+	if writeJobAndAttempt(ctx, tx, j) != nil ||
+		execAll(ctx, tx, statement{"UPDATE runtime_runs SET report_sha256=? WHERE attempt_id=?", []any{digest, j.AttemptID}}) != nil || tx.Commit() != nil {
 		return report, digest, storageError()
 	}
 	return report, digest, nil
@@ -436,29 +403,21 @@ func (b *Broker) scanPhase(run *scanRun, phase string, allocated int64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ctx := context.Background()
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	j, err := readJob(ctx, tx, run.job.JobID)
-	if err != nil {
-		return err
-	}
-	if j.AttemptID != run.job.AttemptID || j.Terminal() {
-		return failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	j.Phase = phase
-	if writeJobAndAttempt(ctx, tx, j) != nil {
-		return storageError()
-	}
-	if _, err = tx.Exec("UPDATE runtime_runs SET state=?,raw_written=? WHERE attempt_id=?", phase, allocated, j.AttemptID); err != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+	// Record the phase in the job and its runtime row.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		j, err := readJob(ctx, tx, run.job.JobID)
+		if err != nil {
+			return err
+		}
+		if j.AttemptID != run.job.AttemptID || j.Terminal() {
+			return failure("REPORT_VALIDATION_FAILED", 409)
+		}
+		j.Phase = phase
+		if err = writeJobAndAttempt(ctx, tx, j); err != nil {
+			return err
+		}
+		return execAll(ctx, tx, statement{"UPDATE runtime_runs SET state=?,raw_written=? WHERE attempt_id=?", []any{phase, allocated, j.AttemptID}})
+	})
 }
 
 // writePrivate writes a JSON value to a new private file.
@@ -472,15 +431,8 @@ func writePrivate(path string, value any) error {
 		return err
 	}
 	_, err = f.Write(body)
-	if err == nil {
-		err = syncFile(f)
-	}
-	closeErr := f.Close()
-	if err != nil {
+	if err = errors.Join(err, syncFile(f), f.Close()); err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return syncDirectory(filepath.Dir(path))
 }

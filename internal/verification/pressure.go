@@ -2,11 +2,10 @@
 package verification
 
 import (
-	"database/sql"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -52,9 +51,6 @@ func (m *Monitor) Read() (Sample, error) {
 
 // runPressure verifies that pressure handling stops it safely and preserves state.
 func runPressure(h *Harness) {
-	if h.Binary == "" {
-		h.Binary = filepath.Join(h.Out, "filegate")
-	}
 	pressureBuild(h)
 	h.Record["scope"] = "broker memory-pressure synthetic notifications and continuous clock; real Dispatch subscription; no VM or OS pressure induction"
 	h.Record["real_pressure_induced"] = false
@@ -201,10 +197,7 @@ func runPressure(h *Harness) {
 	}
 	h.Record["core_readbacks"] = core
 	h.Check("cli_broker_mcp_core_limits_zero", roles["cli"] && roles["serve"] && roles["mcp"] && zero)
-	outputBytes := 0
-	for _, body := range h.Logs {
-		outputBytes += len(body)
-	}
+	outputBytes := len(bytes.Join(h.Logs, nil))
 	h.Record["service_output_bytes"] = outputBytes
 	h.Check("service_outputs_empty", outputBytes == 0)
 	pressureSnapshot(h)
@@ -213,35 +206,12 @@ func runPressure(h *Harness) {
 // pressureSnapshot saves a snapshot of the test database.
 func pressureSnapshot(h *Harness) {
 	target := filepath.Join(h.Out, "state.sqlite")
-	source, err := sql.Open("sqlite3", filepath.Join(h.Data, "state.sqlite"))
-	Must(err)
-	_, err = source.Exec("VACUUM INTO ?", target)
-	Must(err)
-	Must(source.Close())
-	saved, err := sql.Open("sqlite3", target)
-	Must(err)
-	defer saved.Close()
-	var journal, integrity string
-	Must(saved.QueryRow("PRAGMA journal_mode=DELETE").Scan(&journal))
-	Must(saved.QueryRow("PRAGMA integrity_check").Scan(&integrity))
-	rows, err := saved.Query("SELECT data FROM jobs ORDER BY id")
-	Must(err)
-	jobs := []Object{}
-	for rows.Next() {
-		var body []byte
-		Must(rows.Scan(&body))
-		jobs = append(jobs, Decode(body))
-	}
-	Must(rows.Err())
-	Must(rows.Close())
-	counts := Object{}
-	empty := true
-	for _, table := range []string{"reservations", "resource_pins", "scan_queue", "runtime_runs", "release_reservations", "releases"} {
-		var count int64
-		Must(saved.QueryRow("SELECT count(*) FROM " + table).Scan(&count))
-		counts[table] = count
-		empty = empty && count == 0
-	}
+	h.Exec("VACUUM INTO ?", target)
+	saved := &Harness{Data: h.Out}
+	saved.Exec("PRAGMA journal_mode=DELETE")
+	journal, integrity := saved.Query("PRAGMA journal_mode")[0][0], saved.Query("PRAGMA integrity_check")[0][0]
+	jobs := QueryObjects(saved, "SELECT data FROM jobs ORDER BY id")
+	counts, empty := saved.Counts("reservations", "resource_pins", "scan_queue", "runtime_runs", "release_reservations", "releases")
 	failed := 0
 	terminal := true
 	for _, job := range jobs {
@@ -251,8 +221,7 @@ func pressureSnapshot(h *Harness) {
 			failed++
 		}
 	}
-	h.Check("database_snapshot_contains_all_terminal_jobs", strings.EqualFold(journal, "delete") && integrity == "ok" && len(jobs) == 7 && terminal && failed == 3)
+	h.Check("database_snapshot_contains_all_terminal_jobs", journal == "delete" && integrity == "ok" && len(jobs) == 7 && terminal && failed == 3)
 	h.Check("database_snapshot_reservations_pins_queue_released", empty)
-	Must(saved.Close())
 	h.Record["database_snapshot"] = Object{"sha256": FileDigest(target), "journal_mode": journal, "integrity": integrity, "jobs": len(jobs), "counts": counts}
 }

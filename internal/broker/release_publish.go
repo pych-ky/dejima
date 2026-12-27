@@ -57,92 +57,64 @@ func (b *Broker) prepareReleaseLocked(ctx context.Context, j Job, destination, k
 	}
 	id := newID("release")
 	r = releaseRecord{Receipt: ReleaseReceipt{SchemaVersion: "4", ReleaseID: id, JobID: j.JobID, DestinationID: destination, OutputName: id + "." + authorization.Format, State: "PREPARED", PublicationStatus: "NOT_ATTEMPTED", FinalValidation: "pending", OutputState: "NOT_PUBLISHED", CurrentOutputState: "UNAVAILABLE", OutputSyncConfirmation: "unconfirmed", ReasonCodes: []string{}, CreatedAt: nowText()}, ObjectID: j.InputReceipt.ObjectID, SHA256: j.InputReceipt.SHA256, ByteSize: j.InputReceipt.ByteSize, Destination: d, TempName: releaseTempName(id, 1), Authorization: authorization, Generation: 1}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return releaseRecord{}, storageError()
-	}
-	defer tx.Rollback()
 	// A release reuses the stored original, so it charges no new original bytes; the destination staging is charged above.
-	if err = b.admission(tx, 0); err != nil {
-		return releaseRecord{}, err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO releases(id,key_hash,fingerprint,job_id,state,data) VALUES(?,?,?,?,?,?)", id, keyHash, fingerprint, j.JobID, r.Receipt.State, encode(r)); err != nil {
-		return releaseRecord{}, storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", id, r.ObjectID); err != nil {
-		return releaseRecord{}, storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO release_reservations(release_id,device,reserved) VALUES(?,?,?)", id, d.Identity.Device, MaxInputBytes); err != nil {
-		return releaseRecord{}, storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO release_authorizations(release_id,sequence,attempt_id,data) VALUES(?,1,?,?)", id, authorization.AttemptID, encode(authorization)); err != nil {
-		return releaseRecord{}, storageError()
-	}
-	if tx.Commit() != nil {
-		return releaseRecord{}, storageError()
-	}
-	return r, nil
+	return r, b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := b.admission(tx, 0); err != nil {
+			return err
+		}
+		return execAll(ctx, tx,
+			statement{"INSERT INTO releases(id,key_hash,fingerprint,job_id,state,data) VALUES(?,?,?,?,?,?)", []any{id, keyHash, fingerprint, j.JobID, r.Receipt.State, encode(r)}},
+			statement{"INSERT INTO resource_pins(owner_id,object_id) VALUES(?,?)", []any{id, r.ObjectID}},
+			statement{"INSERT INTO release_reservations(release_id,device,reserved) VALUES(?,?,?)", []any{id, d.Identity.Device, MaxInputBytes}},
+			statement{"INSERT INTO release_authorizations(release_id,sequence,attempt_id,data) VALUES(?,1,?,?)", []any{id, authorization.AttemptID, encode(authorization)}})
+	})
 }
 
 // initializeReleaseDestination opens or creates the required destination staging directory.
 func (b *Broker) initializeReleaseDestination(ctx context.Context, d *releaseDestinationRecord) error {
 	// The admission check shares the transaction of the destination update and runs before any directory is created.
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if err = b.admission(tx, 0); err != nil {
-		return err
-	}
-	root, err := openReleaseDirectory(d.Path)
-	if err != nil {
-		parent, parentErr := openReleaseDirectory(filepath.Dir(d.Path))
-		if parentErr != nil {
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := b.admission(tx, 0); err != nil {
 			return err
 		}
-		createErr := unix.Mkdirat(int(parent.Fd()), filepath.Base(d.Path), 0700)
-		if createErr == nil {
-			createErr = parent.Sync()
+		root, err := openReleaseDirectory(d.Path)
+		if err != nil {
+			parent, parentErr := openReleaseDirectory(filepath.Dir(d.Path))
+			if parentErr != nil {
+				return err
+			}
+			createErr := unix.Mkdirat(int(parent.Fd()), filepath.Base(d.Path), 0700)
+			if createErr == nil {
+				createErr = parent.Sync()
+			}
+			parent.Close()
+			if createErr != nil {
+				return failure("DESTINATION_UNAVAILABLE", 409)
+			}
+			root, err = openReleaseDirectory(d.Path)
+			if err != nil {
+				return err
+			}
 		}
-		parent.Close()
-		if createErr != nil {
-			return failure("DESTINATION_UNAVAILABLE", 409)
-		}
-		root, err = openReleaseDirectory(d.Path)
+		defer root.Close()
+		identity, err := releaseDirectoryIdentity(root)
 		if err != nil {
 			return err
 		}
-	}
-	defer root.Close()
-	identity, err := releaseDirectoryIdentity(root)
-	if err != nil {
-		return err
-	}
-	if unix.Mkdirat(int(root.Fd()), releaseStagingName, 0700) != nil {
-		return failure("RECOVERY_REQUIRED", 409)
-	}
-	if root.Sync() != nil {
-		return failure("RECOVERY_REQUIRED", 409)
-	}
-	fd, err := unix.Openat(int(root.Fd()), releaseStagingName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return failure("RECOVERY_REQUIRED", 409)
-	}
-	stage := os.NewFile(uintptr(fd), "release-staging")
-	defer stage.Close()
-	stageIdentity, err := releaseDirectoryIdentity(stage)
-	if err != nil || identity.Device != stageIdentity.Device || stage.Sync() != nil {
-		return failure("RECOVERY_REQUIRED", 409)
-	}
-	d.Identity, d.Staging = &identity, &stageIdentity
-	if _, err = tx.ExecContext(ctx, "UPDATE release_destinations SET data=? WHERE id=?", encode(d), d.ID); err != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+		if unix.Mkdirat(int(root.Fd()), releaseStagingName, 0700) != nil || root.Sync() != nil {
+			return failure("RECOVERY_REQUIRED", 409)
+		}
+		stage, stageIdentity, err := openReleaseStaging(root)
+		if err != nil {
+			return failure("RECOVERY_REQUIRED", 409)
+		}
+		defer stage.Close()
+		if identity.Device != stageIdentity.Device || stage.Sync() != nil {
+			return failure("RECOVERY_REQUIRED", 409)
+		}
+		d.Identity, d.Staging = &identity, &stageIdentity
+		return execAll(ctx, tx, statement{"UPDATE release_destinations SET data=? WHERE id=?", []any{encode(d), d.ID}})
+	})
 }
 
 // releaseCapacityLocked checks the resource budget before creating a release.
@@ -177,7 +149,7 @@ func (b *Broker) releaseCapacityLocked(root *os.File, additional int64) error {
 	if unix.Fstatfs(int(root.Fd()), &fs) != nil {
 		return failure("RESOURCE_MONITOR_FAILED", 503)
 	}
-	if uint64(fs.Bavail)*uint64(fs.Bsize) < uint64(remaining+additional+SafetyMargin+((128+64+1+128+128)<<20)) {
+	if uint64(fs.Bavail)*uint64(fs.Bsize) < uint64(remaining+additional+SafetyMargin+managementPoolReserve) {
 		return failure("DISK_PRESSURE", 507)
 	}
 	return nil
@@ -242,8 +214,7 @@ func (b *Broker) resumeReleaseLocked(ctx context.Context, r *releaseRecord) erro
 	if j.InputReceipt == nil || j.InputReceipt.ObjectID != r.ObjectID || j.InputReceipt.SHA256 != r.SHA256 || j.InputReceipt.ByteSize != r.ByteSize {
 		return failure("INPUT_HASH_MISMATCH", 409)
 	}
-	// Recheck authorization under the database budget before continuing.
-	binding, err := b.currentReleaseAuthorization(ctx, j, func(tx *sql.Tx) error { return b.databaseBudget(tx) })
+	binding, err := b.currentReleaseAuthorization(ctx, j, b.databaseBudget)
 	if err != nil {
 		return err
 	}
@@ -285,45 +256,36 @@ func (b *Broker) resumeReleaseLocked(ctx context.Context, r *releaseRecord) erro
 
 // commitResumeLocked admits the new authorization before any temp cleanup or record change and updates *r only after commit.
 func (b *Broker) commitResumeLocked(ctx context.Context, r *releaseRecord, binding releaseBinding, staging *os.File, state string) error {
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if err = b.admission(tx, 0); err != nil {
-		return err
-	}
 	next := *r
-	if state != "MATCH" {
-		if err = cleanupReleaseTemp(staging, next); err != nil {
+	// Replace the authorization, and restart the copy unless the staged file is already complete.
+	err := b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := b.admission(tx, 0); err != nil {
 			return err
 		}
-		next.Generation++
-		next.TempName = releaseTempName(next.Receipt.ReleaseID, next.Generation)
-		next.TempIdentity = nil
-	}
-	next.Authorization = binding
-	next.Receipt.State = "PREPARED"
-	if state == "MATCH" {
 		next.Receipt.State = "READY"
-	}
-	next.Receipt.ReasonCodes = []string{}
-	if err = writeRelease(ctx, tx, next); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO release_authorizations(release_id,sequence,attempt_id,data) SELECT ?,coalesce(max(sequence),0)+1,?,? FROM release_authorizations WHERE release_id=?", next.Receipt.ReleaseID, binding.AttemptID, encode(binding), next.Receipt.ReleaseID); err != nil {
-		return storageError()
-	}
-	if state != "MATCH" {
-		if _, err = tx.ExecContext(ctx, "UPDATE release_reservations SET written=0 WHERE release_id=?", next.Receipt.ReleaseID); err != nil {
-			return storageError()
+		if state != "MATCH" {
+			if err := cleanupReleaseTemp(staging, next); err != nil {
+				return err
+			}
+			next.Generation++
+			next.TempName = releaseTempName(next.Receipt.ReleaseID, next.Generation)
+			next.TempIdentity = nil
+			next.Receipt.State = "PREPARED"
+			if err := execAll(ctx, tx, statement{"UPDATE release_reservations SET written=0 WHERE release_id=?", []any{next.Receipt.ReleaseID}}); err != nil {
+				return err
+			}
 		}
+		next.Authorization = binding
+		next.Receipt.ReasonCodes = []string{}
+		if err := writeRelease(ctx, tx, next); err != nil {
+			return err
+		}
+		return execAll(ctx, tx, statement{"INSERT INTO release_authorizations(release_id,sequence,attempt_id,data) SELECT ?,coalesce(max(sequence),0)+1,?,? FROM release_authorizations WHERE release_id=?", []any{next.Receipt.ReleaseID, binding.AttemptID, encode(binding), next.Receipt.ReleaseID}})
+	})
+	if err == nil {
+		*r = next
 	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	*r = next
-	return nil
+	return err
 }
 
 // sameReleaseBinding compares the saved and current assumptions that authorize one release.
@@ -355,97 +317,49 @@ func (b *Broker) nextReleaseLocked() {
 	}
 }
 
-// writeReleaseOutput copies and verifies the original in the release staging area.
+// writeReleaseOutput runs one release copy, settles the resulting state and starts the next release.
 func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r releaseRecord) {
-	var cause error
-	// Release the running slot and reconcile the resulting release state.
-	defer func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.releaseActive = nil
-		current, err := readRelease(context.Background(), b.db, run.id)
-		if err == nil && !current.terminal() {
-			if cause != nil && !current.Receipt.AbortRequested && errorCodeForRelease(cause) != "REVALIDATION_REQUIRED" {
-				err = b.holdRelease(context.Background(), &current, errorCodeForRelease(cause))
-			} else {
-				err = b.reconcileReleaseLocked(context.Background(), &current)
-			}
+	cause := b.copyRelease(ctx, run, r)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.releaseActive = nil
+	current, err := readRelease(context.Background(), b.db, run.id)
+	if err == nil && !current.terminal() {
+		if cause != nil && !current.Receipt.AbortRequested && errorCodeForRelease(cause) != "REVALIDATION_REQUIRED" {
+			err = b.holdRelease(context.Background(), &current, errorCodeForRelease(cause))
+		} else {
+			err = b.reconcileReleaseLocked(context.Background(), &current)
 		}
-		// An unrecorded release outcome blocks new work, including restarting this release, until recovery.
-		if err != nil {
-			b.recoveryBlocked = true
-		}
-		run.cancel()
-		close(run.done)
-		b.nextReleaseLocked()
-	}()
+	}
+	// An unrecorded release outcome blocks new work, including restarting this release, until recovery.
+	if err != nil {
+		b.recoveryBlocked = true
+	}
+	run.cancel()
+	close(run.done)
+	b.nextReleaseLocked()
+}
+
+// copyRelease copies and verifies the original in the release staging area, then publishes it.
+func (b *Broker) copyRelease(ctx context.Context, run *releaseRun, r releaseRecord) error {
 	root, staging, err := openReleaseDirectories(r.Destination)
 	if err != nil {
-		cause = err
-		return
+		return err
 	}
 	defer root.Close()
 	defer staging.Close()
 	input, err := openPrivate(filepath.Join(b.config.DataDir, "objects", r.ObjectID), os.O_RDONLY, 0)
 	if err != nil {
-		cause = failure("INPUT_MISSING", 409)
-		return
+		return failure("INPUT_MISSING", 409)
 	}
 	defer input.Close()
-	b.mu.Lock()
-	current, e := readRelease(context.Background(), b.db, run.id)
-	if e != nil || current.Receipt.AbortRequested || b.closed || ctx.Err() != nil {
-		b.mu.Unlock()
-		cause = e
-		if ctx.Err() != nil {
-			cause = releaseContextError(ctx)
-		}
-		return
+	output, err := b.createReleaseOutput(ctx, run, root, staging)
+	if output == nil {
+		return err
 	}
-	j, authErr := readJob(context.Background(), b.db, current.Receipt.JobID)
-	var binding releaseBinding
-	if authErr == nil {
-		binding, authErr = b.currentReleaseAuthorization(context.Background(), j, nil)
-	}
-	if authErr != nil || !sameReleaseBinding(binding, current.Authorization) {
-		current.Receipt.State = "REVALIDATION_REQUIRED"
-		current.Receipt.ReasonCodes = []string{"REVALIDATION_REQUIRED"}
-		cause = b.saveRelease(context.Background(), current)
-		b.mu.Unlock()
-		return
-	}
-	if e = b.releaseCapacityLocked(root, 0); e != nil {
-		b.mu.Unlock()
-		cause = e
-		return
-	}
-	fd, err := unix.Openat(int(staging.Fd()), r.TempName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		b.mu.Unlock()
-		cause = failure("RECOVERY_REQUIRED", 409)
-		return
-	}
-	output := os.NewFile(uintptr(fd), "release-output")
 	defer output.Close()
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) || staging.Sync() != nil {
-		b.mu.Unlock()
-		cause = failure("RECOVERY_REQUIRED", 409)
-		return
-	}
-	identity := releaseStatIdentity(st)
-	r.TempIdentity = &identity
-	current.TempIdentity = &identity
-	e = b.saveRelease(context.Background(), current)
-	r = current
-	b.mu.Unlock()
-	if e != nil {
-		cause = e
-		return
-	}
 	monitorDone := make(chan struct{})
 	monitorStop := make(chan struct{})
-	var monitorErr error
 	// Watch release copy pressure and interrupt the copy when required.
 	go func() {
 		defer close(monitorDone)
@@ -460,16 +374,10 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 				return
 			case <-ticker.C:
 				b.mu.Lock()
-				err := b.releaseCapacityLocked(root, 0)
-				if err != nil {
-					monitorErr = err
+				if err := b.releaseCapacityLocked(root, 0); err != nil {
 					run.stopCause(err)
 				}
 				b.mu.Unlock()
-				if err != nil {
-					output.Close()
-					return
-				}
 			}
 		}
 	}()
@@ -477,84 +385,104 @@ func (b *Broker) writeReleaseOutput(ctx context.Context, run *releaseRun, r rele
 	buf := make([]byte, 128<<10)
 	var written int64
 	for {
-		if ctx.Err() != nil {
-			cause = releaseContextError(ctx)
-			break
-		}
 		n, readErr := input.Read(buf)
-		if n > 0 {
-			if written+int64(n) > r.ByteSize {
-				cause = failure("INPUT_HASH_MISMATCH", 409)
-				break
-			}
-			m, writeErr := output.Write(buf[:n])
-			written += int64(m)
-			if writeErr != nil || m != n {
-				cause = failure("OUTPUT_IO_ERROR", 503)
-				break
-			}
-			h.Write(buf[:n])
-			// Progress stays in RAM during the copy, so the capacity checks see it without a database write per read.
-			run.written.Store(written)
-		}
-		if readErr == io.EOF {
+		if written += int64(n); written > r.ByteSize || readErr != nil && readErr != io.EOF {
+			err = failure("INPUT_HASH_MISMATCH", 409)
 			break
 		}
-		if readErr != nil {
-			cause = failure("INPUT_HASH_MISMATCH", 409)
+		if _, writeErr := output.Write(buf[:n]); writeErr != nil {
+			err = failure("OUTPUT_IO_ERROR", 503)
+			break
+		}
+		h.Write(buf[:n])
+		// Progress stays in RAM during the copy, so the capacity checks see it without a database write per read.
+		run.written.Store(written)
+		if readErr == io.EOF {
 			break
 		}
 	}
 	// Join the copy monitor first so that it cannot close the output during synchronization.
 	close(monitorStop)
 	<-monitorDone
-	b.mu.Lock()
-	if monitorErr != nil {
-		cause = monitorErr
-	}
 	if ctx.Err() != nil {
-		cause = releaseContextError(ctx)
+		return releaseContextError(ctx)
 	}
-	b.mu.Unlock()
-	if cause != nil {
-		return
+	if err != nil {
+		return err
 	}
 	if written != r.ByteSize || hex.EncodeToString(h.Sum(nil)) != r.SHA256 {
-		cause = failure("INPUT_HASH_MISMATCH", 409)
-		return
+		return failure("INPUT_HASH_MISMATCH", 409)
 	}
 	if syncFile(output) != nil || output.Close() != nil || staging.Sync() != nil {
-		cause = failure("OUTPUT_IO_ERROR", 503)
-		return
+		return failure("OUTPUT_IO_ERROR", 503)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	current, err = readRelease(context.Background(), b.db, run.id)
+	current, err := readRelease(context.Background(), b.db, run.id)
 	if err != nil {
-		cause = err
-		return
+		return err
 	}
-	if ctx.Err() != nil || current.Receipt.AbortRequested || b.closed {
-		if ctx.Err() != nil {
-			cause = releaseContextError(ctx)
-		}
-		return
+	if ctx.Err() != nil {
+		return releaseContextError(ctx)
+	}
+	if current.Receipt.AbortRequested || b.closed {
+		return nil
 	}
 	if err = b.releaseCapacityLocked(root, 0); err != nil {
-		cause = err
-		return
+		return err
 	}
 	// The verified, synchronized copy is recorded once before READY while this run still owns the live credit.
 	if _, err = b.db.Exec("UPDATE release_reservations SET written=? WHERE release_id=?", written, run.id); err != nil {
-		cause = storageError()
-		return
+		return storageError()
 	}
 	current.Receipt.State = "READY"
 	if err = b.saveRelease(context.Background(), current); err != nil {
-		cause = err
-		return
+		return err
 	}
-	cause = b.publishReleaseLocked(context.Background(), &current, root, staging)
+	return b.publishReleaseLocked(context.Background(), &current, root, staging)
+}
+
+// createReleaseOutput rechecks the authorization and records the new staging file before any byte is written; it returns no file when the release must not start.
+func (b *Broker) createReleaseOutput(ctx context.Context, run *releaseRun, root, staging *os.File) (*os.File, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, err := readRelease(context.Background(), b.db, run.id)
+	if ctx.Err() != nil {
+		return nil, releaseContextError(ctx)
+	}
+	if err != nil || r.Receipt.AbortRequested || b.closed {
+		return nil, err
+	}
+	j, err := readJob(context.Background(), b.db, r.Receipt.JobID)
+	var binding releaseBinding
+	if err == nil {
+		binding, err = b.currentReleaseAuthorization(context.Background(), j, nil)
+	}
+	if err != nil || !sameReleaseBinding(binding, r.Authorization) {
+		r.Receipt.State = "REVALIDATION_REQUIRED"
+		r.Receipt.ReasonCodes = []string{"REVALIDATION_REQUIRED"}
+		return nil, b.saveRelease(context.Background(), r)
+	}
+	if err = b.releaseCapacityLocked(root, 0); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Openat(int(staging.Fd()), r.TempName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, failure("RECOVERY_REQUIRED", 409)
+	}
+	output := os.NewFile(uintptr(fd), "release-output")
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || staging.Sync() != nil {
+		output.Close()
+		return nil, failure("RECOVERY_REQUIRED", 409)
+	}
+	identity := releaseStatIdentity(st)
+	r.TempIdentity = &identity
+	if err = b.saveRelease(context.Background(), r); err != nil {
+		output.Close()
+		return nil, err
+	}
+	return output, nil
 }
 
 // errorCodeForRelease maps an operation failure to its release reason code.
@@ -626,55 +554,26 @@ func (b *Broker) publishReleaseLocked(ctx context.Context, r *releaseRecord, roo
 	attempt := releasePublicationAttempt{ReleaseID: r.Receipt.ReleaseID, Sequence: len(attempts) + 1, Generation: r.Generation, Temp: *r.TempIdentity, Destination: *r.Destination.Identity, OutputName: r.Receipt.OutputName, Boot: boot, State: "INTENT", RecordedAt: nowText()}
 	r.Receipt.PublicationStatus = "UNKNOWN"
 	r.NoPublicationAt = ""
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "INSERT INTO release_publication_attempts(release_id,sequence,state,data) VALUES(?,?,?,?)", attempt.ReleaseID, attempt.Sequence, attempt.State, encode(attempt)); err != nil {
-		return storageError()
-	}
-	if err = writeRelease(ctx, tx, *r); err != nil {
+	// Record the publication intent with the release state before the rename.
+	if err = b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := execAll(ctx, tx, statement{"INSERT INTO release_publication_attempts(release_id,sequence,state,data) VALUES(?,?,?,?)", []any{attempt.ReleaseID, attempt.Sequence, attempt.State, encode(attempt)}}); err != nil {
+			return err
+		}
+		return writeRelease(ctx, tx, *r)
+	}); err != nil {
 		return err
-	}
-	if tx.Commit() != nil {
-		return storageError()
 	}
 	// 同じmuで取消・再検査・定義切替を直列化し、INTENT同期に費やした間の失効も確認する。
 	binding, err = b.currentReleaseAuthorization(ctx, j, nil)
 	if err != nil || !sameReleaseBinding(binding, r.Authorization) {
-		if e := b.resolvePublication(ctx, &attempt, "NO_PUBLICATION_PROVEN", "authorization_expired_before_syscall"); e != nil {
-			return e
-		}
-		r.Receipt.PublicationStatus = "NOT_PUBLISHED"
-		r.NoPublicationAt = nowText()
-		if e := b.saveRelease(ctx, *r); e != nil {
-			return e
-		}
-		return failure("REVALIDATION_REQUIRED", 409)
+		return b.abortPublicationIntent(ctx, r, &attempt, "authorization_expired_before_syscall", failure("REVALIDATION_REQUIRED", 409))
 	}
 	if err = b.releaseCapacityLocked(root, 0); err != nil {
-		if e := b.resolvePublication(ctx, &attempt, "NO_PUBLICATION_PROVEN", "capacity_failure_before_syscall"); e != nil {
-			return e
-		}
-		r.Receipt.PublicationStatus = "NOT_PUBLISHED"
-		r.NoPublicationAt = nowText()
-		if e := b.saveRelease(ctx, *r); e != nil {
-			return e
-		}
-		return err
+		return b.abortPublicationIntent(ctx, r, &attempt, "capacity_failure_before_syscall", err)
 	}
 	if err = releaseRename(int(staging.Fd()), r.TempName, int(root.Fd()), r.Receipt.OutputName); err != nil {
 		if errors.Is(err, unix.EEXIST) {
-			if e := b.resolvePublication(ctx, &attempt, "NO_PUBLICATION_PROVEN", "exclusive_rename_destination_exists"); e != nil {
-				return e
-			}
-			r.Receipt.PublicationStatus = "NOT_PUBLISHED"
-			r.NoPublicationAt = nowText()
-			if e := b.saveRelease(ctx, *r); e != nil {
-				return e
-			}
-			return failure("OUTPUT_ALREADY_EXISTS", 409)
+			return b.abortPublicationIntent(ctx, r, &attempt, "exclusive_rename_destination_exists", failure("OUTPUT_ALREADY_EXISTS", 409))
 		}
 		return failure("RECOVERY_REQUIRED", 409)
 	}
@@ -684,4 +583,17 @@ func (b *Broker) publishReleaseLocked(ctx context.Context, r *releaseRecord, roo
 	r.Receipt.PublicationStatus = "PUBLISHED"
 	r.Receipt.PublicationConfirmed = true
 	return b.saveRelease(ctx, *r)
+}
+
+// abortPublicationIntent records a non-published publication attempt and returns the caller's refusal error.
+func (b *Broker) abortPublicationIntent(ctx context.Context, r *releaseRecord, attempt *releasePublicationAttempt, evidence string, refusal error) error {
+	if err := b.resolvePublication(ctx, attempt, "NO_PUBLICATION_PROVEN", evidence); err != nil {
+		return err
+	}
+	r.Receipt.PublicationStatus = "NOT_PUBLISHED"
+	r.NoPublicationAt = nowText()
+	if err := b.saveRelease(ctx, *r); err != nil {
+		return err
+	}
+	return refusal
 }

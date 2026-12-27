@@ -71,13 +71,7 @@ func currentDefinitionAvailable(err error) (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
-			return false, failure(string(updateError), 503)
-		}
-		if _, ok := errors.AsType[*Error](err); ok {
-			return false, err
-		}
-		return false, storageError()
+		return false, updateFailure(err)
 	}
 	return true, nil
 }

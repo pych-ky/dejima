@@ -4,9 +4,7 @@ package fixturebridge
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,28 +35,15 @@ const (
 	qmpTotalLimit  = 128 << 10
 	qmpLineCount   = 256
 	qmpRecordLimit = 1 << 20
+	qmpTimeout     = 5 * time.Second
 )
 
 type qmpClient struct {
-	conn          net.Conn
-	reader        *bufio.Reader
-	lines, total  int
-	transcript    []object
-	events        []object
-	readTimeout   time.Duration
-	commandsSent  int
-	maximumWrites int
-}
-
-// newQMPClient constructs a client for the QEMU monitor connection.
-func newQMPClient(conn net.Conn, timeout time.Duration) *qmpClient {
-	return &qmpClient{conn: conn, reader: bufio.NewReaderSize(conn, qmpLineLimit+1), readTimeout: timeout, maximumWrites: 5}
-}
-
-// qmpDigest computes the digest used in QMP evidence.
-func qmpDigest(body []byte) string {
-	sum := sha256.Sum256(body)
-	return hex.EncodeToString(sum[:])
+	conn         net.Conn
+	reader       *bufio.Reader
+	lines, total int
+	transcript   []object
+	events       []object
 }
 
 // line reads one bounded JSON line and records it with its digest.
@@ -66,7 +51,7 @@ func (c *qmpClient) line() (object, error) {
 	if c.lines >= qmpLineCount {
 		return nil, errors.New("QMP_LINE_COUNT")
 	}
-	if err := c.conn.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+	if err := c.conn.SetReadDeadline(time.Now().Add(qmpTimeout)); err != nil {
 		return nil, err
 	}
 	body, err := c.reader.ReadSlice('\n')
@@ -88,18 +73,14 @@ func (c *qmpClient) line() (object, error) {
 	if decoder.Decode(&value) != nil || decoder.More() {
 		return nil, errors.New("QMP_JSON_INVALID")
 	}
-	c.transcript = append(c.transcript, object{"received": string(body), "sha256": qmpDigest(body)})
+	c.transcript = append(c.transcript, object{"received": string(body), "sha256": hostvm.HashBytes(body)})
 	return value, nil
 }
 
 // execute sends one fixed literal and returns its return value; asynchronous events received meanwhile are kept in order.
 func (c *qmpClient) execute(literal string) (any, error) {
-	if c.commandsSent >= c.maximumWrites {
-		return nil, errors.New("QMP_COMMAND_LIMIT")
-	}
-	c.commandsSent++
-	c.transcript = append(c.transcript, object{"sent": literal, "sha256": qmpDigest([]byte(literal))})
-	if err := c.conn.SetWriteDeadline(time.Now().Add(c.readTimeout)); err != nil {
+	c.transcript = append(c.transcript, object{"sent": literal, "sha256": hostvm.HashBytes([]byte(literal))})
+	if err := c.conn.SetWriteDeadline(time.Now().Add(qmpTimeout)); err != nil {
 		return nil, err
 	}
 	if _, err := c.conn.Write([]byte(literal + "\n")); err != nil {
@@ -135,8 +116,9 @@ func qmpGreeting(value object) error {
 	return nil
 }
 
-// emptyReturn checks for an empty successful QMP result.
-func emptyReturn(value any, err error) error {
+// configure sends one fixed literal that must succeed with an empty result.
+func (c *qmpClient) configure(literal string) error {
+	value, err := c.execute(literal)
 	if err != nil {
 		return err
 	}
@@ -205,14 +187,10 @@ func qmpArm(c *qmpClient, run string) (object, error) {
 	if err = qmpGreeting(greeting); err != nil {
 		return nil, err
 	}
-	if err = emptyReturn(c.execute(qmpCapabilities)); err != nil {
-		return nil, err
-	}
-	if err = emptyReturn(c.execute(qmpBlockdevAdd)); err != nil {
-		return nil, err
-	}
-	if err = emptyReturn(c.execute(qmpBlockdevReopen)); err != nil {
-		return nil, err
+	for _, literal := range []string{qmpCapabilities, qmpBlockdevAdd, qmpBlockdevReopen} {
+		if err = c.configure(literal); err != nil {
+			return nil, err
+		}
 	}
 	nodes, err := c.execute(qmpQueryNodes)
 	if err != nil {
@@ -305,31 +283,21 @@ func armBlockIO(run string) (*qmpFixture, error) {
 	if unix.Lstat(filepath.Join(run, "work.raw"), &raw) != nil || raw.Size != 4294967296 {
 		return fail(errors.New("QMP_RAW_INVALID"))
 	}
-	evidence["prepared_sha256"] = qmpDigest(prepared)
+	evidence["prepared_sha256"] = hostvm.HashBytes(prepared)
 	evidence["raw_identity"] = object{"device": int64(raw.Dev), "inode": int64(raw.Ino), "size": raw.Size}
-	conn, err := net.DialTimeout("unix", socket, 5*time.Second)
+	conn, err := net.DialTimeout("unix", socket, qmpTimeout)
 	if err != nil {
 		return fail(errors.New("QMP_CONNECT_FAILED"))
 	}
-	unixConn, _ := conn.(*net.UnixConn)
-	peer, err := unix.GetsockoptInt(int(fdOf(unixConn)), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
-	identity, identityErr := hostvm.NativeIdentity(peer)
-	if err != nil || identityErr != nil || identity == nil {
-		conn.Close()
-		return fail(errors.New("QMP_PEER_UNKNOWN"))
-	}
-	evidence["qmp_peer"] = identity
-	credential, credentialErr := unix.GetsockoptXucred(int(fdOf(unixConn)), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
-	if credentialErr != nil {
-		conn.Close()
-		return fail(errors.New("QMP_PEER_UNKNOWN"))
-	}
 	// The peer is bound to this run's native vm process before any byte is written to the socket.
-	bound, arm, client, err := armWithPeer(conn, run, func() (object, error) {
-		return verifyQMPPeer(systemPeerFacts(), run, peer, int(credential.Uid))
-	})
-	record.client = client
-	evidence["peer_binding"] = bound
+	bound, err := verifyQMPPeer(conn.(*net.UnixConn), run)
+	if err != nil {
+		conn.Close()
+		return fail(err)
+	}
+	evidence["qmp_peer"], evidence["peer_binding"] = bound["peer"], bound
+	record.client = &qmpClient{conn: conn, reader: bufio.NewReaderSize(conn, qmpLineLimit+1)}
+	arm, err := qmpArm(record.client, run)
 	if err != nil {
 		conn.Close()
 		return fail(err)
@@ -352,72 +320,51 @@ func (f *qmpFixture) observe() {
 		f.evidence["failure"] = err.Error()
 	} else {
 		body, _ := json.Marshal(f.client.transcript[start:])
-		f.evidence["observed"], f.evidence["observation"], f.evidence["observation_sha256"] = true, observation, qmpDigest(body)
+		f.evidence["observed"], f.evidence["observation"], f.evidence["observation_sha256"] = true, observation, hostvm.HashBytes(body)
 	}
 	_ = f.save()
 }
 
 // save writes the full record, or on failure a reduced record that names the write failure, and reports the original write error either way.
 func (f *qmpFixture) save() error {
-	err := saveBounded(f.path, f.evidence, qmpRecordLimit)
+	err := saveRecord(f.path, f.evidence, qmpRecordLimit)
 	if err == nil {
 		return nil
 	}
 	reduced := object{"schema": 1, "fixture": "workspace-block-io", "run_directory": f.evidence["run_directory"], "armed": false, "observed": false,
 		"failure": f.evidence["failure"], "record_write_error": err.Error()}
-	if saveBounded(f.path, reduced, qmpRecordLimit) != nil {
+	if saveRecord(f.path, reduced, qmpRecordLimit) != nil {
 		return errors.New("QMP_RECORD_WRITE_FAILED")
 	}
 	return errors.New("QMP_RECORD_REDUCED")
-}
-
-// fdOf extracts a connection's file descriptor.
-func fdOf(conn *net.UnixConn) uintptr {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return ^uintptr(0)
-	}
-	var fd uintptr
-	// Obtain the underlying socket descriptor.
-	if raw.Control(func(value uintptr) { fd = value }) != nil {
-		return ^uintptr(0)
-	}
-	return fd
-}
-
-// armWithPeer runs the peer check first and only then reads or writes the socket.
-func armWithPeer(conn net.Conn, run string, verify func() (object, error)) (object, object, *qmpClient, error) {
-	bound, err := verify()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	client := newQMPClient(conn, 5*time.Second)
-	arm, err := qmpArm(client, run)
-	return bound, arm, client, err
-}
-
-// qmpPeerFacts are the kernel and native-control facts used to bind the QMP peer; tests substitute them.
-type qmpPeerFacts struct {
-	uid, group int
-	procArgs   func(pid int) (string, []string, error)
-	identity   func(pid int) (object, error)
-}
-
-// systemPeerFacts supplies the system calls used to identify the peer.
-func systemPeerFacts() qmpPeerFacts {
-	return qmpPeerFacts{uid: os.Getuid(), group: unix.Getpgrp(), procArgs: procArgs, identity: hostvm.NativeIdentity}
 }
 
 var watchdogConfig = regexp.MustCompile(`^/private/tmp/fgw-[0-9a-f]{32}/config\.json$`)
 
 // verifyQMPPeer binds the socket peer to this run's native vm process: the watchdog leads this helper's process group, its fixed config names this run,
 // its MONITOR_READY record names the vm process, and the peer is that process (same uid and start time) running the prepared QEMU executable and hash.
-func verifyQMPPeer(facts qmpPeerFacts, run string, peerPID, peerUID int) (object, error) {
+func verifyQMPPeer(conn *net.UnixConn, run string) (object, error) {
 	unbound := errors.New("QMP_PEER_UNBOUND")
-	if peerUID != facts.uid {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var peerPID int
+	var credential *unix.Xucred
+	var pidErr, credentialErr error
+	// Read the peer's process and user from the kernel.
+	err = raw.Control(func(fd uintptr) {
+		peerPID, pidErr = unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+		credential, credentialErr = unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+	})
+	if err = errors.Join(err, pidErr, credentialErr); err != nil {
+		return nil, err
+	}
+	uid, group := os.Getuid(), unix.Getpgrp()
+	if int(credential.Uid) != uid {
 		return nil, unbound
 	}
-	_, watchdogArgs, err := facts.procArgs(facts.group)
+	_, watchdogArgs, err := procArgs(group)
 	if err != nil || len(watchdogArgs) != 2 || !watchdogConfig.MatchString(watchdogArgs[1]) {
 		return nil, unbound
 	}
@@ -443,14 +390,14 @@ func verifyQMPPeer(facts qmpPeerFacts, run string, peerPID, peerUID int) (object
 			}
 		}
 	}
-	peer, err := facts.identity(peerPID)
-	if err != nil || watchdog == nil || vm == nil || hostvm.Int(watchdog, "pid") != int64(facts.group) || hostvm.Int(vm, "pid") != int64(peerPID) ||
-		!hostvm.Equal(peer["start_abstime"], vm["start_abstime"]) || hostvm.Int(peer, "uid") != int64(facts.uid) || hostvm.Int(peer, "process_group") != int64(facts.group) {
+	peer, err := hostvm.NativeIdentity(peerPID)
+	if err != nil || watchdog == nil || vm == nil || hostvm.Int(watchdog, "pid") != int64(group) || hostvm.Int(vm, "pid") != int64(peerPID) ||
+		!hostvm.Equal(peer["start_abstime"], vm["start_abstime"]) || hostvm.Int(peer, "uid") != int64(uid) || hostvm.Int(peer, "process_group") != int64(group) {
 		return nil, unbound
 	}
 	prepared, _, err := hostvm.Read(filepath.Join(run, "prepared.json"), hostvm.ControlLimit)
 	argv, ok := hostvm.Strings(prepared["argv"])
-	executable, _, argsErr := facts.procArgs(peerPID)
+	executable, _, argsErr := procArgs(peerPID)
 	if err != nil || !ok || len(argv) == 0 || argsErr != nil || executable != argv[0] {
 		return nil, unbound
 	}
@@ -458,7 +405,7 @@ func verifyQMPPeer(facts qmpPeerFacts, run string, peerPID, peerUID int) (object
 	if err != nil || sum != hostvm.Str(prepared, "qemu_sha256") {
 		return nil, unbound
 	}
-	return object{"peer": peer, "vm": vm, "watchdog_pid": facts.group, "control_directory": control, "executable": executable, "executable_sha256": sum}, nil
+	return object{"peer": peer, "vm": vm, "watchdog_pid": group, "control_directory": control, "executable": executable, "executable_sha256": sum}, nil
 }
 
 // procArgs reads a process's executable path and argv from the kern.procargs2 sysctl.

@@ -9,22 +9,6 @@ import (
 // init registers the release-gate suite.
 func init() { Register("release", runRelease) }
 
-// QueryObjects decodes the first column of each result row as a JSON object.
-func QueryObjects(h *Harness, query string, args ...any) []any {
-	values := []any{}
-	for _, row := range h.Query(query, args...) {
-		switch body := row[0].(type) {
-		case []byte:
-			values = append(values, Decode(body))
-		case string:
-			values = append(values, Decode([]byte(body)))
-		default:
-			panic(Failure{"DATABASE_JSON_TYPE_INVALID"})
-		}
-	}
-	return values
-}
-
 // runRelease checks release denials, destination controls, and retained data.
 func runRelease(h *Harness) {
 	h.Record["scope"] = "release_gate_and_destination_control_no_publication"
@@ -41,11 +25,8 @@ func runRelease(h *Harness) {
 	}
 	// Record the release state and output directory.
 	snapshot := func(name string) Object {
-		value := Object{}
-		for _, table := range []string{"releases", "release_publication_attempts", "release_authorizations", "release_reservations", "release_tombstones"} {
-			value[table] = h.Query("SELECT count(*) FROM " + table)[0][0]
-		}
-		value["release_pins"] = h.Query("SELECT count(*) FROM resource_pins WHERE owner_id LIKE 'release_%'")[0][0]
+		value, _ := h.Counts("releases", "release_publication_attempts", "release_authorizations", "release_reservations", "release_tombstones")
+		value["release_pins"] = h.Count("SELECT count(*) FROM resource_pins WHERE owner_id LIKE 'release_%'")
 		value["destinations"] = QueryObjects(h, "SELECT data FROM release_destinations ORDER BY id")
 		value["jobs"] = QueryObjects(h, "SELECT data FROM jobs ORDER BY id")
 		value["attempts"] = QueryObjects(h, "SELECT data FROM attempts ORDER BY id")

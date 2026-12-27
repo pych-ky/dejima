@@ -14,9 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,8 +26,13 @@ import (
 //go:embed index.html app.js app.css
 var assets embed.FS
 
-var jobRoute = regexp.MustCompile(`^/v1/jobs/job_[0-9a-f]{32}(/(attempts|cancel|release|releases))?$`)
-var releaseRoute = regexp.MustCompile(`^/v1/releases/release_[0-9a-f]{32}(/abort)?$`)
+var pages = map[string][2]string{
+	"/":        {"index.html", "text/html; charset=utf-8"},
+	"/app.js":  {"app.js", "text/javascript; charset=utf-8"},
+	"/app.css": {"app.css", "text/css; charset=utf-8"},
+}
+var getRoute = regexp.MustCompile(`^/v1/(health|jobs|release-destinations|jobs/job_[0-9a-f]{32}(/releases)?|releases/release_[0-9a-f]{32})$`)
+var postRoute = regexp.MustCompile(`^/v1/(jobs/(file|url)|jobs/job_[0-9a-f]{32}/(attempts|cancel|release)|releases/release_[0-9a-f]{32}/abort)$`)
 var originalDeleteRoute = regexp.MustCompile(`^/ui/jobs/job_[0-9a-f]{32}/delete-original$`)
 
 type Server struct {
@@ -76,12 +79,10 @@ func (s *Server) Close() error {
 }
 
 // token creates a random value for a bootstrap URL or an authenticated session.
-func token() (string, error) {
+func token() string {
 	var value [32]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", errors.New("UI_AUTH_UNAVAILABLE")
-	}
-	return hex.EncodeToString(value[:]), nil
+	rand.Read(value[:])
+	return hex.EncodeToString(value[:])
 }
 
 // LocalHandler issues bootstrap URLs only through the owner-only service socket.
@@ -102,11 +103,7 @@ func (s *Server) LocalHandler() http.Handler {
 			writeError(w, http.StatusBadRequest, "INVALID_UI_BOOTSTRAP")
 			return
 		}
-		value, err := token()
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "UI_AUTH_UNAVAILABLE")
-			return
-		}
+		value := token()
 		s.mu.Lock()
 		s.boot, s.bootEnd = value, time.Now().Add(time.Minute)
 		s.mu.Unlock()
@@ -133,7 +130,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Stop Go from reading more of an unfinished upload after the response.
 		defer func() { _ = controller.SetReadDeadline(time.Now()) }()
 	}
-	if r.Host != s.host || r.URL.RawPath != "" || !validQuery(r) {
+	// The API checks the queries of forwarded requests; the routes handled here take none.
+	if r.Host != s.host || r.URL.RawPath != "" || r.URL.RawQuery != "" && !strings.HasPrefix(r.URL.Path, "/v1/") {
 		writeError(w, http.StatusBadRequest, "INVALID_HOST_OR_PATH")
 		return
 	}
@@ -147,15 +145,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "CSRF_REJECTED")
 		return
 	}
-	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/app.js" || r.URL.Path == "/app.css") {
-		name, contentType := "index.html", "text/html; charset=utf-8"
-		if r.URL.Path == "/app.js" {
-			name, contentType = "app.js", "text/javascript; charset=utf-8"
-		} else if r.URL.Path == "/app.css" {
-			name, contentType = "app.css", "text/css; charset=utf-8"
-		}
-		body, _ := assets.ReadFile(name)
-		w.Header().Set("Content-Type", contentType)
+	if page, ok := pages[r.URL.Path]; ok && r.Method == http.MethodGet {
+		body, _ := assets.ReadFile(page[0])
+		w.Header().Set("Content-Type", page[1])
 		_, _ = w.Write(body)
 		return
 	}
@@ -196,17 +188,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, job)
 		return
 	}
-	allowed := (r.Method == http.MethodGet && (r.URL.Path == "/v1/health" || r.URL.Path == "/v1/jobs" || r.URL.Path == "/v1/release-destinations")) ||
-		(r.Method == http.MethodPost && (r.URL.Path == "/v1/jobs/file" || r.URL.Path == "/v1/jobs/url"))
-	if jobRoute.MatchString(r.URL.Path) {
-		action := strings.HasSuffix(r.URL.Path, "/attempts") || strings.HasSuffix(r.URL.Path, "/cancel") || strings.HasSuffix(r.URL.Path, "/release")
-		allowed = (!action && r.Method == http.MethodGet) || (action && r.Method == http.MethodPost)
+	route := getRoute
+	if r.Method == http.MethodPost {
+		route = postRoute
 	}
-	if releaseRoute.MatchString(r.URL.Path) {
-		allowed = (strings.HasSuffix(r.URL.Path, "/abort") && r.Method == http.MethodPost) ||
-			(!strings.HasSuffix(r.URL.Path, "/abort") && r.Method == http.MethodGet)
-	}
-	if !allowed {
+	if !route.MatchString(r.URL.Path) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND")
 		return
 	}
@@ -236,67 +222,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.backend.ServeHTTP(w, forward)
 }
 
-// validQuery permits query parameters only on the paginated list routes.
-func validQuery(r *http.Request) bool {
-	if r.URL.RawQuery == "" {
-		return true
-	}
-	if r.Method != http.MethodGet || (r.URL.Path != "/v1/jobs" && !(jobRoute.MatchString(r.URL.Path) && strings.HasSuffix(r.URL.Path, "/releases"))) || len(r.URL.RawQuery) > 512 {
-		return false
-	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return false
-	}
-	for key, items := range values {
-		if len(items) != 1 {
-			return false
-		}
-		switch key {
-		case "state":
-			if r.URL.Path != "/v1/jobs" || !broker.ValidListState(items[0]) {
-				return false
-			}
-		case "cursor":
-			if len(items[0]) == 0 || len(items[0]) > 256 {
-				return false
-			}
-		case "limit":
-			number, err := strconv.Atoi(items[0])
-			if err != nil || number < 1 || number > 100 {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // authenticate exchanges an unexpired bootstrap token for a browser session.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Content-Type") != "application/json" {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128))
+	var request struct {
+		Token string `json:"token"`
+	}
+	if r.Header.Get("Content-Type") != "application/json" || err != nil || api.DecodeObject(body, &request) != nil || len(request.Token) != 64 {
 		writeError(w, http.StatusBadRequest, "INVALID_UI_AUTH")
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128))
-	open, err := decoder.Token()
-	key, keyErr := decoder.Token()
-	var value string
-	valueErr := decoder.Decode(&value)
-	close, closeErr := decoder.Token()
-	_, endErr := decoder.Token()
-	if err != nil || keyErr != nil || valueErr != nil || closeErr != nil || endErr != io.EOF || open != json.Delim('{') || key != "token" || close != json.Delim('}') || len(value) != 64 {
-		writeError(w, http.StatusBadRequest, "INVALID_UI_AUTH")
-		return
-	}
-	session, err := token()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "UI_AUTH_UNAVAILABLE")
-		return
-	}
+	session := token()
 	s.mu.Lock()
-	valid := s.boot != "" && time.Now().Before(s.bootEnd) && subtle.ConstantTimeCompare([]byte(value), []byte(s.boot)) == 1
+	valid := s.boot != "" && time.Now().Before(s.bootEnd) && subtle.ConstantTimeCompare([]byte(request.Token), []byte(s.boot)) == 1
 	if valid {
 		s.boot = ""
 		s.session, s.end = session, time.Now().Add(8*time.Hour)

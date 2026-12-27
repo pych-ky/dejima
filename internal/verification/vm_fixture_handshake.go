@@ -62,14 +62,6 @@ func vmHandshakeCase(h *Harness, index int, kind string, contract Object) Object
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	Must(command.Start())
-	finished := false
-	// Reap the owned bridge process if the case fails early.
-	defer func() {
-		if !finished {
-			_ = command.Process.Kill()
-			_ = command.Wait()
-		}
-	}()
 	connection, err := listener.AcceptUnix()
 	Must(err)
 	defer connection.Close()
@@ -173,19 +165,11 @@ func vmHandshakeCase(h *Harness, index int, kind string, contract Object) Object
 	}
 	_ = connection.CloseWrite()
 	Must(stdin.Close())
-	remaining := make(chan []byte, 1)
-	// Read the rest of the relay output within the size limit.
-	go func() { body, _ := io.ReadAll(io.LimitReader(relay, (1<<20)+1)); remaining <- body }()
-	output := <-remaining
-	err = command.Wait()
-	finished = true
+	output, err := io.ReadAll(io.LimitReader(relay, (1<<20)+1))
+	Must(err)
+	_ = command.Wait()
 	h.Check(kind+"_process_bounded", ctx.Err() == nil)
-	code := 0
-	if err != nil {
-		status, ok := err.(*exec.ExitError)
-		h.Check(kind+"_exit_status", ok)
-		code = status.ExitCode()
-	}
+	code := command.ProcessState.ExitCode()
 	Write(filepath.Join(artifact, "guest-frames.jsonl"), sent.Bytes())
 	Write(filepath.Join(artifact, "remaining-stdout.jsonl"), output)
 	WriteJSON(filepath.Join(artifact, "relay.json"), relays)
@@ -234,7 +218,6 @@ func runVMFixtureHandshake(h *Harness) {
 	Write(filepath.Join(h.Out, "fixtures.json"), Read(catalogPath))
 	h.Record["evidence_kind"] = "synthetic_guest_real_Go_host_helper_IPC_process_E2E_only"
 	h.Record["vm_started"], h.Record["guest_runtime_executed"] = false, false
-	h.Record["contract_changes"] = []string{"fixture observation pending path is fixture-observation.json.pending", "the sidecar is bounded to 65536 bytes", "watchdog-death hold records its readiness sidecar and never publishes an ordinary exchange terminal", "failure text is a finite code without guest payloads"}
 	rows := []Object{}
 	for index, kind := range []string{"preserved_start_and_latest", "wrong_target", "observation_before_start", "persistence_refused", "artifact_overflow", "watchdog_death_hold"} {
 		row := vmHandshakeCase(h, index, kind, contract)

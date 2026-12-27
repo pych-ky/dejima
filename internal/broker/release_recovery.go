@@ -281,9 +281,6 @@ func cleanupReleaseTemp(staging *os.File, r releaseRecord) error {
 
 // finalizeRelease settles the release record and its resource reservations.
 func (b *Broker) finalizeRelease(ctx context.Context, r *releaseRecord, state string) error {
-	if r.terminal() {
-		return nil
-	}
 	r.Receipt.State = state
 	r.Receipt.ResourcesFinalized = true
 	r.Receipt.FinalizedAt = nowText()
@@ -291,24 +288,15 @@ func (b *Broker) finalizeRelease(ctx context.Context, r *releaseRecord, state st
 	if state == "COMMITTED" {
 		r.Receipt.ReasonCodes = []string{}
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return storageError()
-	}
-	defer tx.Rollback()
-	if err = writeRelease(ctx, tx, *r); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM resource_pins WHERE owner_id=? AND object_id=?", r.Receipt.ReleaseID, r.ObjectID); err != nil {
-		return storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM release_reservations WHERE release_id=?", r.Receipt.ReleaseID); err != nil {
-		return storageError()
-	}
-	if tx.Commit() != nil {
-		return storageError()
-	}
-	return nil
+	// Settle the record and free its pin and reservation together.
+	return b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := writeRelease(ctx, tx, *r); err != nil {
+			return err
+		}
+		return execAll(ctx, tx,
+			statement{"DELETE FROM resource_pins WHERE owner_id=? AND object_id=?", []any{r.Receipt.ReleaseID, r.ObjectID}},
+			statement{"DELETE FROM release_reservations WHERE release_id=?", []any{r.Receipt.ReleaseID}})
+	})
 }
 
 // pruneReleases applies retention to finalized release history.
@@ -326,7 +314,7 @@ func (b *Broker) pruneReleases(ctx context.Context, cutoff time.Time) error {
 		for _, table := range []string{"release_publication_attempts", "release_authorizations"} {
 			for removed := int64(100); removed == 100; {
 				// Prune bounded batches of the release's supporting records.
-				if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+				if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 					result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE release_id=? AND sequence IN (SELECT sequence FROM "+table+" WHERE release_id=? ORDER BY sequence DESC LIMIT 100)", id, id)
 					if err == nil {
 						removed, err = result.RowsAffected()
@@ -338,7 +326,7 @@ func (b *Broker) pruneReleases(ctx context.Context, cutoff time.Time) error {
 			}
 		}
 		// Retain a tombstone while deleting the expired release record.
-		if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+		if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO release_tombstones(key_hash,release_id,job_id,state) SELECT key_hash,id,job_id,state FROM releases WHERE id=?", id); err != nil {
 				return err
 			}
