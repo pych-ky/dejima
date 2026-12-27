@@ -4,7 +4,6 @@ package verification
 import (
 	"bufio"
 	"bytes"
-	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -131,7 +130,7 @@ func runUI(h *Harness) {
 	health := Decode(raw)
 	h.Check("release_and_pass_enabled", status == 200 && Get(health, "pass_enabled") == true && Get(health, "release_enabled") == true)
 	metadata := Object{"source_kind": "upload", "idempotency_key": "ui_e2e_intake", "display_name": "synthetic.txt", "expected_type": "txt"}
-	fields := map[string]string{"Content-Type": "application/octet-stream", "Idempotency-Key": "ui_e2e_intake", "X-FileGate-Metadata": base64.RawURLEncoding.EncodeToString(Encoded(metadata))}
+	fields := map[string]string{"Content-Type": "application/octet-stream", "Idempotency-Key": "ui_e2e_intake", "X-FileGate-Metadata": base64Raw(metadata)}
 	status, _, raw = request("POST", "/v1/jobs/file", input, fields)
 	receipt := Decode(raw)
 	id := Str(receipt, "job_id")

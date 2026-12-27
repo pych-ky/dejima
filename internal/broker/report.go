@@ -3,7 +3,6 @@ package broker
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,12 +20,6 @@ import (
 const formatPolicy = "filegate-product-scan-v4"
 const reportLimit int64 = 32 << 20
 
-type scanMetadata struct {
-	DisplayName       string `json:"display_name,omitempty"`
-	DeclaredMediaType string `json:"declared_media_type,omitempty"`
-	ExpectedType      string `json:"expected_type,omitempty"`
-}
-
 type scanRequest struct {
 	SchemaVersion  int                           `json:"schema_version"`
 	JobID          string                        `json:"job_id"`
@@ -35,41 +28,8 @@ type scanRequest struct {
 	InputPath      string                        `json:"input_path"`
 	ExpectedSHA256 string                        `json:"expected_sha256"`
 	ByteSize       int64                         `json:"byte_size"`
-	Metadata       scanMetadata                  `json:"metadata"`
+	Metadata       inspect.Metadata              `json:"metadata"`
 	Definition     *updatecontrol.ScanDefinition `json:"definition,omitempty"`
-}
-
-type formatObject struct {
-	ID                string `json:"object_id"`
-	ParentID          string `json:"parent_id,omitempty"`
-	Kind              string `json:"kind"`
-	Format            string `json:"format,omitempty"`
-	SHA256            string `json:"sha256,omitempty"`
-	ByteSize          int64  `json:"byte_size"`
-	AVRequired        bool   `json:"av_required"`
-	AVExclusionReason string `json:"av_exclusion_reason,omitempty"`
-	Path              string `json:"path,omitempty"`
-}
-
-type formatRejection struct {
-	ObjectID   string `json:"object_id"`
-	ReasonCode string `json:"reason_code"`
-}
-
-type formatResult struct {
-	SchemaVersion           int               `json:"schema_version"`
-	StructureStatus         string            `json:"structure_status"`
-	StructureChecksComplete bool              `json:"structure_checks_complete"`
-	FormatChecksComplete    bool              `json:"format_checks_complete"`
-	RequiredChecksComplete  bool              `json:"required_checks_complete"`
-	Reasons                 []string          `json:"reason_codes"`
-	Checks                  []string          `json:"completed_checks"`
-	ArchiveEntryCount       int               `json:"archive_entry_count"`
-	ExtractedFileCount      int               `json:"extracted_file_count"`
-	RequiredAVInputCount    int               `json:"required_av_input_count"`
-	ExtractedBytes          int64             `json:"extracted_bytes"`
-	Manifest                []formatObject    `json:"manifest"`
-	ConfirmedRejections     []formatRejection `json:"confirmed_rejections"`
 }
 
 type scanReport struct {
@@ -82,13 +42,13 @@ type scanReport struct {
 		SHA256   string `json:"sha256"`
 		ByteSize int64  `json:"byte_size"`
 	} `json:"input"`
-	WorkerUID        int          `json:"worker_uid"`
-	AVProcessStatus  string       `json:"av_process_status"`
-	AVResult         string       `json:"av_result"`
-	ReportComplete   bool         `json:"report_complete"`
-	ManifestComplete bool         `json:"manifest_complete"`
-	Result           formatResult `json:"result"`
-	AV               av.Result    `json:"av"`
+	WorkerUID        int            `json:"worker_uid"`
+	AVProcessStatus  string         `json:"av_process_status"`
+	AVResult         string         `json:"av_result"`
+	ReportComplete   bool           `json:"report_complete"`
+	ManifestComplete bool           `json:"manifest_complete"`
+	Result           inspect.Result `json:"result"`
+	AV               av.Result      `json:"av"`
 	avValidation     avReportValidation
 }
 
@@ -102,7 +62,7 @@ func validDigest(value string) bool {
 }
 
 // Unknown bytes may be scanned, but cannot satisfy a completed structure check.
-func (o formatObject) validFormat(complete bool) bool {
+func validFormat(o inspect.Object, complete bool) bool {
 	switch o.Kind {
 	case "container":
 		return o.Format == "zip" || o.Format == "docx" || o.Format == "xlsx" || !complete && (o.Format == "gzip" || o.Format == "tar" || o.Format == "pdf")
@@ -116,140 +76,111 @@ func (o formatObject) validFormat(complete bool) bool {
 // decodeReport reads and validates the report associated with a scan attempt.
 func decodeReport(path string, j Job, expected *av.Binding) (scanReport, string, error) {
 	var report scanReport
+	invalid := failure("REPORT_VALIDATION_FAILED", 409)
 	body, err := readPrivate(path, reportLimit)
+	if err != nil || strictObject(body, &report) != nil || !validFormatReport(report, j) {
+		return report, "", invalid
+	}
+	r := report.Result
+	report.avValidation, err = validateAVReport(r, report.AV, expected)
 	if err != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		return report, "", invalid
 	}
-	if strictJSON(body, &report) != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	fields, err := requiredFields(body, "schema_version", "event", "job_id", "attempt_id", "policy_digest", "input", "worker_uid", "av_process_status", "av_result", "report_complete", "manifest_complete", "result", "av")
-	if err != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	if _, err = requiredFields(fields["input"], "sha256", "byte_size"); err != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	if _, err = requiredFields(fields["result"], "schema_version", "structure_status", "structure_checks_complete", "format_checks_complete", "required_checks_complete", "reason_codes", "completed_checks", "archive_entry_count", "extracted_file_count", "required_av_input_count", "extracted_bytes", "manifest", "confirmed_rejections"); err != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
+	return report, hashBytes(body), nil
+}
+
+// validFormatReport checks the report's identity, counts, manifest and structure result against the submitted original.
+func validFormatReport(report scanReport, j Job) bool {
 	if j.InputReceipt == nil || report.SchemaVersion != 2 || report.Event != "product_result" || report.JobID != j.JobID || report.AttemptID != j.AttemptID || report.PolicyDigest != formatPolicy || report.WorkerUID != 65534 || !report.ReportComplete || report.Input.SHA256 != j.InputReceipt.SHA256 || report.Input.ByteSize != j.InputReceipt.ByteSize || report.AVProcessStatus != report.AV.ProcessStatus || report.AVResult != report.AV.AVResult {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		return false
 	}
 	r := report.Result
 	if r.SchemaVersion != 1 || r.RequiredChecksComplete || r.ArchiveEntryCount < 0 || r.ArchiveEntryCount > 10000 || r.ExtractedFileCount < 0 || r.ExtractedFileCount > 10000 || r.RequiredAVInputCount < 0 || r.RequiredAVInputCount > 10001 || r.ExtractedBytes < 0 || r.ExtractedBytes > 1<<30 || len(r.Manifest) > 10001 || len(r.Reasons) > 1 {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		return false
 	}
 	checkNames := vmbridge.FormatChecks()
-	if len(r.Checks) > len(checkNames) {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
 	for _, check := range r.Checks {
 		if !checkNames[check] {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			return false
 		}
 		delete(checkNames, check)
 	}
 	if r.StructureChecksComplete && !checkNames["pdf-javascript-action"] ||
 		!checkNames["pdf-bookmarks-forward-only"] && checkNames["pdf-bookmarks-recounted"] {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		return false
 	}
-	objects := make(map[string]formatObject, len(r.Manifest))
+	objects := make(map[string]inspect.Object, len(r.Manifest))
 	paths := make(map[string]bool, len(r.Manifest))
 	avCount := 0
 	var extracted int64
 	for i, o := range r.Manifest {
-		if !objectPattern.MatchString(o.ID) || o.ByteSize < 0 {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-		}
-		if _, exists := objects[o.ID]; exists {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		if _, exists := objects[o.ID]; exists || !objectPattern.MatchString(o.ID) || o.ByteSize < 0 {
+			return false
 		}
 		if i == 0 {
 			if o.ParentID != "" || o.Path != "" || o.SHA256 != report.Input.SHA256 || o.ByteSize != report.Input.ByteSize {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+				return false
 			}
 		} else {
 			parent, exists := objects[o.ParentID]
-			if !exists || parent.Kind != "container" || !inspect.ValidMemberSize(o.ByteSize, o.Format, r.StructureChecksComplete) {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-			}
-			if o.Format == "ooxml-part" && parent.Format != "docx" && parent.Format != "xlsx" {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			if !exists || parent.Kind != "container" || !inspect.ValidMemberSize(o.ByteSize, o.Format, r.StructureChecksComplete) ||
+				o.Format == "ooxml-part" && parent.Format != "docx" && parent.Format != "xlsx" {
+				return false
 			}
 			extracted += o.ByteSize
 		}
 		if o.Format == "pdf" && r.StructureChecksComplete && (checkNames["pdf-structure"] || checkNames["pdf-passive"] || r.FormatChecksComplete && checkNames["declared-type"]) {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			return false
 		}
 		if o.Format == "json" && (checkNames["json-structure"] || checkNames["txt-encoding"] || checkNames["txt-controls"] || checkNames["txt-identification"] || r.FormatChecksComplete && checkNames["declared-type"]) {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			return false
 		}
 		if o.Kind == "verified_empty_directory" {
 			if i == 0 || o.AVRequired || o.AVExclusionReason != "VERIFIED_EMPTY_DIRECTORY" || o.Format != "" || o.SHA256 != "" || o.ByteSize != 0 || o.Path != "" {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+				return false
 			}
 		} else {
-			if !o.AVRequired || !validDigest(o.SHA256) || o.AVExclusionReason != "" || (i != 0 && !storedPattern.MatchString(o.Path)) || !o.validFormat(r.StructureChecksComplete) {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			if !o.AVRequired || !validDigest(o.SHA256) || o.AVExclusionReason != "" || i != 0 && (!storedPattern.MatchString(o.Path) || paths[o.Path]) || !validFormat(o, r.StructureChecksComplete) {
+				return false
 			}
 			avCount++
-			if i != 0 {
-				if paths[o.Path] {
-					return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-				}
-				paths[o.Path] = true
-			}
+			paths[o.Path] = true
 		}
 		objects[o.ID] = o
 	}
 	if avCount != r.RequiredAVInputCount || extracted > r.ExtractedBytes || r.ExtractedFileCount > r.ArchiveEntryCount || avCount > r.ExtractedFileCount+1 || len(r.Manifest) > r.ArchiveEntryCount+1 {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		return false
 	}
-	if r.StructureChecksComplete && (len(r.Manifest) == 0 || len(r.Manifest) != r.ArchiveEntryCount+1 || r.ExtractedFileCount != avCount-1 || extracted != r.ExtractedBytes) {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+	if r.StructureChecksComplete && (len(r.Manifest) != r.ArchiveEntryCount+1 || r.ExtractedFileCount != avCount-1 || extracted != r.ExtractedBytes) {
+		return false
+	}
+	if r.StructureStatus == "ACCEPT_FORMAT_STRUCTURE" {
+		return report.ManifestComplete && r.StructureChecksComplete && r.FormatChecksComplete && len(r.Reasons) == 0 && len(r.ConfirmedRejections) == 0
+	}
+	if report.ManifestComplete || r.FormatChecksComplete || len(r.Reasons) != 1 {
+		return false
 	}
 	switch r.StructureStatus {
-	case "ACCEPT_FORMAT_STRUCTURE":
-		if !report.ManifestComplete || !r.StructureChecksComplete || !r.FormatChecksComplete || len(r.Reasons) != 0 || len(r.ConfirmedRejections) != 0 {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-		}
 	case "BLOCK":
-		if report.ManifestComplete || r.StructureChecksComplete || r.FormatChecksComplete || len(r.Reasons) != 1 || len(r.ConfirmedRejections) != 1 {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		if r.StructureChecksComplete || len(r.ConfirmedRejections) != 1 {
+			return false
 		}
 		e := r.ConfirmedRejections[0]
-		o, exists := objects[e.ObjectID]
-		if !exists || o.Kind != "container" || e.ReasonCode != r.Reasons[0] || (e.ReasonCode != "UNSAFE_ARCHIVE_PATH" && e.ReasonCode != "ARCHIVE_NAME_COLLISION" && e.ReasonCode != "ARCHIVE_PATH_TYPE_CONFLICT") {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-		}
+		return objects[e.ObjectID].Kind == "container" && e.ReasonCode == r.Reasons[0] && (e.ReasonCode == "UNSAFE_ARCHIVE_PATH" || e.ReasonCode == "ARCHIVE_NAME_COLLISION" || e.ReasonCode == "ARCHIVE_PATH_TYPE_CONFLICT")
 	case "HOLD":
-		if report.ManifestComplete || r.FormatChecksComplete || len(r.ConfirmedRejections) != 0 || len(r.Reasons) != 1 {
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+		if len(r.ConfirmedRejections) != 0 {
+			return false
 		}
 		switch r.Reasons[0] {
 		case "UNSUPPORTED_FORMAT", "UNEXPECTED_ARTIFACT_TYPE", "EXPECTED_TYPE_REQUIRED":
 			// A metadata mismatch can follow successful content checks.
+			return true
 		case "ENCRYPTED_PDF", "PDF_STRUCTURE_UNVERIFIED", "PDF_ACTIVE_CONTENT", "PDF_ATTACHMENTS",
 			"INVALID_JSON", "LIMIT_EXCEEDED", "WORKSPACE_IO_ERROR", "SCAN_TIMEOUT", "ARCHIVE_CORRUPT", "ARCHIVE_ENTRY_TYPE_CONFLICT", "ARCHIVE_SPECIAL_ENTRY", "ARCHIVE_PROFILE_UNSUPPORTED", "ENCRYPTED_ARCHIVE", "DOCX_FIELD_REQUIRES_REVIEW", "XLSX_FORMULA_OR_CONNECTION", "ACTIVE_CONTENT_REQUIRES_REVIEW", "SCAN_ONLY_FORMAT":
-			if r.StructureChecksComplete {
-				return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-			}
-		default:
-			return report, "", failure("REPORT_VALIDATION_FAILED", 409)
+			return !r.StructureChecksComplete
 		}
-	default:
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
 	}
-	if validateAVFields(fields["av"]) != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	report.avValidation, err = validateAVReport(r, report.AV, expected)
-	if err != nil {
-		return report, "", failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	digest := sha256.Sum256(body)
-	return report, hex.EncodeToString(digest[:]), nil
+	return false
 }
 
 // readPrivate reads a bounded private file and checks that its identity is stable.
@@ -269,21 +200,6 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 		return nil, errors.New("invalid private file")
 	}
 	return body, nil
-}
-
-// requiredFields checks a JSON object for the expected report fields.
-func requiredFields(body []byte, names ...string) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || len(fields) != len(names) {
-		return nil, errors.New("invalid JSON fields")
-	}
-	for _, name := range names {
-		value, ok := fields[name]
-		if !ok || bytes.Equal(value, []byte("null")) {
-			return nil, errors.New("missing JSON field")
-		}
-	}
-	return fields, nil
 }
 
 // strictJSON decodes one JSON value without allowing duplicate keys or trailing data.

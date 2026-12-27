@@ -4,14 +4,14 @@ package buildtools
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -111,10 +111,10 @@ func managed(name string) bool {
 		}
 	}
 	switch name {
-	case "README.md", "BASIC_DESIGN.md", "AGENTS.md", "HANDOFF.md", "IMPLEMENTATION_STATUS.md", "DEVELOPMENT.md", "go.mod", "go.sum":
+	case "README.md", "go.mod", "go.sum":
 		return true
 	}
-	return len(parts) > 1 && (parts[0] == "experiments" || parts[0] == "cmd" || parts[0] == "internal" || parts[0] == "scripts")
+	return len(parts) > 1 && (parts[0] == "experiments" || parts[0] == "cmd" || parts[0] == "internal")
 }
 
 // WorkspacePath returns the validated workspace root without syncing sources.
@@ -212,8 +212,7 @@ func Workspace(ctx context.Context, options WorkspaceOptions, argv []string, cwd
 	if err == nil {
 		return result, 0, nil
 	}
-	var exited *exec.ExitError
-	if errors.As(err, &exited) {
+	if exited, ok := errors.AsType[*exec.ExitError](err); ok {
 		if status, ok := exited.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 			return result, 128 + int(status.Signal()), nil
 		}
@@ -331,11 +330,7 @@ func syncSources(ctx context.Context, options WorkspaceOptions) (WorkspaceResult
 	for name := range entries {
 		names[name] = true
 	}
-	ordered := make([]string, 0, len(names))
-	for name := range names {
-		ordered = append(ordered, name)
-	}
-	sort.Strings(ordered)
+	ordered := slices.Sorted(maps.Keys(names))
 	var changes, removals []string
 	for _, name := range ordered {
 		path, err := checked(options.Root, name)
@@ -389,9 +384,9 @@ func syncSources(ctx context.Context, options WorkspaceOptions) (WorkspaceResult
 			return WorkspaceResult{}, err
 		}
 	}
-	body, err := json.MarshalIndent(workspaceState{1, options.Repository, entries}, "", "  ")
+	body, err := jsonBytes(workspaceState{1, options.Repository, entries})
 	if err == nil {
-		err = atomicFile(statePath, append(body, '\n'), 0600)
+		err = atomicFile(statePath, body, 0600)
 	}
 	return WorkspaceResult{options.Root, len(entries), len(changes), len(removals)}, err
 }

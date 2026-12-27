@@ -3,6 +3,7 @@ package buildtools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,12 +11,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"filegate.local/filegate/internal/av"
-	"golang.org/x/sys/unix"
 )
 
 var updateArtifactNames = []string{"base.ext4", "definitions.ext4", "kernel", "initramfs.cpio.gz", "filegate-update-bridge"}
@@ -93,8 +93,12 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 	if err = verifyPins(parentPins); err != nil {
 		return nil, err
 	}
-	if err = verifyAdapterLibrary(adapterManifest, str(parent, "library_sha256")); err != nil {
+	manifest, err := object(adapterManifest)
+	if err != nil {
 		return nil, err
+	}
+	if library, err := adapterLibrary(manifest); err != nil || library != str(parent, "library_sha256") {
+		return nil, errors.New("UPDATE_LIBRARY_BINDING_INVALID")
 	}
 
 	var parentBuild map[string]any
@@ -139,42 +143,19 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		if !validSHA(parentBinarySHA) || !validSHA(parentSourceSHA) || !isTrue(original, "passed") || str(original, "kind") != "launchagent_death" || str(original, "binary_sha256") != parentBinarySHA || str(original, "native_source_sha256") != parentSourceSHA {
 			return nil, errors.New("native monitor proof mismatch")
 		}
-		binary, err := canonical(options.NativeBinary)
+		record, _, err := replacementMonitor(repository, options)
 		if err != nil {
 			return nil, err
 		}
-		var info unix.Stat_t
-		if unix.Lstat(binary, &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFREG || info.Uid != uint32(os.Getuid()) || info.Mode&07777 != 0500 {
-			return nil, errors.New("qualified native binary must be owner-only mode0500")
-		}
-		selectedProof, err := canonical(options.ReplacementNativeProof)
-		if err != nil {
-			return nil, err
-		}
-		replacement, err := object(selectedProof)
-		if err != nil {
-			return nil, err
-		}
-		binarySHA, err := SHA(binary)
-		if err != nil {
-			return nil, err
-		}
-		source := filepath.Join(repository, "experiments/host/integrated_watchdog.m")
-		sourceSHA, err := SHA(source)
-		if err != nil {
-			return nil, err
-		}
-		selectedProofSHA, err := SHA(selectedProof)
-		if err != nil {
-			return nil, err
-		}
+		binary, binarySHA, selectedProof, selectedProofSHA := str(record, "binary"), str(record, "binary_sha256"), str(record, "proof"), str(record, "proof_sha256")
 		workspaceBinary := filepath.Join(repository, "experiments/host/.build/integrated-watchdog")
-		if !isTrue(replacement, "passed") || str(replacement, "kind") != "launchagent_death" || str(replacement, "binary_sha256") != binarySHA || str(replacement, "native_source_sha256") != sourceSHA || mustSHA(workspaceBinary) != binarySHA {
+		if mustSHA(workspaceBinary) != binarySHA {
 			return nil, errors.New("replacement native monitor proof mismatch")
 		}
-		replacementNative = map[string]any{"parent_proof": proof, "parent_proof_sha256": proofSHA, "proof": selectedProof, "proof_sha256": selectedProofSHA, "binary": binary, "binary_sha256": binarySHA, "workspace_binary": workspaceBinary, "source": source, "source_sha256": sourceSHA}
+		record["parent_proof"], record["parent_proof_sha256"], record["workspace_binary"] = proof, proofSHA, workspaceBinary
+		replacementNative = record
 		replacementPins[binary], replacementPins[selectedProof] = binarySHA, selectedProofSHA
-		replacementPins[source], replacementPins[workspaceBinary] = sourceSHA, binarySHA
+		replacementPins[str(record, "source")], replacementPins[workspaceBinary] = str(record, "source_sha256"), binarySHA
 		proof, proofSHA = selectedProof, selectedProofSHA
 	}
 
@@ -199,19 +180,18 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	current := map[string]string{}
+	current, currentPins := map[string]string{}, map[string]string{}
 	for name, value := range productSources {
 		hash, _ := value.(string)
-		if _, err := checked(repository, name); err != nil || !validSHA(hash) {
+		path, err := checked(repository, name)
+		if err != nil || !validSHA(hash) {
 			return nil, errors.New("UPDATE_SCAN_RECEIPT_BINDING_INVALID")
 		}
-		current[filepath.ToSlash(name)] = hash
+		current[filepath.ToSlash(name)], currentPins[path] = hash, hash
 	}
-	if err = verifyPins(relativeToAbsolute(repository, current)); err != nil {
+	if err = verifyPins(currentPins); err != nil {
 		return nil, err
 	}
-	delete(current, retiredAdapterBindings)
-	delete(current, retiredDriverFailureModes)
 
 	guestClosure, helperClosure := map[string]bool{}, map[string]bool{}
 	for _, target := range []struct {
@@ -234,7 +214,7 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		}
 		name, _ := filepath.Rel(parentWorkspace, path)
 		name = filepath.ToSlash(name)
-		if name == retiredAdapterBindings || name == retiredDriverFailureModes {
+		if retiredSources[name] {
 			continue
 		}
 		seen[name] = true
@@ -252,23 +232,14 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		}
 	}
 	// Order changed source entries by path for the receipt.
-	sort.Slice(changed, func(i, j int) bool { return changed[i]["path"].(string) < changed[j]["path"].(string) })
+	slices.SortFunc(changed, func(a, b map[string]any) int { return cmp.Compare(a["path"].(string), b["path"].(string)) })
 	helperChanged := []string{}
-	var acceptedContract map[string]any
 	for _, row := range changed {
 		name := row["path"].(string)
 		if guestClosure[name] {
 			return nil, fmt.Errorf("UPDATE_GUEST_OR_IMAGE_INPUT_CHANGED: %s", name)
 		}
 		if replacementNative != nil && name == "experiments/host/integrated_watchdog.m" && !helperClosure[name] {
-			continue
-		}
-		if name == hostBudgetContract && !helperClosure[name] {
-			oldSHA, _ := row["parent_sha256"].(string)
-			newSHA, _ := row["sha256"].(string)
-			if acceptedContract, err = hostBudgetAccountingDelta(filepath.Join(parentWorkspace, filepath.FromSlash(name)), oldSHA, filepath.Join(repository, filepath.FromSlash(name)), newSHA); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		permitted := name == ".build/filegate-update" || name == "experiments/vm/evidence/build.json" || strings.HasPrefix(name, "experiments/vm/.build/") || strings.HasPrefix(name, "experiments/host/.build/") || strings.HasPrefix(name, "cmd/") || strings.HasPrefix(name, "internal/")
@@ -410,7 +381,7 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		hash := expected.(string)
 		if within(path, parentWorkspace) {
 			name, _ := filepath.Rel(parentWorkspace, path)
-			if name = filepath.ToSlash(name); name == retiredAdapterBindings || name == retiredDriverFailureModes {
+			if name = filepath.ToSlash(name); retiredSources[name] {
 				continue
 			}
 			path = filepath.Join(repository, name)
@@ -421,9 +392,7 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 	for name, hash := range current {
 		sources[filepath.Join(repository, filepath.FromSlash(name))] = hash
 	}
-	for path, hash := range helperInputs {
-		sources[path] = hash
-	}
+	maps.Copy(sources, helperInputs)
 	derivedPath := filepath.Join(out, "derived-from.json")
 	derived := map[string]any{
 		"schema": 1, "kind": "host_runner_and_helper_normal_update_registration", "created_utc": time.Now().UTC().Format(time.RFC3339),
@@ -436,9 +405,6 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 		"new_host_construction": map[string]any{"filegate-update": "built by build-host for the new workspace; bound by the scan receipt host_update_runner", "filegate-update-bridge": "rebuilt here from the current workspace; the parent helper binary was not copied"},
 		"runtime_executed":      false, "registered": false,
 	}
-	if acceptedContract != nil {
-		derived["accepted_contract_metadata"] = acceptedContract
-	}
 	if replacementNative != nil {
 		derived["replacement_native"] = replacementNative
 	}
@@ -449,18 +415,11 @@ func BuildUpdateHost(ctx context.Context, options BuildOptions) (map[string]any,
 	if err = saveNewJSON(build, map[string]any{"schema": 2, "request_schema": 2, "profile": "filegate-official-update-v1", "fixture_only": false, "library_sha256": str(parent, "library_sha256"), "adapter_manifest_sha256": parentPins[adapterManifest], "image_profile": parent["image_profile"], "image_tools": tools, "sources_sha256": sources, "artifacts_sha256": artifacts, "implementation": "go", "python_dependency": false, "python_runtime": parentBuild["python_runtime"], "initramfs_inspection": parentBuild["initramfs_inspection"]}); err != nil {
 		return nil, err
 	}
-	pins := map[string]string{}
-	for path, hash := range sources {
-		pins[path] = hash
-	}
-	for path, hash := range artifacts {
-		pins[path] = hash
-	}
+	pins := maps.Clone(sources)
+	maps.Copy(pins, artifacts)
 	nativeBinary := filepath.Join(repository, "experiments/host/.build/integrated-watchdog")
 	pins[build], pins[derivedPath], pins[proof], pins[adapterManifest], pins[nativeBinary] = mustSHA(build), mustSHA(derivedPath), proofSHA, parentPins[adapterManifest], mustSHA(nativeBinary)
-	for path, hash := range replacementPins {
-		pins[path] = hash
-	}
+	maps.Copy(pins, replacementPins)
 	for path, hash := range parentPins {
 		if !within(path, parentWorkspace) && !within(path, parentDirectory) && path != parentBuildPath {
 			pins[path] = hash
@@ -515,34 +474,25 @@ func debugfsAbsent(ctx context.Context, debugfs, image, path string) error {
 	return errors.New("UPDATE_IMAGE_ABSENCE_UNVERIFIED")
 }
 
-// verifyAdapterLibrary verifies that the adapter manifest pins the selected library.
-func verifyAdapterLibrary(manifest, library string) error {
-	body, err := os.ReadFile(manifest)
+// adapterLibrary returns the digest of the one update library in an adapter manifest.
+func adapterLibrary(manifest map[string]any) (string, error) {
+	entries, err := adapterEntries(manifest)
 	if err != nil {
-		return err
+		return "", err
 	}
-	var adapter struct {
-		Entries []struct {
-			Path   string `json:"path"`
-			SHA256 string `json:"sha256"`
-		} `json:"entries"`
-	}
-	if json.Unmarshal(body, &adapter) != nil {
-		return errors.New("UPDATE_ADOPTED_ADAPTER_INVALID")
-	}
-	matches := 0
-	for _, entry := range adapter.Entries {
-		if strings.HasPrefix(entry.Path, "lib/libfreshclam.so") && entry.SHA256 != "" {
-			if entry.SHA256 != library {
-				return errors.New("UPDATE_LIBRARY_BINDING_INVALID")
+	library := ""
+	for _, row := range entries {
+		if strings.HasPrefix(row.Path, "lib/libfreshclam.so") && row.SHA256 != "" {
+			if library != "" {
+				return "", errors.New("UPDATE_LIBRARY_BINDING_INVALID")
 			}
-			matches++
+			library = row.SHA256
 		}
 	}
-	if matches != 1 {
-		return errors.New("UPDATE_LIBRARY_BINDING_INVALID")
+	if library == "" {
+		return "", errors.New("UPDATE_LIBRARY_BINDING_INVALID")
 	}
-	return nil
+	return library, nil
 }
 
 // exactKeys requires all and only the listed JSON object keys.
@@ -576,13 +526,4 @@ func sameJSON(a, b any) bool {
 	x, e := normalize(a)
 	y, f := normalize(b)
 	return e == nil && f == nil && bytes.Equal(x, y)
-}
-
-// relativeToAbsolute turns receipt-relative source keys into absolute paths for verification.
-func relativeToAbsolute(base string, rows map[string]string) map[string]string {
-	result := map[string]string{}
-	for name, hash := range rows {
-		result[filepath.Join(base, filepath.FromSlash(name))] = hash
-	}
-	return result
 }

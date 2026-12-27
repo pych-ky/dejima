@@ -9,6 +9,8 @@ package hostvm
 #include <sys/resource.h>
 #include <errno.h>
 #include <stdint.h>
+
+// Read process lifetime and memory usage in one sample.
 static int filegate_usage(int pid, uint64_t *values) {
  struct rusage_info_v4 r;
  errno=0;
@@ -17,6 +19,8 @@ static int filegate_usage(int pid, uint64_t *values) {
  values[2]=r.ri_resident_size; values[3]=r.ri_phys_footprint;
  return 0;
 }
+
+// Look up the process group and owner for the requested PID.
 static int filegate_group(int pid, uint32_t *group, uint32_t *uid) {
  struct proc_bsdshortinfo info;
  errno=0;
@@ -24,6 +28,8 @@ static int filegate_group(int pid, uint32_t *group, uint32_t *uid) {
  if(info.pbsi_pid!=(uint32_t)pid) return EIO;
  *group=info.pbsi_pgid; *uid=info.pbsi_uid; return 0;
 }
+
+// Check for processes remaining in the group.
 static int filegate_group_count(int group,int *count) {
  int pids[64];errno=0;int n=proc_listpgrppids(group,pids,sizeof(pids));
  if(n<0 || errno) return errno ? errno : EIO;

@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -55,9 +56,7 @@ func transport() *http.Transport {
 // StartNetworkFixture starts the local network fixture and return its shutdown function.
 func StartNetworkFixture(h *Harness) (Object, func()) {
 	binary := filepath.Join(h.Out, "tls-fixture")
-	result := Execute(h.Root, []string{"go", "build", "-trimpath", "-buildvcs=false", "-o", binary, "./experiments/product/url_fixture"}, nil, 3*time.Minute)
-	Write(filepath.Join(h.Out, "tls-fixture-build.log"), append(result.Stdout, result.Stderr...))
-	h.Check("tls_fixture_build", result.ExitCode == 0)
+	h.goBuild(h.Root, binary, "./experiments/product/url_fixture", "tls-fixture-build.log", "tls_fixture_build", 3*time.Minute)
 	h.Record["fixture_binary_sha256"] = FileDigest(binary)
 	cmd := exec.Command(binary)
 	stdout, err := cmd.StdoutPipe()
@@ -74,43 +73,22 @@ func StartNetworkFixture(h *Harness) (Object, func()) {
 		}
 	}()
 	reader := bufio.NewReader(stdout)
-	type lineResult struct {
-		body []byte
-		err  error
-	}
-	first := make(chan lineResult, 1)
-	// Read the fixture startup line asynchronously.
-	go func() { line, err := reader.ReadBytes('\n'); first <- lineResult{line, err} }()
-	var info Object
-	select {
-	case line := <-first:
-		Must(line.err)
-		info = Decode(line.body)
-	case <-time.After(10 * time.Second):
-		panic(Failure{"tls_fixture_start_timeout"})
-	}
+	limit := killAfter(cmd, 10*time.Second)
+	line, err := reader.ReadBytes('\n')
+	limit.Stop()
+	h.Check("tls_fixture_started", err == nil)
+	info := Decode(line)
 	ready = true
 	// Stop the local network fixture and record its output.
 	return info, func() {
 		signalErr := cmd.Process.Signal(syscall.SIGTERM)
-		finished := make(chan lineResult, 1)
-		// Collect the fixture output and exit status.
-		go func() {
-			line, readErr := io.ReadAll(reader)
-			finished <- lineResult{line, errors.Join(signalErr, readErr, cmd.Wait())}
-		}()
-		select {
-		case line := <-finished:
-			h.Record["tls_fixture_stopped"] = line.err == nil && stderr.Len() == 0
-			h.Check("tls_fixture_stopped", line.err == nil && stderr.Len() == 0)
-			h.Record["tls_fixture_counts"] = Decode(bytes.TrimSpace(line.body))["counts"]
-		case <-time.After(10 * time.Second):
-			_ = cmd.Process.Kill()
-			_ = stdout.Close()
-			<-finished
-			h.Record["tls_fixture_stopped"] = false
-			panic(Failure{"tls_fixture_stop_timeout"})
-		}
+		limit := killAfter(cmd, 10*time.Second)
+		output, readErr := io.ReadAll(reader)
+		stopped := errors.Join(signalErr, readErr, cmd.Wait()) == nil && stderr.Len() == 0
+		limit.Stop()
+		h.Record["tls_fixture_stopped"] = stopped
+		h.Check("tls_fixture_stopped", stopped)
+		h.Record["tls_fixture_counts"] = Decode(bytes.TrimSpace(output))["counts"]
 	}
 }
 
@@ -134,130 +112,62 @@ func (s *operational) observe(name string, status int, value any) {
 	WriteJSON(filepath.Join(s.h.Out, "observations.json"), s.observations)
 }
 
+// markersIn lists the private markers that appear in captured output.
+func markersIn(output []byte) []string {
+	matches := []string{}
+	for label, marker := range privateMarkers {
+		if bytes.Contains(output, []byte(marker)) {
+			matches = append(matches, label)
+		}
+	}
+	return matches
+}
+
 // argvObserve inspects the arguments of a child process owned by the suite.
 func (s *operational) argvObserve(cmd *exec.Cmd, name string) {
 	r := Execute(s.h.Root, []string{"/bin/ps", "-p", fmt.Sprint(cmd.Process.Pid), "-o", "command="}, nil, 5*time.Second)
 	s.h.Check(name+"_argv_available", r.ExitCode == 0 && len(bytes.TrimSpace(r.Stdout)) > 0)
-	matches := []string{}
-	for label, marker := range privateMarkers {
-		if bytes.Contains(r.Stdout, []byte(marker)) {
-			matches = append(matches, label)
-		}
-	}
+	matches := markersIn(r.Stdout)
 	s.argv = append(s.argv, Object{"name": name, "pid": cmd.Process.Pid, "bytes": len(r.Stdout), "sha256": Digest(r.Stdout), "marker_matches": matches})
 	WriteJSON(filepath.Join(s.h.Out, "argv-observations.json"), s.argv)
 	s.h.Check(name+"_argv_has_no_synthetic_secrets", len(matches) == 0)
 }
 
-// mcpObserved runs the test MCP process and record its requests and output.
-func (s *operational) mcpObserved(messages []Object) (int, map[int64]Object) {
-	cmd := exec.Command(s.h.Binary, "--data-dir", s.h.Data, "mcp")
-	stdin, err := cmd.StdinPipe()
-	Must(err)
+// child runs the CLI and inspects its arguments while a paused broker keeps it waiting.
+func (s *operational) child(name string, input []byte, files []*os.File, arguments ...string) (int, []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.h.Binary, append([]string{"--data-dir", s.h.Data}, arguments...)...)
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.ExtraFiles = files
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	broker := s.h.Process.Process
+	Must(broker.Signal(syscall.SIGSTOP))
+	// Resume the test broker if the check stops early.
+	defer func() { _ = broker.Signal(syscall.SIGCONT) }()
 	Must(cmd.Start())
-	waited := false
-	// Reap the owned MCP process if the check fails early.
-	defer func() {
-		if !waited {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}()
-	s.argvObserve(cmd, "mcp")
-	for _, message := range messages {
-		_, err = stdin.Write(append(Encoded(message), '\n'))
-		Must(err)
-	}
-	Must(stdin.Close())
-	done := make(chan error, 1)
-	// Collect the MCP child exit status.
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-		waited = true
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-		waited = true
-		panic(Failure{"mcp_timeout"})
-	}
+	s.argvObserve(cmd, name)
+	Must(broker.Signal(syscall.SIGCONT))
+	_ = cmd.Wait()
 	s.h.Responses = append(s.h.Responses, stdout.Bytes(), stderr.Bytes())
-	replies := map[int64]Object{}
-	for line := range bytes.SplitSeq(bytes.TrimSpace(stdout.Bytes()), []byte{'\n'}) {
-		if len(line) > 0 {
-			reply := Decode(line)
-			replies[Int(reply, "id")] = reply
-		}
-	}
-	return cmd.ProcessState.ExitCode(), replies
+	return cmd.ProcessState.ExitCode(), stdout.Bytes()
 }
 
 // metadata submits a fixture while observing its metadata transport when requested.
 func (s *operational) metadata(kind string, metadata Object, body []byte, observe bool) (int, Object) {
-	if !observe {
-		source := Str(metadata, "source")
-		copy := Object{}
-		for k, v := range metadata {
-			if k != "source" {
-				copy[k] = v
-			}
-		}
-		code, value := s.h.Submit(kind, source, copy, body)
-		s.observe(fmt.Sprint("cli_", kind, "_", len(s.observations)), code, value)
-		return code, value
+	var code int
+	var value Object
+	if observe {
+		file := s.h.metadataFile(metadata)
+		defer file.Close()
+		var output []byte
+		code, output = s.child("cli_"+kind, body, []*os.File{file}, "submit", kind, "--metadata-fd", "3")
+		value = Decode(output)
+	} else {
+		code, value = s.h.Submit(kind, Str(metadata, "source"), metadata, body)
 	}
-	file, err := os.CreateTemp(s.h.Out, "metadata-*.json")
-	Must(err)
-	defer os.Remove(file.Name())
-	defer file.Close()
-	_, err = file.Write(Encoded(metadata))
-	Must(err)
-	_, err = file.Seek(0, 0)
-	Must(err)
-	Must(s.h.Process.Process.Signal(syscall.SIGSTOP))
-	resumed := false
-	// Resume the test broker if the check stops early.
-	defer func() {
-		if !resumed {
-			_ = s.h.Process.Process.Signal(syscall.SIGCONT)
-		}
-	}()
-	cmd := exec.Command(s.h.Binary, "--data-dir", s.h.Data, "submit", kind, "--metadata-fd", "3")
-	cmd.ExtraFiles = []*os.File{file}
-	cmd.Stdin = bytes.NewReader(body)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	Must(cmd.Start())
-	waited := false
-	// Reap the owned CLI process if the check fails early.
-	defer func() {
-		if !waited {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}()
-	s.argvObserve(cmd, "cli_"+kind)
-	Must(s.h.Process.Process.Signal(syscall.SIGCONT))
-	resumed = true
-	done := make(chan error, 1)
-	// Collect the CLI child exit status.
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-		waited = true
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-		waited = true
-		panic(Failure{"metadata_cli_timeout"})
-	}
-	s.h.Responses = append(s.h.Responses, stdout.Bytes(), stderr.Bytes())
-	code := cmd.ProcessState.ExitCode()
-	value := Decode(stdout.Bytes())
 	s.observe(fmt.Sprint("cli_", kind, "_", len(s.observations)), code, value)
 	return code, value
 }
@@ -282,13 +192,7 @@ func (s *operational) apiErrors() {
 
 // noMarkers verifies that private markers are absent from recorded output.
 func (s *operational) noMarkers(name string) {
-	matches := []string{}
-	combined := bytesJoin(s.h.Logs, s.h.Responses)
-	for label, marker := range privateMarkers {
-		if bytes.Contains(combined, []byte(marker)) {
-			matches = append(matches, label)
-		}
-	}
+	matches := markersIn(bytesJoin(s.h.Logs, s.h.Responses))
 	s.h.Check(name, len(matches) == 0, Object{"matched_labels": matches})
 	Write(filepath.Join(s.h.Out, "service-output.bin"), bytesJoin(s.h.Logs))
 }
@@ -320,17 +224,8 @@ func runOperational(h *Harness) {
 		h.Check("product_gates_enabled", gatesMatch(health, true))
 		s.apiErrors()
 		status, jobs := h.Request("GET", "/v1/jobs", nil, nil, nil)
-		counts := Object{}
-		empty := true
-		for _, table := range []string{"jobs", "objects", "reservations"} {
-			count := h.Query("SELECT count(*) FROM " + table)[0][0]
-			counts[table] = count
-			empty = empty && count == int64(0)
-		}
-		partial, err := os.ReadDir(filepath.Join(h.Data, "partial"))
-		Must(err)
-		objects, err := os.ReadDir(filepath.Join(h.Data, "objects"))
-		Must(err)
+		counts, empty := h.Counts("jobs", "objects", "reservations")
+		partial, objects := entryNames(filepath.Join(h.Data, "partial")), entryNames(filepath.Join(h.Data, "objects"))
 		counts["partial_files"] = len(partial)
 		counts["original_files"] = len(objects)
 		s.observe("rejected_requests_leave_no_input", status, counts)
@@ -385,7 +280,8 @@ func (s *operational) privacy() {
 	}
 	h.Check("legacy_url_stdin_retains_same_job", replayID == Str(receipt, "job_id"))
 	messages := append(MCPInit(), MCPCall(2, "submit_file", Object{"path": fixture, "idempotency_key": "privacy-mcp"}), MCPCall(3, "submit_url", Object{"url": "https://user:" + privateMarkers["password"] + "@example.com/a?" + privateMarkers["query"], "expected_type": "txt", "idempotency_key": "privacy-mcp-invalid"}), MCPCall(4, "get_job", Object{"job_id": id, "unexpected": privateMarkers["token"]}))
-	code, replies := s.mcpObserved(messages)
+	code, output := s.child("mcp", mcpLines(messages), nil, "mcp")
+	replies := mcpReplies(output)
 	s.observe("mcp", code, replies)
 	h.Check("mcp_success_and_normalized_errors", code == 0 && Get(replies[2], "result", "isError") == false && Bool(replies[3], "result", "isError") && Bool(replies[4], "result", "isError"))
 	s.apiErrors()
@@ -429,16 +325,8 @@ func base64Raw(value any) string { return base64.RawURLEncoding.EncodeToString(E
 func runInstall(s *operational) {
 	h := s.h
 	second, installer := filepath.Join(h.Out, "filegate-update"), filepath.Join(h.Out, "filegate-install")
-	for _, build := range []struct{ target, pkg, ld string }{{installer, "./cmd/filegate-install", ""}, {second, "./cmd/filegate", "-ldflags=-buildid=filegate-local-update-fixture"}} {
-		args := []string{"go", "build", "-trimpath", "-buildvcs=false"}
-		if build.ld != "" {
-			args = append(args, build.ld)
-		}
-		args = append(args, "-o", build.target, build.pkg)
-		result := Execute(h.Root, args, nil, 3*time.Minute)
-		Write(build.target+".build.log", append(result.Stdout, result.Stderr...))
-		h.Check("install_fixture_build_"+filepath.Base(build.target), result.ExitCode == 0)
-	}
+	h.goBuild(h.Root, installer, "./cmd/filegate-install", "filegate-install.build.log", "install_fixture_build_filegate-install", 3*time.Minute)
+	h.goBuild(h.Root, second, "./cmd/filegate", "filegate-update.build.log", "install_fixture_build_filegate-update", 3*time.Minute, "-ldflags=-buildid=filegate-local-update-fixture")
 	first := h.Binary
 	hashes := []string{FileDigest(first), FileDigest(second)}
 	h.Check("update_uses_a_distinct_binary", hashes[0] != hashes[1])
@@ -449,6 +337,11 @@ func runInstall(s *operational) {
 		value := Decode(r.Stdout)
 		s.observe(fmt.Sprint("install_", len(s.observations)), r.ExitCode, value)
 		h.Check(fmt.Sprint("install_result_", len(s.observations)), (r.ExitCode == 0) == success && Get(value, "installed") == success && len(r.Stderr) == 0)
+	}
+	// Check which installed version is current.
+	current := func(hash string) bool {
+		link, err := os.Readlink(filepath.Join(prefix, "current"))
+		return err == nil && link == "versions/"+hash
 	}
 	invoke(first, hashes[0], true)
 	installed := filepath.Join(prefix, "current/filegate")
@@ -464,9 +357,7 @@ func runInstall(s *operational) {
 	h.Check("installed_service_commits_input", code == 0)
 	invoke(first, hashes[0], true)
 	invoke(second, hashes[1], true)
-	link, err := os.Readlink(filepath.Join(prefix, "current"))
-	Must(err)
-	h.Check("atomic_update_retains_previous_binary", link == "versions/"+hashes[1] && FileDigest(filepath.Join(prefix, "versions", hashes[0], "filegate")) == hashes[0] && h.ServiceAlive())
+	h.Check("atomic_update_retains_previous_binary", current(hashes[1]) && FileDigest(filepath.Join(prefix, "versions", hashes[0], "filegate")) == hashes[0] && h.ServiceAlive())
 	code, value := h.CLI("health")
 	h.Check("updated_cli_connects_existing_service", code == 0 && gatesMatch(value, true))
 	h.Stop(false)
@@ -474,18 +365,12 @@ func runInstall(s *operational) {
 	code, replay := s.metadata("file", Object{"source": input, "idempotency_key": "install-state"}, nil, false)
 	h.Check("updated_service_preserves_original_receipt", code == 0 && Bool(replay, "replayed") && Str(replay, "job_id") == Str(receipt, "job_id") && Equal(replay["input_receipt"], receipt["input_receipt"]))
 	invoke(first, strings.Repeat("0", 64), false)
-	link, err = os.Readlink(filepath.Join(prefix, "current"))
-	Must(err)
-	h.Check("hash_failure_does_not_change_current", link == "versions/"+hashes[1])
+	h.Check("hash_failure_does_not_change_current", current(hashes[1]))
 	binaryLink := filepath.Join(h.Temporary, "binary-link")
 	Must(os.Symlink(first, binaryLink))
 	invoke(binaryLink, hashes[0], false)
-	link, err = os.Readlink(filepath.Join(prefix, "current"))
-	Must(err)
-	h.Check("symlink_rejection_does_not_change_current", link == "versions/"+hashes[1])
+	h.Check("symlink_rejection_does_not_change_current", current(hashes[1]))
 	invoke(first, hashes[0], true)
-	link, err = os.Readlink(filepath.Join(prefix, "current"))
-	Must(err)
-	h.Check("explicit_local_rollback", link == "versions/"+hashes[0])
+	h.Check("explicit_local_rollback", current(hashes[0]))
 	h.Stop(false)
 }

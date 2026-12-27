@@ -3,7 +3,6 @@ package broker
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 )
 
@@ -13,8 +12,7 @@ import (
 func (b *Broker) projectReleaseEligibility(ctx context.Context, job *Job, v *releaseView) error {
 	b.projectScanProgress(job)
 	job.Release = ReleaseEligibility{}
-	// Apply the database budget even to display-time control writes.
-	_, err := b.releaseAuthorization(ctx, *job, func(tx *sql.Tx) error { return b.databaseBudget(tx) }, v)
+	_, err := b.releaseAuthorization(ctx, *job, b.databaseBudget, v)
 	if err == nil {
 		job.Release.Eligible = true
 		return nil

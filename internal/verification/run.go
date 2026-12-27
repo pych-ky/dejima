@@ -2,6 +2,7 @@
 package verification
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -65,25 +66,17 @@ func parse(args []string) (Options, error) {
 		options.Suite, args = args[0], args[1:]
 	}
 	flags.StringVar(&options.Suite, "suite", options.Suite, "")
-	flags.StringVar(&options.Root, "root", "", "")
-	flags.StringVar(&options.Out, "out", "", "")
-	flags.StringVar(&options.Binary, "binary", "", "")
-	flags.StringVar(&options.Driver, "driver", "", "")
-	flags.StringVar(&options.Proof, "proof", "", "")
-	flags.StringVar(&options.Runner, "runner", "", "")
-	flags.StringVar(&options.Workspace, "workspace", "", "")
-	flags.StringVar(&options.DefinitionManifest, "definition-manifest", "", "")
-	flags.StringVar(&options.BinaryProof, "binary-proof", "", "")
-	flags.StringVar(&options.Inputs, "inputs", "", "")
-	flags.StringVar(&options.Mode, "mode", "", "")
+	for name, target := range map[string]*string{"root": &options.Root, "out": &options.Out, "binary": &options.Binary, "driver": &options.Driver, "proof": &options.Proof, "runner": &options.Runner, "workspace": &options.Workspace, "definition-manifest": &options.DefinitionManifest, "binary-proof": &options.BinaryProof, "inputs": &options.Inputs, "mode": &options.Mode} {
+		flags.StringVar(target, name, "", "")
+	}
 	flags.BoolVar(&options.PrepareOnly, "prepare-only", false, "")
 	flags.BoolVar(&options.IntakeOnly, "intake-only", false, "")
 	var cases string
 	flags.StringVar(&cases, "cases", "", "")
 	flags.StringVar(&cases, "case", "", "")
-	pathFlags := map[string]*string{}
 	for _, name := range []string{"vm-runner", "vm-workspace", "vm-proof", "fixture-proof", "supplement-from", "observation", "baseline", "candidate", "source", "prefix", "registration-candidate", "scan-workspace", "scan-proof", "state-directory", "library-sha256"} {
-		pathFlags[name] = flags.String(name, "", "")
+		// Keep the suite-specific option under its flag name.
+		flags.Func(name, "", func(value string) error { options.Paths[name] = value; return nil })
 	}
 	normalized := []string{}
 	for index := 0; index < len(args); index++ {
@@ -101,30 +94,16 @@ func parse(args []string) (Options, error) {
 	if flags.Parse(normalized) != nil || flags.NArg() != 0 {
 		return options, errors.New("VERIFICATION_ARGUMENTS_INVALID")
 	}
-	for name, value := range pathFlags {
-		options.Paths[name] = *value
-	}
-	if cases != "" {
-		// Split case names on commas and spaces.
-		options.Cases = strings.FieldsFunc(cases, func(r rune) bool { return r == ',' || r == ' ' })
-	}
+	// Split case names on commas and spaces.
+	options.Cases = strings.FieldsFunc(cases, func(r rune) bool { return r == ',' || r == ' ' })
 	if options.Suite == "basic" && options.Mode == "intake-capacity" {
 		options.Suite = "intake-capacity"
 	}
-	if options.Root == "" {
-		var err error
-		options.Root, err = os.Getwd()
-		if err != nil {
-			return options, err
-		}
-	}
-	var err error
-	options.Root, err = filepath.EvalSymlinks(options.Root)
+	root, err := filepath.Abs(options.Root)
 	if err != nil {
 		return options, err
 	}
-	options.Root, err = filepath.Abs(options.Root)
-	if err != nil {
+	if options.Root, err = filepath.EvalSymlinks(root); err != nil {
 		return options, err
 	}
 	if options.Suite == "" || suites[options.Suite] == nil || options.Out == "" {
@@ -137,13 +116,10 @@ func parse(args []string) (Options, error) {
 	if Exists(options.Out) || external(options.Root, options.Out) {
 		return options, errors.New("VERIFICATION_REQUIRES_NEW_EXTERNAL_OUTPUT")
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(options.Out))
-	if err != nil {
-		if err = os.MkdirAll(filepath.Dir(options.Out), 0700); err != nil {
-			return options, err
-		}
-		parent, err = filepath.EvalSymlinks(filepath.Dir(options.Out))
+	if err = os.MkdirAll(filepath.Dir(options.Out), 0700); err != nil {
+		return options, err
 	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(options.Out))
 	if err != nil {
 		return options, err
 	}
@@ -209,11 +185,7 @@ func Run(args []string) (code int) {
 		h.Record["checks"] = h.Checks
 		h.Record["cli_commands"] = h.Commands
 		h.Record["all_service_processes_stopped"] = h.Process == nil
-		outputBytes := 0
-		for _, body := range h.Logs {
-			outputBytes += len(body)
-		}
-		h.Record["raw_service_output_bytes"] = outputBytes
+		h.Record["raw_service_output_bytes"] = len(bytes.Join(h.Logs, nil))
 		passed := h.Record["failure"] == nil && h.Record["cleanup_failure"] == nil && h.Record["source_unchanged"] == true && h.Process == nil && len(h.Checks) > 0
 		for _, check := range h.Checks {
 			passed = passed && check["passed"] == true
@@ -231,9 +203,7 @@ func Run(args []string) (code int) {
 		WriteJSON(filepath.Join(options.Out, "results.json"), h.Record)
 		summary := Object{"passed": passed, "checks": len(h.Checks), "artifact": filepath.Join(options.Out, "results.json"), "failure": h.Record["failure"]}
 		fmt.Println(string(Encoded(summary)))
-		if passed {
-			code = 0
-		} else {
+		if !passed {
 			code = 1
 		}
 	}()
@@ -250,8 +220,21 @@ func Run(args []string) (code int) {
 		"release", "release-boundary", "release-prepublish", "release-replay", "release-unknown", "release-unknown-abort",
 		"update-control", "update-fixture", "update-network-state",
 	}
-	if h.Binary == "" && !overlaySuite && !slices.Contains(skipDefaultBuild, options.Suite) {
+	defaultBinary := h.Binary == "" && !slices.Contains(skipDefaultBuild, options.Suite)
+	if defaultBinary {
 		h.Binary = filepath.Join(options.Out, "filegate")
+	}
+	closedGates := slices.Contains([]string{
+		"documents", "recovery", "retention", "update-network",
+		// VerifyBinaryProof requires the same binary for the proof and the suites that consume it.
+		"startup", "native-crash", "load", "capacity-boundaries", "ingress-protocol",
+	}, options.Suite)
+	if options.Suite == "update-normal" && len(options.Cases) == 1 {
+		closedGates = options.Cases[0] == "registration" || options.Cases[0] == "image-registration"
+	}
+	if defaultBinary && closedGates {
+		buildWithGatesClosed(h, options.Suite, h.Binary, map[string]string{})
+	} else if defaultBinary && !overlaySuite {
 		command := []string{"go", "build", "-trimpath", "-buildvcs=false", "-o", h.Binary, "./cmd/filegate"}
 		built := Execute(options.Root, command, nil, 3*time.Minute)
 		h.Record["build"] = Object{"argv": command, "exit_code": built.ExitCode}

@@ -100,10 +100,7 @@ func (b *Broker) originalDeletionJob(ctx context.Context, jobID string) (Job, er
 		return j, failure("RECOVERY_REQUIRED", 503)
 	}
 	var references int
-	queries := []struct {
-		text string
-		args []any
-	}{
+	queries := []statement{
 		{"SELECT count(*) FROM reservations WHERE job_id=? OR object_id=?", []any{jobID, j.InputReceipt.ObjectID}},
 		{"SELECT count(*) FROM resource_pins WHERE object_id=?", []any{j.InputReceipt.ObjectID}},
 		{"SELECT count(*) FROM scan_queue WHERE job_id=?", []any{jobID}},
@@ -113,37 +110,23 @@ func (b *Broker) originalDeletionJob(ctx context.Context, jobID string) (Job, er
 		{"SELECT count(*) FROM release_reservations s JOIN releases r ON r.id=s.release_id WHERE r.job_id=?", []any{jobID}},
 	}
 	for _, query := range queries {
-		if b.db.QueryRowContext(ctx, query.text, query.args...).Scan(&references) != nil {
+		if b.db.QueryRowContext(ctx, query.query, query.args...).Scan(&references) != nil {
 			return j, storageError()
 		}
 		if references != 0 {
 			return j, failure("RESOURCE_BUSY", 409)
 		}
 	}
-	rows, err := b.db.QueryContext(ctx, "SELECT id,job_id FROM releases WHERE job_id=? OR json_extract(data,'$.object_id')=?", jobID, j.InputReceipt.ObjectID)
+	releases, err := b.queryIDs(ctx, "SELECT id FROM releases WHERE job_id=? OR json_extract(data,'$.object_id')=?", jobID, j.InputReceipt.ObjectID)
 	if err != nil {
-		return j, storageError()
-	}
-	var releases []string
-	for rows.Next() {
-		var id, owner string
-		if rows.Scan(&id, &owner) != nil || owner != jobID {
-			rows.Close()
-			return j, failure("RECOVERY_REQUIRED", 503)
-		}
-		releases = append(releases, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return j, storageError()
+		return j, err
 	}
 	for _, id := range releases {
 		r, e := readRelease(ctx, b.db, id)
 		if e != nil || r.Receipt.JobID != jobID || r.ObjectID != j.InputReceipt.ObjectID || r.SHA256 != digest || r.ByteSize != size {
 			return j, failure("RECOVERY_REQUIRED", 503)
 		}
-		if !r.terminal() || !r.Receipt.ResourcesFinalized {
+		if !r.terminal() {
 			return j, failure("RESOURCE_BUSY", 409)
 		}
 		publications, e := b.publicationAttempts(ctx, r)
@@ -180,12 +163,9 @@ func (b *Broker) originalDirectory() (*os.File, unix.Stat_t, error) {
 }
 
 // captureOriginal checks the current original against its expected deletion identity.
-func captureOriginal(dir *os.File, receipt InputReceipt, missing bool) (originalIdentity, error) {
+func captureOriginal(dir *os.File, receipt InputReceipt) (originalIdentity, error) {
 	var before, after, named unix.Stat_t
 	fd, err := unix.Openat(int(dir.Fd()), receipt.ObjectID, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) && missing {
-		return originalIdentity{}, nil
-	}
 	if err != nil {
 		return originalIdentity{}, failure("RECOVERY_REQUIRED", 503)
 	}
@@ -195,8 +175,7 @@ func captureOriginal(dir *os.File, receipt InputReceipt, missing bool) (original
 		return originalIdentity{}, failure("RECOVERY_REQUIRED", 503)
 	}
 	h := sha256.New()
-	n, err := io.CopyN(h, f, receipt.ByteSize)
-	if err != nil || n != receipt.ByteSize || hex.EncodeToString(h.Sum(nil)) != receipt.SHA256 || unix.Fstat(fd, &after) != nil ||
+	if _, err = io.CopyN(h, f, receipt.ByteSize); err != nil || hex.EncodeToString(h.Sum(nil)) != receipt.SHA256 || unix.Fstat(fd, &after) != nil ||
 		unix.Fstatat(int(dir.Fd()), receipt.ObjectID, &named, unix.AT_SYMLINK_NOFOLLOW) != nil || originalStat(before) != originalStat(after) || originalStat(before) != originalStat(named) {
 		return originalIdentity{}, failure("RECOVERY_REQUIRED", 503)
 	}
@@ -228,7 +207,7 @@ func (b *Broker) beginOriginalDeletion(ctx context.Context, j Job, expiredPrune 
 		}
 		return nil
 	}
-	identity, err := captureOriginal(dir, *j.InputReceipt, false)
+	identity, err := captureOriginal(dir, *j.InputReceipt)
 	if err != nil {
 		return err
 	}
@@ -251,11 +230,10 @@ func (b *Broker) beginOriginalDeletion(ctx context.Context, j Job, expiredPrune 
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO object_deletions(object_id,job_id) VALUES(?,?)", record.ObjectID, record.JobID); err != nil {
-		return storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO object_deletion_bindings(object_id,data) VALUES(?,?)", record.ObjectID, encode(record)); err != nil {
-		return storageError()
+	if err = execAll(ctx, tx,
+		statement{"INSERT INTO object_deletions(object_id,job_id) VALUES(?,?)", []any{record.ObjectID, record.JobID}},
+		statement{"INSERT INTO object_deletion_bindings(object_id,data) VALUES(?,?)", []any{record.ObjectID, encode(record)}}); err != nil {
+		return err
 	}
 	if tx.Commit() != nil {
 		b.recoveryBlocked = true
@@ -285,21 +263,7 @@ func (b *Broker) finishOriginalDeletion(ctx context.Context, jobID, objectID str
 	defer dir.Close()
 	var raw []byte
 	var record originalDeletion
-	err = b.db.QueryRowContext(ctx, "SELECT data FROM object_deletion_bindings WHERE object_id=?", objectID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		// Old durable intents may have unlinked already; absence never authorizes a later inode.
-		identity, e := captureOriginal(dir, *j.InputReceipt, true)
-		if e != nil {
-			return Job{}, e
-		}
-		record = originalDeletion{1, jobID, objectID, j.InputReceipt.SHA256, j.InputReceipt.ByteSize, uint64(parent.Dev), parent.Ino, identity}
-		if _, err = b.db.ExecContext(ctx, "INSERT INTO object_deletion_bindings(object_id,data) VALUES(?,?)", objectID, encode(record)); err != nil {
-			return Job{}, storageError()
-		}
-	} else if err != nil || strictJSON(raw, &record) != nil {
-		return Job{}, failure("RECOVERY_REQUIRED", 503)
-	}
-	if record.Schema != 1 || record.JobID != jobID || record.ObjectID != objectID || record.SHA256 != j.InputReceipt.SHA256 || record.Bytes != j.InputReceipt.ByteSize || record.ParentDev != uint64(parent.Dev) || record.ParentIno != parent.Ino {
+	if b.db.QueryRowContext(ctx, "SELECT data FROM object_deletion_bindings WHERE object_id=?", objectID).Scan(&raw) != nil || strictJSON(raw, &record) != nil || record.Schema != 1 || record.JobID != jobID || record.ObjectID != objectID || record.SHA256 != j.InputReceipt.SHA256 || record.Bytes != j.InputReceipt.ByteSize || record.ParentDev != uint64(parent.Dev) || record.ParentIno != parent.Ino {
 		return Job{}, failure("RECOVERY_REQUIRED", 503)
 	}
 	var named unix.Stat_t
@@ -321,20 +285,17 @@ func (b *Broker) finishOriginalDeletion(ctx context.Context, jobID, objectID str
 	if err != nil || !absent {
 		return Job{}, failure("CLEANUP_PENDING", 503)
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Job{}, storageError()
-	}
-	defer tx.Rollback()
 	j.InputReceipt.ContentAvailable = false
-	if _, err = tx.ExecContext(ctx, "UPDATE objects SET available=0 WHERE id=? AND job_id=?", objectID, jobID); err != nil || writeJob(ctx, tx, j) != nil {
-		return Job{}, storageError()
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM object_deletions WHERE object_id=? AND job_id=?", objectID, jobID); err != nil {
-		return Job{}, storageError()
-	}
-	if tx.Commit() != nil {
-		return Job{}, storageError()
+	// Record the missing content and settle the intent together.
+	if err = b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := writeJob(ctx, tx, j); err != nil {
+			return err
+		}
+		return execAll(ctx, tx,
+			statement{"UPDATE objects SET available=0 WHERE id=? AND job_id=?", []any{objectID, jobID}},
+			statement{"DELETE FROM object_deletions WHERE object_id=? AND job_id=?", []any{objectID, jobID}})
+	}); err != nil {
+		return Job{}, err
 	}
 	return j, nil
 }

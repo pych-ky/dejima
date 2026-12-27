@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -61,11 +61,17 @@ type deliveryPlan struct {
 
 var deliveryDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var deliveryJobID = regexp.MustCompile(`^job_[0-9a-f]{32}$`)
+var deliveryUpdateID = regexp.MustCompile(`^update_[0-9a-f]{32}$`)
+var deliveryDefinitionName = regexp.MustCompile(`^(main|daily|bytecode)\.(cvd|cld)$`)
+var deliverySafeArg = regexp.MustCompile(`^[a-zA-Z0-9_@%+=:,./-]+$`)
 var deliveryTables = []string{"jobs", "attempts", "objects", "intakes", "reservations", "runtime_runs", "runtime_finalizations", "scan_definition_snapshots", "scan_release_snapshots", "scan_release_bindings", "scan_release_environments", "scan_queue", "resource_pins", "releases", "release_publication_attempts", "release_authorizations", "release_destinations", "release_reservations", "release_tombstones", "update_attempts", "update_adoptions", "update_runtime", "update_waiters", "update_definition_caches", "update_retention"}
 var deliveryProtectedTables = []string{"update_attempts", "update_adoptions", "update_runtime", "update_waiters", "update_definition_caches", "update_retention"}
 
 // init registers the current delivery suite.
 func init() { Register("delivery-current", runDeliveryCurrent) }
+
+// releaseSettledStates lists the states in which a release waits for no further publication work.
+var releaseSettledStates = []string{"COMMITTED", "ABORTED", "PUBLISHED_UNVERIFIED", "REVALIDATION_REQUIRED", "RECOVERY_REQUIRED"}
 
 // deliverySafePath checks whether a path is suitable for a delivery artifact.
 func deliverySafePath(path string) bool {
@@ -171,22 +177,17 @@ func deliveryRowSnapshot(h *Harness) Object {
 			len(h.Query("SELECT name FROM sqlite_schema WHERE type='table' AND name=?", table)) != 0 {
 			rows = h.Query("SELECT * FROM " + table + " ORDER BY rowid")
 		}
-		groups := Object{}
+		groups := map[string][]string{}
 		for _, row := range rows {
-			if len(row) == 0 {
-				panic(Failure{"DELIVERY_DATABASE_ROW_INVALID"})
-			}
 			key := fmt.Sprint(row[0])
-			values, _ := groups[key].([]string)
-			values = append(values, Digest(Encoded(row)))
-			groups[key] = values
+			groups[key] = append(groups[key], Digest(Encoded(row)))
 		}
-		for key, value := range groups {
-			values := value.([]string)
-			sort.Strings(values)
-			groups[key] = values
+		digests := Object{}
+		for key, values := range groups {
+			slices.Sort(values)
+			digests[key] = values
 		}
-		result[table] = Object{"count": len(rows), "rows": groups}
+		result[table] = Object{"count": len(rows), "rows": digests}
 	}
 	return result
 }
@@ -297,7 +298,7 @@ func deliveryMetadata(h *Harness, plan deliveryPlan, control Object) Object {
 
 // deliveryQuote quotes a launcher argument for comparison.
 func deliveryQuote(value string) string {
-	if regexp.MustCompile(`^[a-zA-Z0-9_@%+=:,./-]+$`).MatchString(value) {
+	if deliverySafeArg.MatchString(value) {
 		return value
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
@@ -352,7 +353,7 @@ func deliveryDefinitionFresh(definition Object, now updatecontrol.Clock) bool {
 func deliveryAdoption(h *Harness, control, registration Object) Object {
 	definition := Map(control, "definition")
 	id := Str(definition, "update_id")
-	h.Check("current_official_definition_exists", regexp.MustCompile(`^update_[0-9a-f]{32}$`).MatchString(id))
+	h.Check("current_official_definition_exists", deliveryUpdateID.MatchString(id))
 	adoptions := QueryObjects(h, "SELECT data FROM update_adoptions WHERE update_id=?", id)
 	attempts := QueryObjects(h, "SELECT data FROM update_attempts WHERE id=?", id)
 	h.Check("single_current_signed_adoption", len(adoptions) == 1 && len(attempts) == 1)
@@ -383,8 +384,9 @@ func deliveryAdoption(h *Harness, control, registration Object) Object {
 	h.Check("three_signed_definition_files", len(files) == 3)
 	for _, row := range files {
 		name := Str(row, "name")
-		h.Check("signed_definition_name_"+name, regexp.MustCompile(`^(main|daily|bytecode)\.(cvd|cld)$`).MatchString(name) && !seen[strings.Split(name, ".")[0]])
-		seen[strings.Split(name, ".")[0]] = true
+		stem, _, _ := strings.Cut(name, ".")
+		h.Check("signed_definition_name_"+name, deliveryDefinitionName.MatchString(name) && !seen[stem])
+		seen[stem] = true
 		path := filepath.Join(directory, name)
 		var stat unix.Stat_t
 		Must(unix.Lstat(path, &stat))
@@ -392,7 +394,7 @@ func deliveryAdoption(h *Harness, control, registration Object) Object {
 		h.Check("signed_definition_sha256_"+name, FileDigest(path) == Str(row, "sha256"))
 		matching := false
 		for _, verified := range List(final, "definitions") {
-			if Str(verified, "definition") == strings.Split(name, ".")[0] {
+			if Str(verified, "definition") == stem {
 				matching = Bool(verified, "origin_confirmed") && Bool(verified, "artifact_verified") && Str(verified, "artifact", "sha256") == Str(row, "sha256") && Int(verified, "artifact", "bytes") == Int(row, "bytes")
 			}
 		}
@@ -477,35 +479,13 @@ func deliveryScanProof(h *Harness, plan deliveryPlan, job, definition Object) Ob
 	proof := Decode(deliveryRead(filepath.Join(out, "stop-proof.json"), 1<<20))
 	nativeBody := deliveryRead(filepath.Join(out, "watchdog/results.json"), 16<<20)
 	native := Decode(nativeBody)
-	bound := Object{"job_id": plan.Original.JobID, "attempt_id": attempt, "input_sha256": plan.Original.SHA256, "byte_size": plan.Original.Bytes}
-	same := true
-	for _, value := range []Object{complete, intent, proof} {
-		for key, want := range bound {
-			same = same && Equal(value[key], want)
-		}
-	}
-	h.Check("genuine_scan_STOP_cleanup_hash_chain", same && Str(complete, "cleanup_intent_sha256") == FileDigest(filepath.Join(out, "cleanup-intent.json")) && Str(complete, "stop_proof_sha256") == FileDigest(filepath.Join(out, "stop-proof.json")) && Str(intent, "stop_proof_sha256") == FileDigest(filepath.Join(out, "stop-proof.json")) && Str(intent, "slot_owner_sha256") == FileDigest(filepath.Join(out, "slot-owner.json")) && Bool(proof, "stopped") && Equal(summary["native_evidence"], Object{"path": "watchdog/results.json", "sha256": Digest(nativeBody)}) && Equal(proof["evidence"], summary["native_evidence"]))
-	stopped := len(List(native, "cleanup_after")) > 0
-	for _, row := range List(native, "cleanup_after") {
-		stopped = stopped && Get(row, "same_identity_live") == false
-	}
-	absent := true
-	for _, row := range List(intent, "directories") {
-		absent = absent && !Exists(Str(row, "path"))
-	}
-	h.Check("genuine_scan_guardian_reservation_zero", Bool(native, "qemu_started") && Bool(native, "guardian_result_verified") && Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && Get(native, "emergency_owned_cleanup") != true && Str(native, "terminal", "reason") == "EXCHANGE_COMPLETE" && Bool(native, "terminal", "all_exited") && stopped && absent && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed") && Bool(summary, "raw_reclaimed") && Bool(summary, "vm_slot_finalized") && Int(summary, "reservation_charge_bytes") == 0)
+	h.Check("genuine_scan_STOP_cleanup_hash_chain", stopRecordsBound(out, complete, intent, proof, hostvm.Binding(request)) && Equal(summary["native_evidence"], Object{"path": "watchdog/results.json", "sha256": Digest(nativeBody)}) && Equal(proof["evidence"], summary["native_evidence"]))
+	h.Check("genuine_scan_guardian_reservation_zero", Bool(native, "qemu_started") && Bool(native, "guardian_result_verified") && Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && Get(native, "emergency_owned_cleanup") != true && Str(native, "terminal", "reason") == "EXCHANGE_COMPLETE" && Bool(native, "terminal", "all_exited") && len(List(native, "cleanup_after")) > 0 && identitiesStopped(native) && directoriesAbsent(intent) && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed") && Bool(summary, "raw_reclaimed") && Bool(summary, "vm_slot_finalized") && Int(summary, "reservation_charge_bytes") == 0)
 	producer := Decode(deliveryRead(filepath.Join(out, "watchdog/producer-source.json"), 1<<20))
 	h.Check("genuine_scan_direct_go_runner", Str(producer, "runner") == plan.Scan.Runner.Path && Str(producer, "runner_sha256") == plan.Scan.Runner.SHA256)
 	h.Check("genuine_scan_same_reviewed_go_build", Str(producer, "vm_build_sha256") == Str(h.Record, "scan_build_sha256"))
 	config := Decode(deliveryRead(filepath.Join(out, "watchdog/config.json"), 1<<20))
-	argv := List(config, "vm_argv")
-	nicNone := false
-	for i, value := range argv {
-		if value == "-nic" && i+1 < len(argv) {
-			nicNone = argv[i+1] == "none"
-		}
-	}
-	h.Check("genuine_scan_300_seconds_and_no_network", Str(config, "owner_kind") == "scan" && Int(config, "continuous_deadline_ns")-Int(config, "continuous_start_ns") == 300000000000 && nicNone && Str(config, "helper_pins", Str(definition, "image_path")) == Str(definition, "image", "sha256"))
+	h.Check("genuine_scan_300_seconds_and_no_network", Str(config, "owner_kind") == "scan" && Int(config, "continuous_deadline_ns")-Int(config, "continuous_start_ns") == 300000000000 && networkDisabled(List(config, "vm_argv")) && Str(config, "helper_pins", Str(definition, "image_path")) == Str(definition, "image", "sha256"))
 	return Object{"attempt_id": attempt, "report": Object{"path": filepath.Join(out, "report.json"), "sha256": Digest(reportBody)}, "native": Object{"path": filepath.Join(out, "watchdog/results.json"), "sha256": Digest(nativeBody)}, "runner_sha256": plan.Scan.Runner.SHA256}
 }
 
@@ -528,9 +508,7 @@ func deliveryCheckDelta(h *Harness, before, after Object, phase, job, attempt, r
 	}
 	for _, table := range deliveryTables {
 		left, right := Map(before, table, "rows"), Map(after, table, "rows")
-		l, r := Object{}, Object{}
-		maps.Copy(l, left)
-		maps.Copy(r, right)
+		l, r := maps.Clone(left), maps.Clone(right)
 		if id, ok := allowed[table]; ok {
 			if table == "jobs" || table == "release_destinations" {
 				delete(l, id)
@@ -568,7 +546,7 @@ func runDeliveryCurrent(h *Harness) {
 	if mode == "" {
 		mode = "metadata"
 	}
-	h.Check("delivery_phase", mode == "capture" || mode == "metadata" || mode == "available" || mode == "rescan" || mode == "release" || mode == "reopen")
+	h.Check("delivery_phase", slices.Contains([]string{"capture", "metadata", "available", "rescan", "release", "reopen"}, mode))
 	h.Check("delivery_existing_state_and_reviewed_plan_required", h.Paths["state-directory"] != "" && h.BinaryProof != "")
 	var plan deliveryPlan
 	planSHA := readVerificationPlan(h.BinaryProof, &plan, "DELIVERY_PLAN_TRAILING_DATA")
@@ -591,7 +569,7 @@ func runDeliveryCurrent(h *Harness) {
 	h.Record["service_lifecycle_owned_by_root"] = true
 	h.Record["UI_or_bootstrap_requested"] = false
 	h.Record["delivery_complete"] = false
-	initial := SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, false)
+	initial := h.updateState(false)
 	control := Map(initial, "control")
 	h.Check("same_reviewed_original_UUID", Str(control, "snapshot", "uuid") == plan.ExpectedUUID)
 	h.Check("no_active_or_reserved_update", Str(control, "active_update_id") == "" && Int(initial, "reserved_bytes") == 0)
@@ -602,7 +580,7 @@ func runDeliveryCurrent(h *Harness) {
 	h.Record["control_invariant"] = invariant
 	h.Record["protected_update_tables"] = deliveryProtected(before)
 	if mode == "capture" {
-		after := SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, false)
+		after := h.updateState(false)
 		h.Check("capture_is_readonly", Equal(invariant, deliveryInvariant(Map(after, "control"))) && Equal(before, deliveryRowSnapshot(h)))
 		h.Record["baseline"] = Object{"control_invariant": invariant, "protected_update_tables": deliveryProtected(before), "original_receipt": receipt, "data_identity": identity}
 		h.Record["scope"] = "read-only capture of existing normal state; no source/runtime/install acceptance or lifecycle operation"
@@ -638,8 +616,7 @@ func runDeliveryCurrent(h *Harness) {
 		next := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
 			job = deliveryInspect(h, plan)
-			phase := Str(job, "phase")
-			if Str(job, "finished_at") != "" && (phase == "FINISHED" || phase == "FAILED" || phase == "CANCELLED") {
+			if Str(job, "finished_at") != "" && finished(job) {
 				break
 			}
 			if time.Now().After(next) {
@@ -665,8 +642,7 @@ func runDeliveryCurrent(h *Harness) {
 		for time.Now().Before(deadline) {
 			code, published = h.CLI("release-status", release)
 			h.Check("publication_status_available", code == 0)
-			state := Str(published, "state")
-			if state == "COMMITTED" || state == "ABORTED" || state == "PUBLISHED_UNVERIFIED" || state == "REVALIDATION_REQUIRED" || state == "RECOVERY_REQUIRED" {
+			if slices.Contains(releaseSettledStates, Str(published, "state")) {
 				break
 			}
 			time.Sleep(30 * time.Millisecond)
@@ -693,15 +669,11 @@ func runDeliveryCurrent(h *Harness) {
 		h.Check("restart_preserved_all_delivery_rows", Equal(deliveryRowSnapshot(h), previous["delivery_rows_after"]))
 		h.Record["delivery_complete"] = plan.Stage3Completed
 	}
-	afterState := SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, false)
+	afterState := h.updateState(false)
 	after := deliveryRowSnapshot(h)
 	h.Check("original_UUID_bans_definition_and_update_history_unchanged", Equal(deliveryInvariant(Map(afterState, "control")), baseline["control_invariant"]) && Equal(deliveryProtected(after), baseline["protected_update_tables"]))
 	h.Check("same_original_receipt_after_delivery_phase", Equal(deliveryOriginal(h, plan), receipt))
 	deliveryCheckDelta(h, before, after, mode, plan.Original.JobID, attempt, release, plan.Destination.ID)
 	h.Record["delivery_rows_after"] = after
-	h.Record["normal_registration_unchanged_after_phase"] = FileDigest(plan.Registration.Path) == plan.Registration.SHA256
-	h.Check("normal_registration_unchanged_after_phase", Bool(h.Record, "normal_registration_unchanged_after_phase"))
-	if mode != "reopen" {
-		h.Record["delivery_complete"] = false
-	}
+	h.Check("normal_registration_unchanged_after_phase", FileDigest(plan.Registration.Path) == plan.Registration.SHA256)
 }

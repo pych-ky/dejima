@@ -39,7 +39,7 @@ func (b *Broker) pruneReports(ctx context.Context, jobID string) error {
 			return failure("RECOVERY_REQUIRED", 503)
 		}
 		// Record the report-pruning intent before deleting files.
-		if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+		if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, "UPDATE runtime_runs SET state='REPORT_PRUNING' WHERE attempt_id=?", r.id)
 			return err
 		}); err != nil {
@@ -87,7 +87,7 @@ func (b *Broker) pruneRuntimes(ctx context.Context, jobID string) error {
 		// A resumed PRUNING intent only finishes; a new one is admitted first.
 		if r.state == "FINISHED" {
 			// Record a new runtime-pruning intent before deleting files.
-			if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+			if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(ctx, "UPDATE runtime_runs SET state='PRUNING' WHERE attempt_id=?", r.id)
 				return err
 			}); err != nil {

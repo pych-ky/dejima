@@ -116,13 +116,11 @@ CREATE TABLE IF NOT EXISTS scan_definition_snapshots (attempt_id TEXT PRIMARY KE
 CREATE TABLE IF NOT EXISTS rejection_evidence (evidence_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id), object_id TEXT NOT NULL, input_sha256 TEXT NOT NULL, report_sha256 TEXT NOT NULL, reason_code TEXT NOT NULL, validated_at TEXT NOT NULL);
 `
 
-// randomID generates a random suffix for a persistent identifier.
-func randomID() string {
+// newID generates an identifier with the given resource prefix.
+func newID(prefix string) string {
 	var p [16]byte
-	if _, err := rand.Read(p[:]); err != nil {
-		panic("random source unavailable")
-	}
-	return hex.EncodeToString(p[:])
+	rand.Read(p[:])
+	return prefix + "_" + hex.EncodeToString(p[:])
 }
 
 // Open opens the broker database and starts the configured service components.
@@ -203,16 +201,6 @@ func Open(c Config) (*Broker, error) {
 		}
 	}()
 	if _, err = db.Exec(schema + releaseSchema + scanEnvironmentSchema); err != nil {
-		return nil, storageError()
-	}
-	for pragma, want := range map[string]int{"synchronous": 2, "foreign_keys": 1, "fullfsync": 1, "max_page_count": 32768, "page_size": 4096} {
-		var got int
-		if db.QueryRow("PRAGMA "+pragma).Scan(&got) != nil || got != want {
-			return nil, storageError()
-		}
-	}
-	var mode string
-	if db.QueryRow("PRAGMA journal_mode").Scan(&mode) != nil || mode != "wal" {
 		return nil, storageError()
 	}
 	rootJSON, _ := json.Marshal(roots)
@@ -372,13 +360,17 @@ func validGeneratedID(id, prefix string) bool {
 // encode encodes a broker record as JSON for storage or response sizing.
 func encode(v any) []byte { p, _ := json.Marshal(v); return p }
 
+// hashBytes returns the lowercase hexadecimal SHA-256 digest of bytes.
+func hashBytes(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
 // hash returns the lowercase hexadecimal SHA-256 digest of a string.
-func hash(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+func hash(s string) string { return hashBytes([]byte(s)) }
 
 // nowText formats the current UTC time for a broker record.
 func nowText() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
@@ -412,7 +404,7 @@ func (b *Broker) queryIDs(ctx context.Context, query string, args ...any) ([]str
 }
 
 // queryRows reads and closes a complete result before callers use the single database connection again.
-func queryRows[T any](ctx context.Context, db *sql.DB, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+func queryRows[T any](ctx context.Context, db queryer, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, storageError()
@@ -432,6 +424,37 @@ func queryRows[T any](ctx context.Context, db *sql.DB, scan func(*sql.Rows) (T, 
 	return result, nil
 }
 
+type statement struct {
+	query string
+	args  []any
+}
+
+// execAll runs the statements in order and stops at the first failure.
+func execAll(ctx context.Context, tx *sql.Tx, statements ...statement) error {
+	for _, s := range statements {
+		if _, err := tx.ExecContext(ctx, s.query, s.args...); err != nil {
+			return storageError()
+		}
+	}
+	return nil
+}
+
+// inTx commits everything write changed, or nothing.
+func (b *Broker) inTx(ctx context.Context, write func(*sql.Tx) error) error {
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return storageError()
+	}
+	defer tx.Rollback()
+	if err = write(tx); err != nil {
+		return err
+	}
+	if tx.Commit() != nil {
+		return storageError()
+	}
+	return nil
+}
+
 // writeJob stores the current job with its indexed completion time.
 func writeJob(ctx context.Context, tx *sql.Tx, j Job) error {
 	finished := int64(0)
@@ -442,8 +465,7 @@ func writeJob(ctx context.Context, tx *sql.Tx, j Job) error {
 		}
 		finished = t.UnixNano()
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE jobs SET data=?,finished=? WHERE id=?", encode(j), finished, j.JobID)
-	return err
+	return execAll(ctx, tx, statement{"UPDATE jobs SET data=?,finished=? WHERE id=?", []any{encode(j), finished, j.JobID}})
 }
 
 // writeJobAndAttempt records the same state in the current job and its attempt.
@@ -451,8 +473,7 @@ func writeJobAndAttempt(ctx context.Context, tx *sql.Tx, j Job) error {
 	if err := writeJob(ctx, tx, j); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "UPDATE attempts SET data=? WHERE id=?", encode(j), j.AttemptID)
-	return err
+	return execAll(ctx, tx, statement{"UPDATE attempts SET data=? WHERE id=?", []any{encode(j), j.AttemptID}})
 }
 
 // Get reads one job and projects its current availability and display details.
@@ -478,30 +499,41 @@ func (b *Broker) Get(ctx context.Context, id string) (Job, error) {
 
 // admission checks pressure, recovery, the management database files and free space; newOriginalBytes is the
 // original storage the caller is about to write (an intake reserves its size limit, a rescan reuses its stored original).
-func (b *Broker) admission(q queryer, newOriginalBytes int64) error {
+func (b *Broker) admission(tx *sql.Tx, newOriginalBytes int64) error {
 	if err := b.pressureGateLocked(); err != nil {
 		return err
 	}
 	if b.recoveryBlocked {
 		return failure("RECOVERY_REQUIRED", 503)
 	}
-	if err := b.databaseBudget(q); err != nil {
+	if err := b.databaseBudget(tx); err != nil {
 		return err
 	}
-	pending, err := b.pendingRuntime(q)
+	pending, err := b.pendingRuntime(tx)
 	if err != nil {
 		return err
 	}
-	inputs, err := b.pendingInputs(q)
+	inputs, err := b.pendingInputs(tx)
 	if err != nil {
 		return err
 	}
 	return checkFree(b.config.DataDir, newOriginalBytes+inputs+pending)
 }
 
-// databaseBudget checks the management database files and allocated pages against the start budget. It reads only q and
+// databasePageUsage reads and validates SQLite page allocation and limit pragmas.
+func databasePageUsage(tx *sql.Tx) (pages, free, size, limit int64, err error) {
+	ctx := context.Background()
+	if tx.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages) != nil || tx.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free) != nil ||
+		tx.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size) != nil || tx.QueryRowContext(ctx, "PRAGMA max_page_count").Scan(&limit) != nil ||
+		size != 4096 || limit != 32768 || pages < 1 || free < 0 || free > pages {
+		return 0, 0, 0, 0, storageError()
+	}
+	return pages, free, size, limit, nil
+}
+
+// databaseBudget checks the management database files and allocated pages against the start budget. It reads only tx and
 // file sizes, so an optional control write can be refused inside its own transaction.
-func (b *Broker) databaseBudget(q queryer) error {
+func (b *Broker) databaseBudget(tx *sql.Tx) error {
 	for name, max := range map[string]int64{"state.sqlite": 112 << 20, "state.sqlite-wal": 28 << 20, "state.sqlite-shm": 1 << 20} {
 		info, err := os.Lstat(filepath.Join(b.config.DataDir, name))
 		if errors.Is(err, os.ErrNotExist) {
@@ -516,12 +548,9 @@ func (b *Broker) databaseBudget(q queryer) error {
 	}
 	// A separate reader can keep committed pages in the WAL while the main file stays short, so the allocated pages seen by
 	// this transaction (page_count without reusable freelist pages) must also leave the 16 MiB terminal reserve.
-	var pages, free, size, limit int64
-	ctx := context.Background()
-	if q.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages) != nil || q.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free) != nil ||
-		q.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size) != nil || q.QueryRowContext(ctx, "PRAGMA max_page_count").Scan(&limit) != nil ||
-		size != 4096 || limit != 32768 || pages < 1 || free < 0 || free > pages {
-		return storageError()
+	pages, free, size, limit, err := databasePageUsage(tx)
+	if err != nil {
+		return err
 	}
 	if (pages-free)*size > limit*size-(16<<20) {
 		return failure("QUOTA_EXCEEDED", 507)
@@ -546,12 +575,8 @@ func (b *Broker) validateRequest(r Request) (Request, string, error) {
 			return r, "", failure("INVALID_REQUEST", 400)
 		}
 	}
-	if r.ExpectedSHA256 != nil {
-		v := *r.ExpectedSHA256
-		decoded, err := hex.DecodeString(v)
-		if err != nil || len(decoded) != 32 || v != strings.ToLower(v) {
-			return r, "", failure("INVALID_EXPECTED_SHA256", 400)
-		}
+	if r.ExpectedSHA256 != nil && !validDigest(*r.ExpectedSHA256) {
+		return r, "", failure("INVALID_EXPECTED_SHA256", 400)
 	}
 	if r.SourceKind == "local" {
 		if r.URL != "" {

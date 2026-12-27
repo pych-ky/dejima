@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,16 +18,18 @@ import (
 // success record, then resends the same key; it refuses before intake or publication unless stage 0 is accepted.
 func init() { Register("release-boundary", runReleaseBoundary) }
 
-const releaseBoundaryStop = "published_rename_before_record"
-const releaseBoundaryMarker = "FILEGATE_RELEASE_BOUNDARY_MARKER"
-
 // Broker Close waits up to 10 s for a release, 40 s for a scan and 40 s for an update in sequence; 10 s is margin.
 const releaseBoundaryStopTimeout = 100 * time.Second
 
 // releaseStopSpec names one reviewed stop point: its plan kind, marker variable and the overlay file holding the hook.
 type releaseStopSpec struct{ PlanKind, StopPoint, Marker, HookFile string }
 
-var releaseBoundarySpec = releaseStopSpec{"filegate-release-boundary-plan", releaseBoundaryStop, releaseBoundaryMarker, "internal/broker/release_boundary_stop.go"}
+var releaseBoundarySpec = releaseStopSpec{"filegate-release-boundary-plan", "published_rename_before_record", "FILEGATE_RELEASE_BOUNDARY_MARKER", "internal/broker/release_boundary_stop.go"}
+
+type releaseDestination struct {
+	ID   string `json:"destination_id"`
+	Path string `json:"path"`
+}
 
 type releaseBoundaryPlan struct {
 	Schema        int         `json:"schema"`
@@ -53,11 +55,8 @@ type releaseBoundaryPlan struct {
 		ExpectedType   string `json:"expected_type"`
 		IdempotencyKey string `json:"idempotency_key"`
 	} `json:"input"`
-	Destination struct {
-		ID   string `json:"destination_id"`
-		Path string `json:"path"`
-	} `json:"destination"`
-	ReleaseKey string `json:"release_key"`
+	Destination releaseDestination `json:"destination"`
+	ReleaseKey  string             `json:"release_key"`
 }
 
 // releaseBoundaryFormal checks whether the path lies within the formal verification directory.
@@ -80,54 +79,57 @@ func releaseBoundaryIdentity(path string) Object {
 	return Object{"device": uint64(info.Dev), "inode": info.Ino, "mode": uint32(info.Mode), "size": info.Size}
 }
 
-// releaseBoundaryEntries lists the entries in a release directory.
-func releaseBoundaryEntries(path string) []string {
-	entries, err := os.ReadDir(path)
-	Must(err)
-	names := []string{}
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	sort.Strings(names)
-	return names
+var (
+	releaseDestinationID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	releaseIDPattern     = regexp.MustCompile(`^release_[0-9a-f]{32}$`)
+	attemptIDPattern     = regexp.MustCompile(`^attempt_[0-9a-f]{32}$`)
+)
+
+// openReleaseCount counts the releases that have not reached a final state.
+func openReleaseCount(h *Harness) int64 {
+	return h.Count("SELECT count(*) FROM releases WHERE state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED')")
 }
 
-// checkReleaseInputRoots checks the two fixture root registrations before a release trial.
-func checkReleaseInputRoots(h *Harness, inputRoot string) {
-	roots := h.Query("SELECT CAST(value AS TEXT) FROM config WHERE name='input_roots'")
-	recorded := ""
-	if len(roots) == 1 {
-		recorded, _ = roots[0][0].(string)
-	}
-	h.Check("recorded_input_roots", recorded != "" && Equal(Decode([]byte(recorded)), Object{"alias": inputRoot, "fixture": inputRoot}))
-}
-
-// releaseBoundaryCount requires a release query to return one numeric value.
-func releaseBoundaryCount(h *Harness, query string, args ...any) int64 {
-	rows := h.Query(query, args...)
-	if len(rows) != 1 || len(rows[0]) != 1 {
-		panic(Failure{"RELEASE_BOUNDARY_COUNT_INVALID"})
-	}
-	return Int(Object{"n": rows[0][0]}, "n")
-}
-
-// releaseBoundaryLedger reads the resource and history counts for a release.
+// releaseBoundaryLedger reads the resources and history held for a release.
 func releaseBoundaryLedger(h *Harness, release string) Object {
 	return Object{
-		"release_pins":         releaseBoundaryCount(h, "SELECT count(*) FROM resource_pins WHERE owner_id=?", release),
-		"release_reservations": releaseBoundaryCount(h, "SELECT count(*) FROM release_reservations WHERE release_id=?", release),
-		"open_releases":        releaseBoundaryCount(h, "SELECT count(*) FROM releases WHERE state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED')"),
+		"release_pins":         h.Count("SELECT count(*) FROM resource_pins WHERE owner_id=?", release),
+		"release_reservations": h.Count("SELECT count(*) FROM release_reservations WHERE release_id=?", release),
+		"authorizations":       h.Count("SELECT count(*) FROM release_authorizations WHERE release_id=?", release),
+		"open_releases":        openReleaseCount(h),
 		"attempts":             QueryObjects(h, "SELECT data FROM release_publication_attempts WHERE release_id=? ORDER BY sequence", release),
 	}
 }
 
-// releaseBoundaryPlanChecks validates the plan required for the release boundary suite.
-func releaseBoundaryPlanChecks(h *Harness) (releaseBoundaryPlan, Object) {
-	return releaseStopPlanChecks(h, releaseBoundarySpec)
+// releaseHeld checks that the ledger holds the resources of count unfinished releases beyond the earlier open ones.
+func releaseHeld(ledger Object, count, open int64) bool {
+	return Int(ledger, "release_pins") == count && Int(ledger, "release_reservations") == count && Int(ledger, "open_releases") == open+count
 }
 
-// releaseStopPlanChecks binds the reviewed plan, the overlay build and the scan runtime before any service starts.
-func releaseStopPlanChecks(h *Harness, spec releaseStopSpec) (releaseBoundaryPlan, Object) {
+// releaseHistory checks the state and evidence of every publication attempt in order.
+func releaseHistory(ledger Object, want ...[2]string) bool {
+	attempts := List(ledger, "attempts")
+	valid := len(attempts) == len(want)
+	for i := 0; valid && i < len(want); i++ {
+		valid = Str(attempts[i], "state") == want[i][0] && Str(attempts[i], "evidence") == want[i][1]
+	}
+	return valid
+}
+
+// releaseCommitted checks that a receipt reports the release as published and settled.
+func releaseCommitted(receipt Object, release, output string) bool {
+	return Str(receipt, "release_id") == release && Str(receipt, "output_name") == output && Str(receipt, "state") == "COMMITTED" && Str(receipt, "publication_status") == "PUBLISHED" && Bool(receipt, "success") && Str(receipt, "final_validation") == "verified" && Str(receipt, "output_state") == "MATCH" && Bool(receipt, "resources_finalized")
+}
+
+// releaseFiles checks that a destination holds only the given outputs and an empty staging directory.
+func releaseFiles(destination string, outputs ...string) bool {
+	return Equal(entryNames(destination), append([]string{".filegate-staging"}, outputs...)) && len(entryNames(filepath.Join(destination, ".filegate-staging"))) == 0
+}
+
+// releaseStopPlanChecks binds the reviewed plan, the overlay build and the scan runtime, then compares the gates of a
+// throwaway broker, without a VM or intake, with the build receipt.
+func releaseStopPlanChecks(h *Harness, spec releaseStopSpec) releaseBoundaryPlan {
+	Must(os.Unsetenv(spec.Marker))
 	h.Check("reviewed_plan_and_external_broker_required", h.BinaryProof != "" && h.Binary != "")
 	var plan releaseBoundaryPlan
 	h.Record["plan_sha256"] = readVerificationPlan(h.BinaryProof, &plan, "RELEASE_BOUNDARY_PLAN_TRAILING_DATA")
@@ -140,8 +142,7 @@ func releaseStopPlanChecks(h *Harness, spec releaseStopSpec) (releaseBoundaryPla
 	for _, value := range []string{plan.Broker.SHA256, plan.BuildReceipt.SHA256, plan.Scan.Runner.SHA256, plan.Scan.Receipt.SHA256, plan.Scan.Proof.SHA256, plan.Registration.SHA256, plan.LibrarySHA256, plan.Input.SHA256} {
 		digests = digests && deliveryDigest.MatchString(value)
 	}
-	identifier := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	h.Check("plan_scope", plan.Schema == 1 && plan.Kind == spec.PlanKind && plan.StopPoint == spec.StopPoint && safe && digests && identifier.MatchString(plan.Destination.ID) && plan.ReleaseKey != "" && plan.Input.IdempotencyKey != "" && plan.Input.ByteSize > 0 && (plan.Input.ExpectedType == "zip" || plan.Input.ExpectedType == "txt"))
+	h.Check("plan_scope", plan.Schema == 1 && plan.Kind == spec.PlanKind && plan.StopPoint == spec.StopPoint && safe && digests && releaseDestinationID.MatchString(plan.Destination.ID) && plan.ReleaseKey != "" && plan.Input.IdempotencyKey != "" && plan.Input.ByteSize > 0 && (plan.Input.ExpectedType == "zip" || plan.Input.ExpectedType == "txt"))
 	h.Check("plan_state_input_and_destination_outside_formal_and_repository", !releaseBoundaryFormal(h, plan.DataDirectory) && !releaseBoundaryFormal(h, plan.InputRoot) && !releaseBoundaryFormal(h, plan.Destination.Path) && strings.HasPrefix(plan.Input.Path, plan.InputRoot+string(os.PathSeparator)))
 	h.Check("broker_matches_plan", h.Binary == plan.Broker.Path && FileDigest(h.Binary) == plan.Broker.SHA256)
 
@@ -149,23 +150,20 @@ func releaseStopPlanChecks(h *Harness, spec releaseStopSpec) (releaseBoundaryPla
 	h.Check("build_receipt_matches_plan", Digest(receiptBody) == plan.BuildReceipt.SHA256)
 	receipt := Decode(receiptBody)
 	targets := []string{}
-	overlayFixed := true
+	overlayFixed, publishBase := true, ""
 	for _, entry := range List(receipt, "overlay") {
 		targets = append(targets, Str(entry, "target"))
 		replacement := Str(entry, "replacement", "path")
 		overlayFixed = overlayFixed && deliverySafePath(replacement) && FileDigest(replacement) == Str(entry, "replacement", "sha256")
-	}
-	sort.Strings(targets)
-	deps := Map(receipt, "dependency_sources_sha256")
-	var publishBase string
-	for _, entry := range List(receipt, "overlay") {
 		if Str(entry, "target") == "internal/broker/release_publish.go" {
 			publishBase = Str(entry, "base_sha256")
 		}
 	}
+	slices.Sort(targets)
+	deps := Map(receipt, "dependency_sources_sha256")
 	diff := Str(receipt, "overlay_diff", "path")
 	overlay := []string{spec.HookFile, "internal/broker/release_publish.go"}
-	sort.Strings(overlay)
+	slices.Sort(overlay)
 	h.Check("overlay_recorded_and_unchanged", Equal(targets, overlay) && overlayFixed && deliverySafePath(diff) && FileDigest(diff) == Str(receipt, "overlay_diff", "sha256"))
 	h.Check("build_receipt_binds_broker_and_overlay_base", Str(receipt, "kind") == "filegate-release-boundary-broker-build" && Str(receipt, "stop_point") == spec.StopPoint && Str(receipt, "binary", "sha256") == plan.Broker.SHA256 && publishBase != "" && Str(deps, "internal/broker/release_publish.go") == publishBase && deps[spec.HookFile] == nil)
 	gates := Map(receipt, "gates")
@@ -186,20 +184,39 @@ func releaseStopPlanChecks(h *Harness, spec releaseStopSpec) (releaseBoundaryPla
 			differences = append(differences, name)
 		}
 	}
-	sort.Strings(differences)
-	expected := append([]string{}, plan.ExpectedSourceDifferences...)
-	sort.Strings(expected)
+	slices.Sort(differences)
+	expected := slices.Clone(plan.ExpectedSourceDifferences)
+	slices.Sort(expected)
 	h.Record["source_differences_from_scan_receipt"] = differences
 	h.Check("broker_sources_match_scan_receipt_except_reviewed_differences", Equal(differences, expected))
 	info, err := os.Lstat(plan.Input.Path)
 	Must(err)
 	h.Check("synthetic_input_matches_plan", info.Mode().IsRegular() && info.Size() == plan.Input.ByteSize && FileDigest(plan.Input.Path) == plan.Input.SHA256)
-	return plan, receipt
+
+	health := h.Start()
+	h.Stop(false)
+	h.Record["gate_probe_health"] = health
+	h.Check("stage0_accepted_isolated_build", Bool(gates, "stage0_passed") && gates["stage3_completed"] == false && Bool(health, "stage0_passed") && Bool(health, "pass_enabled") && Bool(health, "release_enabled") && health["customer_operation_enabled"] == false)
+	return plan
 }
 
-// releaseBoundaryFailureState stops only this suite's broker within the broker's own budget and records what is still held.
-func releaseBoundaryFailureState(h *Harness, plan releaseBoundaryPlan, slotState string, pid int) Object {
-	state := Object{"broker_pid": pid, "stop_timeout_seconds": int64(h.StopTimeout / time.Second), "slot_and_ownership_files_left_untouched": true}
+// releaseSlot returns the shared VM slot file and gives the broker its full shutdown budget.
+func releaseSlot(h *Harness, plan releaseBoundaryPlan) string {
+	runtime, err := hostvm.New(plan.Scan.Workspace)
+	Must(err)
+	h.StopTimeout = releaseBoundaryStopTimeout
+	return filepath.Join(runtime.State, "active-vm.json")
+}
+
+// releaseRecordFailure is deferred by a trial: after a failed check it stops only this suite's broker and records what
+// is still held beside the original failure. It leaves the slot and ownership files untouched.
+func releaseRecordFailure(h *Harness, plan releaseBoundaryPlan, slotPath string, directories ...string) {
+	failure := recover()
+	if failure == nil {
+		return
+	}
+	state := Object{"state_retained": plan.DataDirectory}
+	h.Record["failure_state"] = state
 	// Run and record a single cleanup observation.
 	step := func(name string, run func()) {
 		// Record a failed cleanup observation.
@@ -218,157 +235,190 @@ func releaseBoundaryFailureState(h *Harness, plan releaseBoundaryPlan, slotState
 	state["broker_stopped"] = h.Process == nil
 	// Read the VM slot state if available.
 	step("slot", func() {
-		path := filepath.Join(slotState, "active-vm.json")
-		slot := Object{"present": Exists(path)}
-		if Exists(path) {
-			body := Read(path)
+		slot := Object{"present": Exists(slotPath)}
+		state["shared_vm_slot"] = slot
+		if Exists(slotPath) {
+			body := Read(slotPath)
 			output := Str(Decode(body), "output_directory")
 			slot["sha256"], slot["output_directory"] = Digest(body), output
 			slot["owned_by_dedicated_state"] = strings.HasPrefix(output, plan.DataDirectory+string(os.PathSeparator))
 		}
-		state["shared_vm_slot"] = slot
 	})
 	// Read release state from the expected database.
 	step("database", func() {
 		if h.Data != plan.DataDirectory || !Exists(filepath.Join(h.Data, "state.sqlite")) {
 			return
 		}
-		held := Object{}
-		for name, query := range map[string]string{"reservations": "SELECT count(*) FROM reservations", "scan_queue": "SELECT count(*) FROM scan_queue", "resource_pins": "SELECT count(*) FROM resource_pins", "release_reservations": "SELECT count(*) FROM release_reservations", "open_runtime_runs": "SELECT count(*) FROM runtime_runs WHERE state NOT IN ('FINISHED','PRUNING','REPORT_PRUNING')", "open_releases": "SELECT count(*) FROM releases WHERE state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED')"} {
-			held[name] = releaseBoundaryCount(h, query)
-		}
+		held, _ := h.Counts("reservations", "scan_queue", "resource_pins", "release_reservations")
+		held["open_runtime_runs"] = h.Count("SELECT count(*) FROM runtime_runs WHERE state NOT IN ('FINISHED','PRUNING','REPORT_PRUNING')")
+		held["open_releases"] = openReleaseCount(h)
 		state["held"] = held
 	})
-	state["state_retained"] = plan.DataDirectory
-	return state
+	// Read the files a trial left in its own directories.
+	step("files", func() {
+		files := Object{}
+		state["files"] = files
+		for _, path := range directories {
+			files[path] = releaseDirectory(path)
+		}
+	})
+	panic(failure)
 }
 
-// runReleaseBoundary verifies publication recovery using the reviewed boundary plan.
-func runReleaseBoundary(h *Harness) {
-	Must(os.Unsetenv(releaseBoundaryMarker))
-	h.Record["kind"] = "filegate-release-boundary"
-	h.Record["scope"] = "one Chapter 13 stop point: verification-overlay broker killed after exclusive rename success and before the PUBLISHED record, then same-key resend; dedicated state, synthetic input, real VM/ClamAV PASS only on a stage-0-accepted build"
-	h.Record["stop_point"] = releaseBoundaryStop
-	h.Record["intake_attempted"] = false
-	h.Record["publication_attempted"] = false
-	h.Record["formal_state_used"] = false
-	plan, receipt := releaseBoundaryPlanChecks(h)
-
-	// Gate probe: a throwaway state under the harness temporary directory, no VM, no intake.
-	health := h.Start()
-	h.Stop(false)
-	gates := Map(receipt, "gates")
-	h.Record["gate_probe_health"] = health
-	h.Check("broker_health_matches_receipt_gates", health["stage0_passed"] == gates["stage0_passed"] && health["customer_operation_enabled"] == (Bool(gates, "stage0_passed") && Bool(gates, "stage3_completed")))
-	h.Check("stage0_accepted_isolated_build", Bool(gates, "stage0_passed") && gates["stage3_completed"] == false && Bool(health, "stage0_passed") && Bool(health, "pass_enabled") && Bool(health, "release_enabled") && health["customer_operation_enabled"] == false)
-
-	runtime, err := hostvm.New(plan.Scan.Workspace)
-	Must(err)
-	h.StopTimeout = releaseBoundaryStopTimeout
-	pid := 0
-	// A failure after this point keeps its own record; the stop and holdings are recorded beside it, never instead of it.
-	defer func() {
-		if failure := recover(); failure != nil {
-			h.Record["failure_state"] = releaseBoundaryFailureState(h, plan, runtime.State, pid)
-			panic(failure)
-		}
-	}()
-	h.Check("shared_runtime_slot_initially_empty", !Exists(filepath.Join(runtime.State, "active-vm.json")))
+// releaseUseState moves the harness to the plan's idle dedicated state and returns its fresh adopted definition.
+func releaseUseState(h *Harness, plan releaseBoundaryPlan, slot string) Object {
+	h.Check("shared_runtime_slot_initially_empty", !Exists(slot))
 	h.Record["data_identity"] = deliveryPrivate(h, "dedicated_state", plan.DataDirectory)
 	deliveryPrivate(h, "dedicated_input_root", plan.InputRoot)
 	h.Data, h.InputDirectory = plan.DataDirectory, plan.InputRoot
 	h.Socket = filepath.Join(h.Data, "filegate.sock")
 	h.Check("dedicated_state_registration", Exists(filepath.Join(h.Data, "state.sqlite")) && plan.Registration.Path == filepath.Join(h.Data, "update-runtime.json"))
-	checkReleaseInputRoots(h, plan.InputRoot)
-	openBefore := releaseBoundaryCount(h, "SELECT count(*) FROM releases WHERE state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED')")
-	before := deliveryRowSnapshot(h)
-	h.Check("dedicated_state_has_no_inflight_work", Int(before, "reservations", "count") == 0 && Int(before, "scan_queue", "count") == 0 && Int(before, "resource_pins", "count") == 0 && Int(before, "release_reservations", "count") == 0)
-	control := Map(SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, false), "control")
+	roots := h.Query("SELECT CAST(value AS TEXT) FROM config WHERE name='input_roots'")
+	h.Check("recorded_input_roots", len(roots) == 1 && Equal(Decode([]byte(roots[0][0].(string))), Object{"alias": plan.InputRoot, "fixture": plan.InputRoot}))
+	_, idle := h.Counts("reservations", "scan_queue", "resource_pins", "release_reservations")
+	h.Check("dedicated_state_has_no_inflight_work", idle)
+	control := Map(h.updateState(false), "control")
 	h.Check("no_active_update", Str(control, "active_update_id") == "")
 	definition := deliveryAdoption(h, control, Decode(deliveryRead(plan.Registration.Path, 1<<20)))
 	now, err := updatecontrol.ReadClock()
 	Must(err)
 	h.Check("fresh_existing_definition_no_update", deliveryDefinitionFresh(definition, now))
-	if !Exists(plan.Destination.Path) {
-		Must(os.Mkdir(plan.Destination.Path, 0700))
+	return definition
+}
+
+// releaseEmptyDirectory creates a private directory when it is absent and checks that it is empty.
+func releaseEmptyDirectory(h *Harness, path string) {
+	if !Exists(path) {
+		Must(os.Mkdir(path, 0700))
 	}
-	h.Check("empty_dedicated_destination", len(releaseBoundaryEntries(plan.Destination.Path)) == 0)
-	deliveryPrivate(h, "dedicated_destination", plan.Destination.Path)
+	h.Check("empty_private_directory_"+filepath.Base(path), len(entryNames(path)) == 0)
+	deliveryPrivate(h, "private_directory_"+filepath.Base(path), path)
+}
 
-	serve := []string{"--vm-runner", plan.Scan.Runner.Path, "--vm-workspace", plan.Scan.Workspace, "--vm-proof", plan.Scan.Proof.Path, "--update-library-sha256", plan.LibrarySHA256, "--release-destination", plan.Destination.ID + "=" + plan.Destination.Path}
-	marker := filepath.Join(h.Out, "stop-marker.json")
-	Must(os.Setenv(releaseBoundaryMarker, marker))
-	health = h.Start(serve...)
-	Must(os.Unsetenv(releaseBoundaryMarker))
-	pid = h.Process.Process.Pid
-	h.Check("boundary_broker_gate_open", Bool(health, "stage0_passed") && Bool(health, "release_enabled") && health["customer_operation_enabled"] == false)
+// releaseServe returns the serve options for the plan's runtime and the given destinations.
+func releaseServe(plan releaseBoundaryPlan, destinations ...releaseDestination) []string {
+	serve := []string{"--vm-runner", plan.Scan.Runner.Path, "--vm-workspace", plan.Scan.Workspace, "--vm-proof", plan.Scan.Proof.Path, "--update-library-sha256", plan.LibrarySHA256}
+	for _, d := range destinations {
+		serve = append(serve, "--release-destination", d.ID+"="+d.Path)
+	}
+	return serve
+}
 
+// releaseDirectory records the entries, identities and digests in a release directory.
+func releaseDirectory(path string) Object {
+	files := Object{}
+	for _, name := range entryNames(path) {
+		full := filepath.Join(path, name)
+		identity := releaseBoundaryIdentity(full)
+		if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
+			identity["sha256"] = FileDigest(full)
+		}
+		files[name] = identity
+	}
+	return Object{"identity": releaseBoundaryIdentity(path), "files": files}
+}
+
+// releaseEligible checks for a genuine PASS by this broker and definition that may still be released.
+func releaseEligible(job, definition Object, plan releaseBoundaryPlan) bool {
+	versions := Map(job, "scan_details", "versions")
+	return Str(job, "phase") == "FINISHED" && Str(job, "verdict") == "PASS" && Bool(job, "release", "eligible") && Bool(job, "runtime_cleanup_complete") &&
+		Bool(job, "coverage", "required_checks_complete") && Str(job, "coverage", "av_result") == "clean" &&
+		Str(job, "input_receipt", "sha256") == plan.Input.SHA256 && Int(job, "input_receipt", "byte_size") == plan.Input.ByteSize &&
+		Str(versions, "host_sha256") == plan.Broker.SHA256 && Str(versions, "definition_update_id") == Str(definition, "update_id") && Int(versions, "definition_generation") == Int(definition, "generation")
+}
+
+// releaseIntake scans the plan's synthetic input as a new job and returns its ID.
+func releaseIntake(h *Harness, plan releaseBoundaryPlan, definition Object, previous ...string) string {
 	h.Record["intake_attempted"] = true
 	code, submitted := h.Submit("file", plan.Input.Path, Object{"idempotency_key": plan.Input.IdempotencyKey, "expected_type": plan.Input.ExpectedType, "expected_sha256": plan.Input.SHA256}, nil)
-	jobID := Str(submitted, "job_id")
-	h.Check("synthetic_input_committed", code == 0 && deliveryJobID.MatchString(jobID) && Str(submitted, "input_receipt", "sha256") == plan.Input.SHA256 && Int(submitted, "input_receipt", "byte_size") == plan.Input.ByteSize)
-	code, job := vmWaitCLI(h, jobID)
+	id := Str(submitted, "job_id")
+	h.Check("new_job_committed", code == 0 && deliveryJobID.MatchString(id) && !slices.Contains(previous, id) && Str(submitted, "input_receipt", "sha256") == plan.Input.SHA256 && Int(submitted, "input_receipt", "byte_size") == plan.Input.ByteSize)
+	code, job := vmWaitCLI(h, id)
 	h.Record["job_before_release"] = job
-	h.Check("genuine_PASS_before_release", code == 0 && Str(job, "phase") == "FINISHED" && Str(job, "verdict") == "PASS" && Bool(job, "coverage", "required_checks_complete") && Bool(job, "runtime_cleanup_complete") && Bool(job, "release", "eligible"))
+	h.Check("genuine_PASS_before_release", code == 0 && releaseEligible(job, definition, plan))
+	return id
+}
 
-	h.Record["publication_attempted"] = true
-	requested := Execute(h.Root, []string{h.Binary, "--data-dir", h.Data, "release", jobID, "--destination", plan.Destination.ID, "--idempotency-key", plan.ReleaseKey}, nil, 10*time.Second)
+// releaseStopped is the release left behind when the verification broker stopped itself.
+type releaseStopped struct {
+	id, output, final, temp string
+	record                  Object
+	open                    int64
+}
+
+// startReleaseStop starts the broker that stops itself at the reviewed point. A later broker runs normally because the
+// marker variable is set for this start only.
+func startReleaseStop(h *Harness, spec releaseStopSpec, serve []string) {
+	Must(os.Setenv(spec.Marker, filepath.Join(h.Out, "stop-marker.json")))
+	h.Start(serve...)
+	Must(os.Unsetenv(spec.Marker))
+}
+
+// releaseToStop releases a job until the broker stops itself, when only INTENT is durable.
+func releaseToStop(h *Harness, spec releaseStopSpec, jobID string, destination releaseDestination, key string) releaseStopped {
+	pid, open := h.Process.Process.Pid, openReleaseCount(h)
+	h.Record["job_id"], h.Record["publication_attempted"] = jobID, true
+	requested := Execute(h.Root, []string{h.Binary, "--data-dir", h.Data, "release", jobID, "--destination", destination.ID, "--idempotency-key", key}, nil, 10*time.Second)
 	h.Commands = append(h.Commands, Object{"operation": "release", "exit_code": requested.ExitCode})
 	h.Responses = append(h.Responses, requested.Stdout, requested.Stderr)
-	deadline := time.Now().Add(120 * time.Second)
-	for h.ServiceAlive() && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
-	h.Check("broker_stopped_at_boundary", !h.ServiceAlive())
+	h.AwaitExit(120 * time.Second)
 	h.Stop(true)
-	stop := Decode(deliveryRead(marker, 4096))
-	release, output := Str(stop, "release_id"), Str(stop, "output_name")
+	stop := Decode(deliveryRead(filepath.Join(h.Out, "stop-marker.json"), 4096))
 	h.Record["stop_marker"] = stop
-	h.Check("stop_marker_from_same_broker", Str(stop, "stop_point") == releaseBoundaryStop && Int(stop, "pid") == int64(pid) && release != "" && output != "" && !strings.Contains(output, "/"))
+	id, output, temp := Str(stop, "release_id"), Str(stop, "output_name"), Str(stop, "temp_name")
+	h.Record["release_id"] = id
+	h.Check("stop_marker_from_same_broker", Str(stop, "stop_point") == spec.StopPoint && Int(stop, "pid") == int64(pid) && releaseIDPattern.MatchString(id) && output != "" && !strings.Contains(output, "/") && temp == id+".1.partial")
 	if requested.ExitCode == 0 {
 		first := Decode(requested.Stdout)
-		h.Check("first_request_same_release", Str(first, "release_id") == release && Get(first, "replayed") == false)
+		h.Check("first_request_same_release", Str(first, "release_id") == id && Get(first, "replayed") == false)
 	}
 
-	// At the boundary the file is published but only INTENT is durable: recovery must prove publication itself.
-	records := QueryObjects(h, "SELECT data FROM releases WHERE id=?", release)
-	h.Check("boundary_release_not_committed", len(records) == 1 && Str(records[0], "receipt", "state") == "READY" && Str(records[0], "receipt", "publication_status") == "UNKNOWN" && Get(records[0], "receipt", "publication_confirmed") == false && Str(records[0], "receipt", "output_name") == output)
-	boundary := releaseBoundaryLedger(h, release)
-	h.Record["ledger_at_boundary"] = boundary
-	attempts := List(boundary, "attempts")
-	h.Check("boundary_single_intent_attempt", len(attempts) == 1 && Str(attempts[0], "state") == "INTENT")
-	final := filepath.Join(plan.Destination.Path, output)
-	temp := filepath.Join(plan.Destination.Path, ".filegate-staging", Str(stop, "temp_name"))
-	h.Check("boundary_final_present_temp_consumed", Exists(final) && !Exists(temp) && FileDigest(final) == plan.Input.SHA256 && Int(releaseBoundaryIdentity(final), "size") == plan.Input.ByteSize)
-	identity := releaseBoundaryIdentity(final)
-	h.Check("boundary_resources_still_held", Int(boundary, "release_pins") >= 1 && Int(boundary, "release_reservations") == 1 && Int(boundary, "open_releases") == openBefore+1)
+	record := Map(QueryObjects(h, "SELECT data FROM releases WHERE id=?", id)[0])
+	h.Check("stop_release_ready_unknown", Str(record, "receipt", "state") == "READY" && Str(record, "receipt", "publication_status") == "UNKNOWN" && Get(record, "receipt", "publication_confirmed") == false && Str(record, "receipt", "output_name") == output && Int(record, "generation") == 1 && Str(record, "temp_name") == temp)
+	ledger := releaseBoundaryLedger(h, id)
+	h.Record["ledger_at_stop"] = ledger
+	attempts := List(ledger, "attempts")
+	h.Check("stop_single_intent_and_resources_held", len(attempts) == 1 && Str(attempts[0], "state") == "INTENT" && Int(ledger, "authorizations") == 1 && releaseHeld(ledger, 1, open))
+	return releaseStopped{id, output, filepath.Join(destination.Path, output), filepath.Join(destination.Path, ".filegate-staging", temp), record, open}
+}
 
-	// The same verification binary runs normally: the marker variable is unset, so the hook returns.
-	h.Record["restart_mode"] = "same verification overlay binary with the stop marker variable unset"
+// runReleaseBoundary verifies publication recovery using the reviewed boundary plan.
+func runReleaseBoundary(h *Harness) {
+	h.Record["kind"] = "filegate-release-boundary"
+	h.Record["scope"] = "one Chapter 13 stop point: verification-overlay broker killed after exclusive rename success and before the PUBLISHED record, then same-key resend; dedicated state, synthetic input, real VM/ClamAV PASS only on a stage-0-accepted build"
+	plan := releaseStopPlanChecks(h, releaseBoundarySpec)
+	slot := releaseSlot(h, plan)
+	defer releaseRecordFailure(h, plan, slot)
+	definition := releaseUseState(h, plan, slot)
+	releaseEmptyDirectory(h, plan.Destination.Path)
+	serve := releaseServe(plan, plan.Destination)
+	startReleaseStop(h, releaseBoundarySpec, serve)
+	jobID := releaseIntake(h, plan, definition)
+	stopped := releaseToStop(h, releaseBoundarySpec, jobID, plan.Destination, plan.ReleaseKey)
+	h.Check("boundary_final_present_temp_consumed", !Exists(stopped.temp) && FileDigest(stopped.final) == plan.Input.SHA256)
+	identity := releaseBoundaryIdentity(stopped.final)
+
+	// The file is published but only INTENT is durable: recovery must prove publication itself.
 	h.Start(serve...)
-	code, status := h.CLI("release-status", release)
+	code, status := h.CLI("release-status", stopped.id)
 	h.Record["release_after_recovery"] = status
-	h.Check("recovery_converges_committed", code == 0 && Str(status, "release_id") == release && Str(status, "state") == "COMMITTED" && Str(status, "output_name") == output && Str(status, "publication_status") == "PUBLISHED" && Bool(status, "success") && Str(status, "final_validation") == "verified" && Str(status, "output_state") == "MATCH" && Bool(status, "resources_finalized"))
-	recovered := releaseBoundaryLedger(h, release)
-	attempts = List(recovered, "attempts")
-	h.Check("publication_proven_by_recovery_not_by_success_record", len(attempts) == 1 && Str(attempts[0], "state") == "PUBLISHED" && Str(attempts[0], "evidence") == "matching_final_original_temp_consumed")
-	h.Check("recovery_settled_resources", Int(recovered, "release_pins") == 0 && Int(recovered, "release_reservations") == 0 && Int(recovered, "open_releases") == openBefore)
-	beforeResend := deliveryRowSnapshot(h)
-	code, replay := h.CLI("release", jobID, "--destination", plan.Destination.ID, "--idempotency-key", plan.ReleaseKey)
-	h.Record["same_key_resend"] = replay
-	h.Check("same_key_resend_same_release_and_name", code == 0 && Bool(replay, "replayed") && Str(replay, "release_id") == release && Str(replay, "output_name") == output && Str(replay, "state") == "COMMITTED")
-	h.Check("no_recopy_or_duplicate_publication", Equal(releaseBoundaryEntries(plan.Destination.Path), []string{".filegate-staging", output}) && len(releaseBoundaryEntries(filepath.Join(plan.Destination.Path, ".filegate-staging"))) == 0 && Equal(releaseBoundaryIdentity(final), identity) && FileDigest(final) == plan.Input.SHA256)
-	resent := releaseBoundaryLedger(h, release)
-	h.Record["ledger_after_first_resend"] = resent
-	h.Check("resources_settled_once", Int(resent, "release_pins") == 0 && Int(resent, "release_reservations") == 0 && Int(resent, "open_releases") == openBefore && Equal(resent["attempts"], recovered["attempts"]))
-	h.Check("first_resend_changes_no_rows", Equal(deliveryRowSnapshot(h), beforeResend))
+	h.Check("recovery_converges_committed", code == 0 && releaseCommitted(status, stopped.id, stopped.output))
+	recovered := releaseBoundaryLedger(h, stopped.id)
+	h.Record["ledger_after_recovery"] = recovered
+	h.Check("publication_proven_by_recovery_not_by_success_record", releaseHistory(recovered, [2]string{"PUBLISHED", "matching_final_original_temp_consumed"}))
+	h.Check("recovery_settled_resources", releaseHeld(recovered, 0, stopped.open))
+	settled := deliveryRowSnapshot(h)
+	// Check that the same key returns the published release without another copy, publication or settlement.
+	resend := func(name string) {
+		code, replay := h.CLI("release", jobID, "--destination", plan.Destination.ID, "--idempotency-key", plan.ReleaseKey)
+		h.Record[name] = replay
+		h.Check(name, code == 0 && Bool(replay, "replayed") && Str(replay, "release_id") == stopped.id && Str(replay, "output_name") == stopped.output && Str(replay, "state") == "COMMITTED" &&
+			releaseFiles(plan.Destination.Path, stopped.output) && Equal(releaseBoundaryIdentity(stopped.final), identity) && FileDigest(stopped.final) == plan.Input.SHA256 && Equal(deliveryRowSnapshot(h), settled))
+	}
+	resend("same_key_resend_changes_nothing")
 	h.Stop(false)
-
 	h.Start(serve...)
-	code, again := h.CLI("release", jobID, "--destination", plan.Destination.ID, "--idempotency-key", plan.ReleaseKey)
-	h.Check("second_restart_no_second_settlement", code == 0 && Str(again, "release_id") == release && Str(again, "state") == "COMMITTED" && Equal(deliveryRowSnapshot(h), beforeResend) && Equal(releaseBoundaryIdentity(final), identity))
+	resend("resend_after_second_restart_changes_nothing")
 	h.Stop(false)
-	h.Check("shared_runtime_slot_finally_empty", !Exists(filepath.Join(runtime.State, "active-vm.json")))
-	h.Record["release_id"] = release
-	h.Record["job_id"] = jobID
+	h.Check("shared_runtime_slot_finally_empty", !Exists(slot))
 }

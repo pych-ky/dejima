@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -153,9 +154,6 @@ func qualify(ctx context.Context, r *hostvm.Runtime, build object, buildDirector
 		return report, err
 	}
 	record := filepath.Join(buildDirectory, "build.json")
-	if hostvm.Str(build, "kind") == "go_native_monitor_reuse" {
-		record = filepath.Join(buildDirectory, "reuse.json")
-	}
 	buildSHA, err := hostvm.HashFile(record)
 	if err != nil {
 		return report, err
@@ -348,18 +346,23 @@ func cleanup(r *hostvm.Runtime, out string, intent, report object) error {
 		}
 	}
 	report["external_directories_reclaimed"] = true
-	if err = slotBinding(r, out); err != nil {
-		return err
-	}
-	if err = os.Remove(filepath.Join(r.State, "active-vm.json")); err != nil {
-		return err
-	}
-	if err = hostvm.SyncDirectory(r.State); err != nil {
+	if err = finalizeSlot(r, out); err != nil {
 		return err
 	}
 	report["global_slot_finalized"] = true
 	report["passed"] = report["passed"] == true && report["cleanup_all_exited"] == true && report["stop_events_observed"] == resource && report["emergency_owned_cleanup"] != true
 	return nil
+}
+
+// finalizeSlot verifies ownership before removing and syncing the shared slot record.
+func finalizeSlot(r *hostvm.Runtime, out string) error {
+	if err := slotBinding(r, out); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(r.State, "active-vm.json")); err != nil {
+		return err
+	}
+	return hostvm.SyncDirectory(r.State)
 }
 
 // reclaimDirectory removes only the verified directory and its permitted contents.
@@ -419,13 +422,7 @@ func recoverProof(r *hostvm.Runtime, out string) error {
 					return failure("NATIVE_PROOF_UNSTARTED_SCOPE_INVALID")
 				}
 			}
-			if err = slotBinding(r, out); err != nil {
-				return err
-			}
-			if err = os.Remove(filepath.Join(r.State, "active-vm.json")); err != nil {
-				return err
-			}
-			if err = hostvm.SyncDirectory(r.State); err != nil {
+			if err = finalizeSlot(r, out); err != nil {
 				return err
 			}
 			_, err = hostvm.WriteNew(filepath.Join(out, "recovery-results.json"), object{"schema": 1, "kind": "go_native_proof_prelaunch_recovery", "passed": false, "bootstrap_not_started": true, "global_slot_finalized": true, "raw_allocation_bytes": 0})
@@ -485,12 +482,8 @@ func intentConfig(r *hostvm.Runtime, intent, config object) bool {
 	case "go_native_proof_intent":
 		return fixedConfig(r, config)
 	case "go_native_resource_intent":
-		base := object{}
-		for key, value := range config {
-			if key != "fixture_resource_fault" {
-				base[key] = value
-			}
-		}
+		base := maps.Clone(config)
+		delete(base, "fixture_resource_fault")
 		return resourceExpectations[hostvm.Str(config, "fixture_resource_fault")] != nil && fixedConfig(r, base)
 	}
 	return false

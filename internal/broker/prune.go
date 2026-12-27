@@ -80,8 +80,7 @@ func (b *Broker) pruneJob(ctx context.Context, id string, cutoff time.Time, sche
 		return err
 	}
 	j, err := readJob(ctx, b.db, id)
-	var missing *Error
-	if errors.As(err, &missing) && missing.Code == "NOT_FOUND" {
+	if missing, ok := errors.AsType[*Error](err); ok && missing.Code == "NOT_FOUND" {
 		return nil
 	}
 	if err != nil {
@@ -123,8 +122,7 @@ func (b *Broker) pruneJob(ctx context.Context, id string, cutoff time.Time, sche
 	}
 	if j.InputReceipt != nil && j.InputReceipt.ContentAvailable {
 		if _, err = b.originalDeletionJob(ctx, id); err != nil {
-			var reason *Error
-			if errors.As(err, &reason) && reason.Code == "RESOURCE_BUSY" {
+			if reason, ok := errors.AsType[*Error](err); ok && reason.Code == "RESOURCE_BUSY" {
 				return nil
 			}
 			return err
@@ -145,7 +143,7 @@ func (b *Broker) pruneJob(ctx context.Context, id string, cutoff time.Time, sche
 		return err
 	}
 	// Retain the intake tombstone when deleting the job.
-	err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+	err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO tombstones(key_hash,job_id,state) SELECT key_hash,job_id,? FROM intakes WHERE job_id=?", j.Phase, id); err != nil {
 			return err
 		}
@@ -196,8 +194,7 @@ func (b *Broker) pruneOriginalLocked(ctx context.Context, j *Job, out *PruneResu
 	}
 	current, err := b.originalDeletionJob(ctx, j.JobID)
 	if err != nil {
-		var reason *Error
-		if errors.As(err, &reason) && reason.Code == "RESOURCE_BUSY" {
+		if reason, ok := errors.AsType[*Error](err); ok && reason.Code == "RESOURCE_BUSY" {
 			return false, nil
 		}
 		return false, err
@@ -223,7 +220,7 @@ func (b *Broker) pruneHistory(ctx context.Context, j Job) error {
 	}
 	for _, attempt := range old {
 		// Delete an expired scan attempt in an admitted maintenance transaction.
-		if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+		if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM attempts WHERE id=? AND job_id=?", attempt, j.JobID); err != nil {
 				return err
 			}
@@ -235,7 +232,7 @@ func (b *Broker) pruneHistory(ctx context.Context, j Job) error {
 	}
 	for removed := int64(200); removed == 200; {
 		// Remove expired rejection evidence in bounded batches.
-		if err = b.maintenanceTx(ctx, 0, func(tx *sql.Tx) error {
+		if err = b.maintenanceTx(ctx, func(tx *sql.Tx) error {
 			result, err := tx.ExecContext(ctx, "DELETE FROM rejection_evidence WHERE rowid IN (SELECT rowid FROM rejection_evidence WHERE job_id=? LIMIT 200)", j.JobID)
 			if err == nil {
 				removed, err = result.RowsAffected()

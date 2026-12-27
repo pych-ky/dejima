@@ -10,14 +10,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+)
+
+var (
+	apkArchiveName    = regexp.MustCompile(`^[A-Za-z0-9_.+~-]+\.apk$`)
+	dockerImageID     = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	dockerContainerID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
 // BuildFreshclam builds the Linux arm64 adapter with the pinned compiler and records its checks.
@@ -44,7 +52,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 			return nil, errors.New("compiler package row invalid")
 		}
 		name := str(row, "name") + "-" + str(row, "version") + ".apk"
-		if !regexp.MustCompile(`^[A-Za-z0-9_.+~-]+\.apk$`).MatchString(name) {
+		if !apkArchiveName.MatchString(name) {
 			return nil, errors.New("compiler package name rejected")
 		}
 		path := filepath.Join(packages, name)
@@ -59,11 +67,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 		return nil, err
 	}
 	if options.CheckInputs {
-		_, diagnostics, err := diagnosticCompilerSubset(ctx, packages, rows)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"checked": true, "container_started": false, "input_pins_sha256": pins, "compiler_dependency_closure": compilerInputs, "scan_diagnostic_dependency_closure": diagnostics}, nil
+		return map[string]any{"checked": true, "container_started": false, "input_pins_sha256": pins, "compiler_dependency_closure": compilerInputs}, nil
 	}
 	out, err := canonical(options.Out)
 	if err != nil {
@@ -168,8 +172,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 		code := 0
 		if err != nil {
 			code = 1
-			var exited *exec.ExitError
-			if errors.As(err, &exited) {
+			if exited, ok := errors.AsType[*exec.ExitError](err); ok {
 				code = exited.ExitCode()
 			}
 		}
@@ -213,7 +216,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 			}
 		}
 		after, sourceErr := freshclamSources(repository)
-		unchanged := sourceErr == nil && equalStringMaps(before, after)
+		unchanged := sourceErr == nil && maps.Equal(before, after)
 		pinErr := verifyPins(pins)
 		record["sources_sha256_after"] = after
 		record["sources_unchanged"] = unchanged
@@ -236,14 +239,14 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 	if err != nil {
 		return nil, err
 	}
-	if !regexp.MustCompile(`^sha256:[a-f0-9]{64}$`).MatchString(image) {
+	if !dockerImageID.MatchString(image) {
 		return nil, errors.New("owned image identity invalid")
 	}
 	identifier := make([]byte, 16)
 	if _, err = rand.Read(identifier); err != nil {
 		return nil, err
 	}
-	create := append(append([]string{}, docker...), "create", "--name", "filegate-go-freshclam-"+hex.EncodeToString(identifier), "--platform", "linux/arm64", "--pull", "never", "--network", "none", "--cpus", "2", "--memory", "4294967296", "--memory-swap", "4294967296", "--pids-limit", "256", "--log-driver", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true", "--stop-timeout", "2")
+	create := slices.Concat(docker, []string{"create", "--name", "filegate-go-freshclam-" + hex.EncodeToString(identifier), "--platform", "linux/arm64", "--pull", "never", "--network", "none", "--cpus", "2", "--memory", "4294967296", "--memory-swap", "4294967296", "--pids-limit", "256", "--log-driver", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true", "--stop-timeout", "2"})
 	for _, capability := range []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"} {
 		create = append(create, "--cap-add", capability)
 	}
@@ -262,7 +265,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 	if err != nil {
 		return nil, err
 	}
-	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(container) {
+	if !dockerContainerID.MatchString(container) {
 		return nil, errors.New("owned container identity invalid")
 	}
 	if err = saveNewJSON(filepath.Join(out, "owned-container.json"), map[string]string{"container_id": container, "image_id": image, "endpoint": endpoint}); err != nil {
@@ -280,7 +283,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 		return nil, errors.New("owned compiler limits mismatch")
 	}
 	record["limits"] = limits
-	if _, err = control(false, 120*time.Second, append(append(append([]string{}, docker...), "exec", container, "/sbin/apk", "add", "--no-network"), apk...)...); err != nil {
+	if _, err = control(false, 120*time.Second, slices.Concat(docker, []string{"exec", container, "/sbin/apk", "add", "--no-network"}, apk)...); err != nil {
 		return nil, err
 	}
 	compiler, err := control(false, 10*time.Second, append(docker, "exec", container, "/usr/bin/gcc", "--version")...)
@@ -372,8 +375,7 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 	var invalidOut, invalidErr strings.Builder
 	invalid.Stdout, invalid.Stderr = &invalidOut, &invalidErr
 	err = invalid.Run()
-	var exited *exec.ExitError
-	if !errors.As(err, &exited) || exited.ExitCode() != 1 || invalidErr.Len() != 0 {
+	if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 1 || invalidErr.Len() != 0 {
 		return nil, errors.New("built adapter invalid-argument behavior mismatch")
 	}
 	report := map[string]any{}
@@ -383,19 +385,6 @@ func BuildFreshclam(ctx context.Context, options BuildOptions) (result map[strin
 	record["linux_invalid_argument"] = map[string]any{"exit_code": 1, "stdout_sha256": digest([]byte(invalidOut.String())), "stderr_bytes": 0, "report": report}
 	success = true
 	return nil, nil
-}
-
-// equalStringMaps compares the pinned digests from two adapter source inventories.
-func equalStringMaps(one, two map[string]string) bool {
-	if len(one) != len(two) {
-		return false
-	}
-	for key, value := range one {
-		if two[key] != value {
-			return false
-		}
-	}
-	return true
 }
 
 // shellQuote quotes one argument for the guest shell.

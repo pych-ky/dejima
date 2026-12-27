@@ -79,38 +79,19 @@ func (s *controlSuite) fresh(name string) Object {
 	return Map(v, "control", "snapshot")
 }
 
-// finalReport builds a synthetic update driver completion report.
-func finalReport(snapshot Object, parameters Object) Object {
-	status, raw, wait, kind, date, guest := int64(429), "7200", int64(7200), "delta_seconds", "", fixtureUTC+10
-	if parameters != nil {
-		if value, ok := parameters["status"]; ok {
-			status = Int(Object{"v": value}, "v")
-		}
-		if value, ok := parameters["raw"].(string); ok {
-			raw = value
-		}
-		if value, ok := parameters["wait"]; ok {
-			wait = Int(Object{"v": value}, "v")
-		}
-		if value, ok := parameters["kind"].(string); ok {
-			kind = value
-		}
-		if value, ok := parameters["date"].(string); ok {
-			date = value
-		}
-		if value, ok := parameters["guest"]; ok {
-			guest = Int(Object{"v": value}, "v")
-		}
-	}
-	state := Object{}
-	maps.Copy(state, snapshot)
-	state["retry_after_utc"] = guest + wait
-	state["max_retry_after_utc"] = guest + wait
+// finalReport builds a synthetic update driver completion report with the given response fields changed.
+func finalReport(snapshot Object, changes Object) Object {
+	response := Object{"http_status": 429, "guest_utc": fixtureUTC + 10, "retry_after_kind": "delta_seconds", "retry_after_raw": "7200", "date_raw": "", "wait_seconds": 7200}
+	maps.Copy(response, changes)
+	retryAfter := Int(response, "guest_utc") + Int(response, "wait_seconds")
+	state := maps.Clone(snapshot)
+	state["retry_after_utc"] = retryAfter
+	state["max_retry_after_utc"] = retryAfter
 	definitions := []any{}
 	for i := range 3 {
 		definitions = append(definitions, Object{"definition": fmt.Sprint("fixture_", i), "status": "not_requested_cooldown_or_invalid", "origin_confirmed": false, "artifact_verified": false})
 	}
-	return Object{"schema_version": 1, "update_id": "update_a", "base_generation": 0, "engine": "1.4.7", "adapter": "filegate-freshclam-1.4.7-v1", "final": true, "all_network_requests_finished": true, "control_complete": true, "control_snapshot": state, "reason_code": "UPDATE_COOLDOWN", "snapshot_sha256": Digest(Encoded(state)), "request_count": 1, "response_count": 1, "dat_save_attempts": 1, "dat_save_failures": 0, "response": Object{"http_status": status, "guest_utc": guest, "retry_after_kind": kind, "retry_after_raw": raw, "date_raw": date, "wait_seconds": wait}, "definitions": definitions, "all_required_origin_confirmations": false, "all_required_artifacts_verified": false, "fixture_only": true, "host_deadline_and_adoption_not_evaluated": true, "adapter_library_sha256": fixtureLibrary}
+	return Object{"schema_version": 1, "update_id": "update_a", "base_generation": 0, "engine": "1.4.7", "adapter": "filegate-freshclam-1.4.7-v1", "final": true, "all_network_requests_finished": true, "control_complete": true, "control_snapshot": state, "reason_code": "UPDATE_COOLDOWN", "snapshot_sha256": Digest(Encoded(state)), "request_count": 1, "response_count": 1, "dat_save_attempts": 1, "dat_save_failures": 0, "response": response, "definitions": definitions, "all_required_origin_confirmations": false, "all_required_artifacts_verified": false, "fixture_only": true, "host_deadline_and_adoption_not_evaluated": true, "adapter_library_sha256": fixtureLibrary}
 }
 
 // runUpdateControl verifies the update control transitions with fixture stores.
@@ -119,9 +100,7 @@ func runUpdateControl(h *Harness) {
 	Must(os.Mkdir(filepath.Join(h.Out, "stores"), 0700))
 	if h.Driver == "" {
 		h.Driver = filepath.Join(h.Out, "update-driver")
-		r := Execute(h.Root, []string{"go", "build", "-trimpath", "-buildvcs=false", "-o", h.Driver, "./experiments/product/update_driver"}, nil, 3*time.Minute)
-		Write(filepath.Join(h.Out, "driver-build.log"), append(r.Stdout, r.Stderr...))
-		h.Check("driver_build", r.ExitCode == 0)
+		h.goBuild(h.Root, h.Driver, "./experiments/product/update_driver", "driver-build.log", "driver_build", 3*time.Minute)
 	}
 	h.Record["scope"] = "Go fixed-adapter control/SQLite/process/clock synthetic E2E; no VM, network or product adoption"
 	h.Record["driver_sha256"] = FileDigest(h.Driver)
@@ -137,12 +116,12 @@ func runUpdateControl(h *Harness) {
 	s.check("restoration_preserves_snapshot", Get(restored, "restore_request", "control_snapshot"), seed)
 	s.check("restoration_generation", Get(restored, "restore_request", "base_generation"), 0)
 	cooldowns := []struct {
-		name       string
-		parameters Object
-		expected   int64
-	}{{"delta", nil, 7200}, {"fallback429", Object{"raw": "", "wait": 14400, "kind": "fallback"}, 14400}, {"fallback403", Object{"status": 403, "raw": "", "wait": 86400, "kind": "fallback"}, 86400}, {"long403", Object{"status": 403, "raw": "172800", "wait": 172800}, 172800}, {"long429", Object{"raw": "864000", "wait": 864000}, 864000}, {"guest_ahead", Object{"guest": fixtureUTC + 864000}, 7200}, {"guest_behind", Object{"guest": fixtureUTC - 864000}, 7200}, {"http_date", Object{"raw": "Fri, 15 Jan 2027 10:00:00 GMT", "wait": 7200, "kind": "http_date", "date": "Fri, 15 Jan 2027 08:00:00 GMT"}, 7200}}
+		name     string
+		response Object
+		expected int64
+	}{{"delta", nil, 7200}, {"fallback429", Object{"retry_after_raw": "", "wait_seconds": 14400, "retry_after_kind": "fallback"}, 14400}, {"fallback403", Object{"http_status": 403, "retry_after_raw": "", "wait_seconds": 86400, "retry_after_kind": "fallback"}, 86400}, {"long403", Object{"http_status": 403, "retry_after_raw": "172800", "wait_seconds": 172800}, 172800}, {"long429", Object{"retry_after_raw": "864000", "wait_seconds": 864000}, 864000}, {"guest_ahead", Object{"guest_utc": fixtureUTC + 864000}, 7200}, {"guest_behind", Object{"guest_utc": fixtureUTC - 864000}, 7200}, {"http_date", Object{"retry_after_raw": "Fri, 15 Jan 2027 10:00:00 GMT", "retry_after_kind": "http_date", "date_raw": "Fri, 15 Jan 2027 08:00:00 GMT"}, 7200}}
 	for _, test := range cooldowns {
-		payload := finalReport(s.fresh(test.name), test.parameters)
+		payload := finalReport(s.fresh(test.name), test.response)
 		value := s.invoke(test.name, "final", elapsed(10, Object{"update_id": "update_a", "report": payload}))
 		s.check(test.name+"_host_wait", []any{value["reason"], Get(value, "control", "remaining_seconds"), Get(value, "control", "active_update_id")}, []any{nil, test.expected, "update_a"})
 		s.invoke(test.name, "stopped", elapsed(10, Object{"update_id": "update_a", "cleaned": true}))
@@ -194,15 +173,13 @@ func runUpdateControl(h *Harness) {
 	s.check("wall_rollback_does_not_reset_continuous_wait", []any{Get(first, "control", "remaining_seconds"), Get(second, "control", "remaining_seconds"), Get(second, "control", "continuous_remaining_seconds")}, []any{7205, 7204, 7189})
 	v = s.invoke("wall_back", "recover", Object{"clock": fixtureClock(fixtureUTC+100000, 0, fixtureBootB)})
 	s.check("reboot_preserves_longer_wall_wait", []any{Get(v, "control", "remaining_seconds"), Get(v, "control", "continuous_remaining_seconds")}, []any{7204, 7204})
-	for i, name := range []string{"origin_without_requests", "origin_count_exceeds_responses"} {
+	for responses, name := range []string{"origin_without_requests", "origin_count_exceeds_responses"} {
 		seed = s.fresh(name)
-		responses := int64(i)
-		status, guest := int64(0), int64(0)
+		response := Object{"http_status": 0, "guest_utc": 0, "retry_after_raw": "", "wait_seconds": 0, "retry_after_kind": "fallback"}
 		if responses > 0 {
-			status = 200
-			guest = fixtureUTC + 10
+			response["http_status"], response["guest_utc"] = 200, fixtureUTC+10
 		}
-		payload := finalReport(seed, Object{"status": status, "raw": "", "wait": 0, "kind": "fallback", "guest": guest})
+		payload := finalReport(seed, response)
 		payload["control_snapshot"] = seed
 		payload["snapshot_sha256"] = Digest(Encoded(seed))
 		payload["reason_code"] = nil
@@ -261,12 +238,11 @@ func runUpdateControl(h *Harness) {
 	s.check("stale_definition_after_24h", s.invoke("freshness", "read", elapsed(86401, nil))["definition_fresh"], false)
 	s.check("freshness_not_trusted_across_boot", s.invoke("freshness", "read", Object{"clock": fixtureClock(fixtureUTC+86401, 0, fixtureBootB)})["definition_fresh"], false)
 	s.fresh("stored_corruption")
-	db, err := sql.Open("sqlite3", filepath.Join(h.Out, "stores/stored_corruption.sqlite"))
-	Must(err)
-	var stored []byte
-	Must(db.QueryRow("SELECT data FROM update_control").Scan(&stored))
-	control := Decode(stored)
+	stored := filepath.Join(h.Out, "stores/stored_corruption.sqlite")
+	control := Map(dataRows(stored, "SELECT data FROM update_control")[0])
 	delete(control, "generation")
+	db, err := sql.Open("sqlite3", stored)
+	Must(err)
 	_, err = db.Exec("UPDATE update_control SET data=?", Encoded(control))
 	Must(err)
 	Must(db.Close())

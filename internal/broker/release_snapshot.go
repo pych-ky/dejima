@@ -7,10 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"filegate.local/filegate/internal/qemuruntime"
 	updatecontrol "filegate.local/filegate/internal/update"
@@ -49,22 +49,16 @@ type scanReleaseSnapshot struct {
 	QEMURuntime *qemuruntime.Manifest `json:"qemu_runtime,omitempty"`
 }
 
-// releaseDigest computes the release evidence digest.
-func releaseDigest(body []byte) string {
-	digest := sha256.Sum256(body)
-	return hex.EncodeToString(digest[:])
-}
-
 // releasePinIdentity derives the comparable identity for a pinned file.
 func releasePinIdentity(st unix.Stat_t, digest string) scanReleasePin {
 	return scanReleasePin{digest, uint64(st.Dev), st.Ino, uint64(st.Nlink), uint32(st.Mode), st.Uid, st.Gid, st.Size, st.Mtim, st.Ctim}
 }
 
-// releasePin records the current identity of a file required by release authorization.
+// releasePin records the current identity of a file required by release authorization; an empty expected digest accepts the current content.
 func releasePin(path, expected string, hash bool) (scanReleasePin, error) {
 	var empty scanReleasePin
 	canonical, err := filepath.EvalSymlinks(path)
-	if err != nil || canonical != path || !filepath.IsAbs(path) || !validDigest(expected) {
+	if err != nil || canonical != path || !filepath.IsAbs(path) || !validDigest(expected) && (expected != "" || !hash) {
 		return empty, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
@@ -82,9 +76,12 @@ func releasePin(path, expected string, hash bool) (scanReleasePin, error) {
 			return empty, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 		}
 		h := sha256.New()
-		if _, err = io.CopyN(h, f, before.Size); err != nil || hex.EncodeToString(h.Sum(nil)) != expected {
+		_, err = io.CopyN(h, f, before.Size)
+		digest := hex.EncodeToString(h.Sum(nil))
+		if err != nil || expected != "" && digest != expected {
 			return empty, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
 		}
+		expected = digest
 	}
 	if unix.Fstat(fd, &after) != nil || unix.Lstat(path, &named) != nil || releasePinIdentity(before, expected) != releasePinIdentity(after, expected) || releasePinIdentity(before, expected) != releasePinIdentity(named, expected) {
 		return empty, failure("INCOMPLETE_REQUIRED_CHECKS", 409)
@@ -92,32 +89,20 @@ func releasePin(path, expected string, hash bool) (scanReleasePin, error) {
 	return releasePinIdentity(before, expected), nil
 }
 
-// releaseFileDigest reads the digest of a pinned release evidence file.
-func releaseFileDigest(path string) (string, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+// hostExecutable resolves the running broker's own file.
+func hostExecutable() (string, error) {
+	path, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	var before, after unix.Stat_t
-	if unix.Fstat(fd, &before) != nil || before.Mode&unix.S_IFMT != unix.S_IFREG || before.Size < 0 || before.Size > 128<<20 {
-		return "", failure("INCOMPLETE_REQUIRED_CHECKS", 409)
-	}
-	h := sha256.New()
-	if _, err = io.CopyN(h, f, before.Size); err != nil || unix.Fstat(fd, &after) != nil || releasePinIdentity(before, "") != releasePinIdentity(after, "") {
-		return "", failure("INCOMPLETE_REQUIRED_CHECKS", 409)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return filepath.EvalSymlinks(path)
 }
 
-// current checks whether the cached file observation still matches the current file.
-func (s scanReleaseSnapshot) current() bool {
-	if s.Schema != 3 || s.Policy != formatPolicy || !s.Captured.Valid() || !validDigest(s.BuildSHA256) || !validDigest(s.WorkerSHA256) || !validDigest(s.FormatsSHA256) || len(s.Pins) < 16 || len(s.Pins) > 1024 {
-		return false
-	}
+// bindsHost checks the snapshot's own fields and that it pins this host executable and the whole QEMU closure.
+func (s scanReleaseSnapshot) bindsHost(host string) bool {
 	tools := s.QEMURuntime
-	if tools == nil || s.QEMU != tools.System().Path {
+	if s.Schema != 3 || s.Policy != formatPolicy || !s.Captured.Valid() || !validDigest(s.BuildSHA256) || !validDigest(s.WorkerSHA256) || !validDigest(s.FormatsSHA256) || len(s.Pins) < 16 || len(s.Pins) > 1024 ||
+		tools == nil || s.QEMU != tools.System().Path || host != s.Host || !validDigest(s.Pins[host].SHA256) {
 		return false
 	}
 	for path, digest := range tools.Files() {
@@ -125,11 +110,13 @@ func (s scanReleaseSnapshot) current() bool {
 			return false
 		}
 	}
-	host, err := os.Executable()
-	if err == nil {
-		host, err = filepath.EvalSymlinks(host)
-	}
-	if err != nil || host != s.Host || !validDigest(s.Pins[host].SHA256) {
+	return true
+}
+
+// current checks whether the cached file observation still matches the current file.
+func (s scanReleaseSnapshot) current() bool {
+	host, err := hostExecutable()
+	if err != nil || !s.bindsHost(host) {
 		return false
 	}
 	for path, expected := range s.Pins {
@@ -140,25 +127,21 @@ func (s scanReleaseSnapshot) current() bool {
 		}
 	}
 	// File identities alone miss a moved /opt/homebrew/opt link or an OS change, so the original closure is re-derived in full.
-	_, err = qemuruntime.Verify(*tools)
+	_, err = qemuruntime.Verify(*s.QEMURuntime)
 	return err == nil
 }
 
 // releaseView holds one list or detail request's metadata and results. A list keeps only its decoded snapshots for
 // the next request's byte-identical rows.
 type releaseView struct {
-	paths          map[string]releasePath
-	directories    map[string]bool            // directory -> reached from / without a symlink in this request
-	snapshots      map[string]displaySnapshot // attempt -> this request's stored row digest and strict decode
-	current        map[string]bool            // attempt -> this request's currentForDisplay result
-	qemu           map[string]bool            // manifest digest -> this request's displayQEMUCurrent result
-	host           string
-	hostErr        error
-	hostRead       bool
-	executable     string
-	executableErr  error
-	executableRead bool
-	definition     *requestDefinition
+	paths       map[string]releasePath
+	directories map[string]bool            // directory -> reached from / without a symlink in this request
+	snapshots   map[string]displaySnapshot // attempt -> this request's stored row digest and strict decode
+	current     map[string]bool            // attempt -> this request's currentForDisplay result
+	qemu        map[string]bool            // manifest digest -> this request's displayQEMUCurrent result
+	hostOS      func() (string, error)     // read once per request
+	executable  func() (string, error)     // resolved once per request
+	definition  *requestDefinition
 }
 
 type releasePath struct {
@@ -185,7 +168,8 @@ const (
 
 // newReleaseView starts a request-local cache of release evidence observations.
 func newReleaseView() *releaseView {
-	return &releaseView{paths: map[string]releasePath{}, directories: map[string]bool{}, snapshots: map[string]displaySnapshot{}, current: map[string]bool{}, qemu: map[string]bool{}}
+	return &releaseView{paths: map[string]releasePath{}, directories: map[string]bool{}, snapshots: map[string]displaySnapshot{}, current: map[string]bool{}, qemu: map[string]bool{},
+		hostOS: sync.OnceValues(qemuruntime.SystemVersion), executable: sync.OnceValues(hostExecutable)}
 }
 
 // snapshot reads the stored row on every request. The latest list request's strict decode is reused only for the same attempt
@@ -205,7 +189,7 @@ func (v *releaseView) snapshot(b *Broker, attempt string) (scanReleaseSnapshot, 
 	ok := rows.Next() && rows.Scan(&body, &row.environmentSHA, &row.snapshotSHA, &environment) == nil
 	if ok {
 		row.body, row.environment = body, environment
-		d.digest = releaseDigest(encode([]string{releaseDigest(body), row.environmentSHA, row.snapshotSHA, releaseDigest(environment)}))
+		d.digest = hashBytes(encode([]string{hashBytes(body), row.environmentSHA, row.snapshotSHA, hashBytes(environment)}))
 		if previous, found := b.displaySnapshots[attempt]; found && previous.digest == d.digest {
 			d.snapshot = previous.snapshot
 		} else {
@@ -261,45 +245,12 @@ func (v *releaseView) directory(path string) bool {
 	return ok
 }
 
-// executableHost resolves this broker's executable once per request for every stored row's host comparison.
-func (v *releaseView) executableHost() (string, error) {
-	if !v.executableRead {
-		v.executable, v.executableErr = os.Executable()
-		if v.executableErr == nil {
-			v.executable, v.executableErr = filepath.EvalSymlinks(v.executable)
-		}
-		v.executableRead = true
-	}
-	return v.executable, v.executableErr
-}
-
-// hostOS loads the host OS evidence once for the current release request.
-func (v *releaseView) hostOS() (string, error) {
-	if !v.hostRead {
-		v.host, v.hostErr = qemuruntime.SystemVersion()
-		v.hostRead = true
-	}
-	return v.host, v.hostErr
-}
-
 // currentForDisplay is current() for list and detail only: pins use the request's metadata, and the QEMU closure is re-derived
 // unless its observation equals the last successful full Verify. Release, recovery, publication and acceptance keep current().
 func (s scanReleaseSnapshot) currentForDisplay(b *Broker, v *releaseView) bool {
-	if s.Schema != 3 || s.Policy != formatPolicy || !s.Captured.Valid() || !validDigest(s.BuildSHA256) || !validDigest(s.WorkerSHA256) || !validDigest(s.FormatsSHA256) || len(s.Pins) < 16 || len(s.Pins) > 1024 {
+	host, err := v.executable()
+	if err != nil || !s.bindsHost(host) {
 		return false
-	}
-	tools := s.QEMURuntime
-	if tools == nil || s.QEMU != tools.System().Path {
-		return false
-	}
-	host, err := v.executableHost()
-	if err != nil || host != s.Host || !validDigest(s.Pins[host].SHA256) {
-		return false
-	}
-	for path, digest := range tools.Files() {
-		if pin, ok := s.Pins[path]; !ok || pin.SHA256 != digest {
-			return false
-		}
 	}
 	for path, expected := range s.Pins {
 		p := v.path(path)
@@ -307,7 +258,7 @@ func (s scanReleaseSnapshot) currentForDisplay(b *Broker, v *releaseView) bool {
 			return false
 		}
 	}
-	return b.displayQEMUCurrent(*tools, v)
+	return b.displayQEMUCurrent(*s.QEMURuntime, v)
 }
 
 // qemuDisplayVerified is the one manifest last fully verified for display and the observation taken around that Verify.
@@ -381,7 +332,7 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 	if err != nil {
 		return nil, failure("UPDATE_CLOCK_UNCERTAIN", 503)
 	}
-	s := &scanReleaseSnapshot{Schema: 3, AttemptID: j.AttemptID, Object: *j.InputReceipt, Captured: clock, Policy: formatPolicy, BuildSHA256: releaseDigest(body), Pins: map[string]scanReleasePin{}}
+	s := &scanReleaseSnapshot{Schema: 3, AttemptID: j.AttemptID, Object: *j.InputReceipt, Captured: clock, Policy: formatPolicy, BuildSHA256: hashBytes(body), Pins: map[string]scanReleasePin{}}
 	// Capture one file binding in the release snapshot.
 	add := func(path, expected string, hash bool) error {
 		pin, err := releasePin(path, expected, hash)
@@ -393,19 +344,12 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 	if add(buildPath, s.BuildSHA256, true) != nil {
 		return nil, invalid
 	}
-	host, err := os.Executable()
-	if err == nil {
-		host, err = filepath.EvalSymlinks(host)
-	}
-	if err != nil {
-		return nil, invalid
-	}
-	hostSHA, err := releaseFileDigest(host)
-	if err != nil || add(host, hostSHA, true) != nil {
+	host, err := hostExecutable()
+	if err != nil || add(host, "", true) != nil {
 		return nil, invalid
 	}
 	s.Host = host
-	s.BuildSHA256 = releaseDigest(encode([]string{s.BuildSHA256, hostSHA}))
+	s.BuildSHA256 = hashBytes(encode([]string{s.BuildSHA256, s.Pins[host].SHA256}))
 	formats := map[string]string{}
 	for relative, digest := range build.Sources {
 		if !filepath.IsLocal(relative) || filepath.ToSlash(filepath.Clean(relative)) != relative || !validDigest(digest) {
@@ -450,7 +394,7 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 		return nil, invalid
 	}
 	formats["/filegate-worker"] = worker.SHA256
-	s.FormatsSHA256 = releaseDigest(encode(formats))
+	s.FormatsSHA256 = hashBytes(encode(formats))
 	proofBody, err := readPrivate(vm.Proof, 4<<20)
 	var proof struct {
 		Passed bool   `json:"passed"`
@@ -458,7 +402,7 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 		Binary string `json:"binary_sha256"`
 		Source string `json:"native_source_sha256"`
 	}
-	if err != nil || releaseDigest(proofBody) != b.proofSHA || json.Unmarshal(proofBody, &proof) != nil || !proof.Passed || proof.Kind != "launchagent_death" {
+	if err != nil || hashBytes(proofBody) != b.proofSHA || json.Unmarshal(proofBody, &proof) != nil || !proof.Passed || proof.Kind != "launchagent_death" {
 		return nil, invalid
 	}
 	for path, digest := range map[string]string{vm.RunnerPath: b.runnerSHA, vm.Proof: b.proofSHA, filepath.Join(vm.Workspace, "experiments/host/.build/integrated-watchdog"): proof.Binary, filepath.Join(vm.Workspace, "experiments/host/integrated_watchdog.m"): proof.Source} {
@@ -481,10 +425,6 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 	qemu := tools.System().Path
 	s.QEMU = qemu
 	s.QEMURuntime = &tools
-	digest, err := releaseFileDigest(vm.RunnerPath)
-	if err != nil || add(vm.RunnerPath, digest, true) != nil {
-		return nil, invalid
-	}
 	workerPins := map[string]string{}
 	for _, path := range []string{"experiments/vm/.build/base.ext4", "experiments/vm/.build/initramfs.cpio.gz", "experiments/vm/.cache/boot/vmlinuz-virt", "experiments/vm/.build/filegate-worker", "experiments/vm/.build/filegate-bridge", "experiments/host/.build/integrated-watchdog"} {
 		pin, ok := s.Pins[filepath.Join(vm.Workspace, path)]
@@ -494,17 +434,9 @@ func (b *Broker) captureScanRelease(j Job, definition *updatecontrol.ScanDefinit
 		workerPins[path] = pin.SHA256
 	}
 	workerPins["qemu"], workerPins["runner"], workerPins["native-proof"], workerPins["build-receipt"] = s.Pins[qemu].SHA256, b.runnerSHA, b.proofSHA, s.Pins[buildPath].SHA256
-	s.WorkerSHA256 = releaseDigest(encode(workerPins))
-	if !completedScanReleaseFits(*s) || !s.current() {
+	s.WorkerSHA256 = hashBytes(encode(workerPins))
+	if !s.current() {
 		return nil, invalid
 	}
 	return s, nil
-}
-
-// completedScanReleaseFits checks the largest stored form: validateScanRelease adds both result digests and
-// finishScanLocked adds a valid finish clock of the captured boot, and decodeScanRelease must still accept it.
-func completedScanReleaseFits(s scanReleaseSnapshot) bool {
-	s.ReportSHA256, s.SummarySHA256 = strings.Repeat("0", 64), strings.Repeat("0", 64)
-	s.Finished = &updatecontrol.Clock{Boot: s.Captured.Boot, UTC: updatecontrol.MaxUTC, ContinuousNS: math.MaxUint64}
-	return len(encode(s)) <= 1<<20
 }

@@ -49,13 +49,7 @@ func (b *Broker) startUpdateLocked(now updatecontrol.Clock) (string, error) {
 	id := newID("update")
 	_, attempt, err := u.store.BeginRuntime(u.runtime, filepath.Join(root, id), id, now, b.updateStartAdmission)
 	if err != nil {
-		if updateError, ok := errors.AsType[updatecontrol.Error](err); ok {
-			return "", failure(string(updateError), 503)
-		}
-		if _, ok := errors.AsType[*Error](err); ok {
-			return "", err
-		}
-		return "", storageError()
+		return "", updateFailure(err)
 	}
 	if attempt.ID != id {
 		return attempt.ID, nil
@@ -104,38 +98,28 @@ func (b *Broker) executeUpdate(ctx context.Context, run *updateRun) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if result.StopConfirmed && !result.CleanupConfirmed && executionErr == nil {
-		if b.closed {
-			executionErr = updatecontrol.Error("INTERRUPTED")
-		} else if ctx.Err() != nil {
-			executionErr = context.Cause(ctx)
-		} else if err := b.pressureGateLocked(); err != nil {
-			executionErr = err
-		}
-	}
-	if result.StopConfirmed && !result.CleanupConfirmed && executionErr == nil {
-		_, executionErr = u.store.AdoptRuntime(ctx, u.runtime, run.id)
+	if result.StopConfirmed && !result.CleanupConfirmed {
 		if executionErr == nil {
-			result.CleanupConfirmed = true
+			if b.closed {
+				executionErr = updatecontrol.Error("INTERRUPTED")
+			} else if ctx.Err() != nil {
+				executionErr = context.Cause(ctx)
+			} else if executionErr = b.pressureGateLocked(); executionErr == nil {
+				_, executionErr = u.store.AdoptRuntime(ctx, u.runtime, run.id)
+			}
 		}
-	}
-	if result.StopConfirmed && !result.CleanupConfirmed && executionErr != nil {
-		_ = u.store.AbortRuntime(u.runtime, run.id, updateFailureReason(executionErr))
-		cleaned, cleanupErr := u.store.RecoverRuntime(u.runtime, run.id)
-		if cleanupErr == nil {
-			result = cleaned
+		if executionErr != nil {
+			_ = u.store.AbortRuntime(u.runtime, run.id, updateFailureReason(executionErr))
+			if cleaned, err := u.store.RecoverRuntime(u.runtime, run.id); err == nil {
+				result = cleaned
+			}
 		}
 	}
 	u.active = nil
 	if !result.StopConfirmed {
 		b.recoveryBlocked = true
 	}
-	now, err := updatecontrol.ReadClock()
-	if err != nil {
-		b.recoveryBlocked = true
-		return
-	}
-	control, err := u.store.Read(now)
+	control, err := u.readControl()
 	if err != nil {
 		b.recoveryBlocked = true
 		return

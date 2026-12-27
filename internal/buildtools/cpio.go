@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -57,7 +57,7 @@ func RootCPIO(root, output string) error {
 	}); err != nil {
 		return err
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	file, err := os.OpenFile(output, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -65,18 +65,13 @@ func RootCPIO(root, output string) error {
 	defer file.Close()
 	archive := gzip.NewWriter(file)
 	defer archive.Close()
-	archive.Header.ModTime = archive.Header.ModTime.UTC()
 	for i, path := range names {
 		info, err := os.Lstat(path)
 		if err != nil {
-			archive.Close()
-			file.Close()
 			return err
 		}
 		name, err := filepath.Rel(root, path)
 		if err != nil {
-			archive.Close()
-			file.Close()
 			return err
 		}
 		name = filepath.ToSlash(name)
@@ -104,8 +99,6 @@ func RootCPIO(root, output string) error {
 			source = opened
 			size = info.Size()
 		default:
-			archive.Close()
-			file.Close()
 			return fmt.Errorf("unsupported initramfs inode: %s", name)
 		}
 		err = cpioEntry(archive, name, mode, source, size, i+1)
@@ -113,8 +106,6 @@ func RootCPIO(root, output string) error {
 			opened.Close()
 		}
 		if err != nil {
-			archive.Close()
-			file.Close()
 			return err
 		}
 	}

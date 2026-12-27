@@ -11,14 +11,10 @@ type urlIntake struct {
 
 // startNextURLLocked starts the next queued URL input when its acquisition slot is free.
 func (b *Broker) startNextURLLocked() {
-	if b.closed || b.recoveryBlocked || len(b.active) != 0 || len(b.urlQueue) == 0 {
-		return
-	}
-	if b.pressureGateLocked() != nil {
+	if b.closed || b.recoveryBlocked || len(b.active) != 0 || len(b.urlQueue) == 0 || b.pressureGateLocked() != nil {
 		return
 	}
 	next := b.urlQueue[0]
-	b.urlQueue[0] = urlIntake{}
 	b.urlQueue = b.urlQueue[1:]
 	next.job.Phase = "ACQUIRING"
 	next.job.IntakeStatus = "ACQUIRING"

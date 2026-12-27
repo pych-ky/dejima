@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,14 +72,9 @@ func runIdle(h *Harness) {
 	r = Execute(h.Root, []string{"go", "version"}, nil, 5*time.Second)
 	h.Record["go"] = strings.TrimSpace(string(r.Stdout))
 	extra := []string{}
-	configured := false
-	for _, name := range []string{"vm-runner", "vm-workspace", "vm-proof"} {
-		if h.Paths[name] != "" {
-			configured = true
-		}
-	}
-	for _, name := range []string{"vm-runner", "vm-workspace", "vm-proof"} {
-		if configured {
+	configured := h.Paths["vm-runner"]+h.Paths["vm-workspace"]+h.Paths["vm-proof"] != ""
+	if configured {
+		for _, name := range []string{"vm-runner", "vm-workspace", "vm-proof"} {
 			h.Check("idle_"+name+"_provided", h.Paths[name] != "")
 			extra = append(extra, "--"+name, h.Paths[name])
 		}
@@ -94,54 +90,17 @@ func runIdle(h *Harness) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	Must(cmd.Start())
-	stopped := false
-	var mcpOutput []byte
-	// Stop the owned MCP process and record its output on exit.
-	defer func() {
-		if stopped {
-			return
-		}
-		_ = stdin.Close()
-		done := make(chan error, 1)
-		// Collect the owned MCP process exit status.
-		go func() { done <- cmd.Wait() }()
-		select {
-		case err := <-done:
-			stopped = true
-			h.Check("mcp_stopped", err == nil && stderr.Len() == 0)
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-			stopped = true
-			panic(Failure{"mcp_stop_timeout"})
-		}
-		h.Record["all_processes_stopped"] = h.Process == nil && stopped
-		h.Record["mcp_output_sha256"] = Digest(append(mcpOutput, stderr.Bytes()...))
-	}()
+	// Reap the MCP process if the measurement stops early.
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	_, err = stdin.Write(append(Encoded(MCPInit()[0]), '\n'))
 	Must(err)
 	reader := bufio.NewReader(stdout)
-	response := make(chan []byte, 1)
-	// Read the MCP initialization reply.
-	go func() {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			response <- nil
-		} else {
-			response <- line
-		}
-	}()
-	select {
-	case raw := <-response:
-		if raw == nil {
-			panic(Failure{"mcp_initialize_failed"})
-		}
-		mcpOutput = append(mcpOutput, raw...)
-		reply := Decode(raw)
-		h.Check("mcp_initialized", Int(reply, "id") == 1 && reply["result"] != nil)
-	case <-time.After(5 * time.Second):
-		panic(Failure{"mcp_initialize_timeout"})
-	}
+	limit := killAfter(cmd, 5*time.Second)
+	initialized, err := reader.ReadBytes('\n')
+	limit.Stop()
+	Must(err)
+	reply := Decode(initialized)
+	h.Check("mcp_initialized", Int(reply, "id") == 1 && reply["result"] != nil)
 	_, err = stdin.Write(append(Encoded(MCPInit()[1]), '\n'))
 	Must(err)
 	owners := []int{h.Process.Process.Pid, cmd.Process.Pid}
@@ -193,9 +152,7 @@ func runIdle(h *Harness) {
 	for _, row := range samples {
 		rss := Int(row, "rss_total_bytes")
 		totalRSS += rss
-		if rss > maxRSS {
-			maxRSS = rss
-		}
+		maxRSS = max(maxRSS, rss)
 	}
 	measurement := Object{"elapsed_seconds": elapsed, "cpu_seconds": cpu, "cpu_percent_one_core": 100 * cpu / elapsed, "rss_max_bytes": maxRSS, "rss_mean_bytes": float64(totalRSS) / float64(len(samples)), "samples": len(samples), "warmup_seconds": 5, "cpu_counter_resolution_seconds": 0.01, "ui_open": false}
 	h.Record["measurement"] = measurement
@@ -205,36 +162,12 @@ func runIdle(h *Harness) {
 	status, jobs := h.Request("GET", "/v1/jobs", nil, nil, nil)
 	h.Check("no_jobs_created", status == 200 && len(List(jobs, "jobs")) == 0)
 	Must(stdin.Close())
-	type remainingResult struct {
-		body []byte
-		err  error
-	}
-	readDone := make(chan remainingResult, 1)
-	// Read the remaining MCP output before the child exits.
-	go func() { body, err := io.ReadAll(reader); readDone <- remainingResult{body, err} }()
-	select {
-	case result := <-readDone:
-		Must(result.err)
-		mcpOutput = append(mcpOutput, result.body...)
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		<-readDone
-		panic(Failure{"mcp_stop_timeout"})
-	}
-	done := make(chan error, 1)
-	// Collect the owned MCP process exit status.
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		stopped = true
-		h.Check("mcp_stopped", err == nil && stderr.Len() == 0)
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-		stopped = true
-		panic(Failure{"mcp_stop_timeout"})
-	}
+	limit = killAfter(cmd, 10*time.Second)
+	remaining, err := io.ReadAll(reader)
+	Must(err)
+	h.Check("mcp_stopped", cmd.Wait() == nil && stderr.Len() == 0)
+	limit.Stop()
 	h.Stop(false)
 	h.Record["all_processes_stopped"] = true
-	h.Record["mcp_output_sha256"] = Digest(append(mcpOutput, stderr.Bytes()...))
+	h.Record["mcp_output_sha256"] = Digest(slices.Concat(initialized, remaining, stderr.Bytes()))
 }

@@ -15,7 +15,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// This experiment fixes path comparison semantics before the ZIP validator exists.
+// main records how Unicode normalization and case folding compare ZIP paths.
 func main() {
 	out := flag.String("out", "", "new artifact directory")
 	flag.Parse()

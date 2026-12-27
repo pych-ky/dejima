@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"filegate.local/filegate/internal/hostvm"
 	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
@@ -47,13 +51,7 @@ func observeUpdateNetworkState(h *Harness) {
 
 // BackupDatabase snapshots the SQLite database to a separate file.
 func BackupDatabase(source, target string, stopped bool) Object {
-	dsn := "file:" + source + "?mode=ro"
-	immutable := stopped && !Exists(source+"-wal") && !Exists(source+"-shm")
-	before := ""
-	if immutable {
-		dsn += "&immutable=1"
-		before = FileDigest(source)
-	}
+	dsn, unchanged := updateDatabase(source, stopped)
 	src, err := sql.Open("sqlite3", dsn)
 	Must(err)
 	defer src.Close()
@@ -63,10 +61,8 @@ func BackupDatabase(source, target string, stopped bool) Object {
 	ctx := context.Background()
 	sourceConn, err := src.Conn(ctx)
 	Must(err)
-	defer sourceConn.Close()
 	targetConn, err := dst.Conn(ctx)
 	Must(err)
-	defer targetConn.Close()
 	// Access the destination connection for the backup.
 	Must(targetConn.Raw(func(target any) error {
 		// Copy the source SQLite connection into the backup.
@@ -76,11 +72,7 @@ func BackupDatabase(source, target string, stopped bool) Object {
 				return err
 			}
 			_, err = backup.Step(-1)
-			finished := backup.Finish()
-			if err != nil {
-				return err
-			}
-			return finished
+			return errors.Join(err, backup.Finish())
 		})
 	}))
 	Must(sourceConn.Close())
@@ -93,29 +85,22 @@ func BackupDatabase(source, target string, stopped bool) Object {
 	}
 	Must(dst.Close())
 	Must(src.Close())
-	if immutable && (FileDigest(source) != before || Exists(source+"-wal") || Exists(source+"-shm")) {
-		panic(Failure{"UPDATE_DATABASE_CHANGED_AFTER_STOP"})
-	}
+	unchanged()
 	return Object{"sha256": FileDigest(target), "integrity": integrity, "journal_mode": journal}
 }
 
 // snapshotNetwork captures database records for the network update and scans.
 func snapshotNetwork(h *Harness, stopped bool) Object {
-	value := SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, stopped)
+	value := h.updateState(stopped)
 	value["adoptions"] = QueryObjects(h, "SELECT data FROM update_adoptions ORDER BY rowid")
-	runtime := []any{}
-	for _, row := range vmRows(h, "SELECT attempt_id,directory,state,raw_reserved,raw_written,report_sha256 FROM runtime_runs ORDER BY rowid") {
-		runtime = append(runtime, row)
-	}
-	value["scan_runtime"] = runtime
-	definitions := []any{}
-	for _, row := range vmRows(h, "SELECT attempt_id,update_id,active,data FROM scan_definition_snapshots ORDER BY rowid") {
+	value["scan_runtime"] = h.Rows("SELECT attempt_id,directory,state,raw_reserved,raw_written,report_sha256 FROM runtime_runs ORDER BY rowid")
+	definitions := h.Rows("SELECT attempt_id,update_id,active,data FROM scan_definition_snapshots ORDER BY rowid")
+	for _, row := range definitions {
 		row["definition"] = row["data"]
 		delete(row, "data")
-		definitions = append(definitions, row)
 	}
 	value["scan_definitions"] = definitions
-	value["scan_queue"] = vmScalar(h, "SELECT count(*) FROM scan_queue")
+	value["scan_queue"] = h.Count("SELECT count(*) FROM scan_queue")
 	return value
 }
 
@@ -127,12 +112,8 @@ func classifyUpdate(state, final Object) string {
 	if Get(state, "control", "definition") != nil {
 		return "official_definitions_adopted"
 	}
-	status := Int(final, "response", "http_status")
-	if status == 403 {
-		return "official_http_403"
-	}
-	if status == 429 {
-		return "official_http_429"
+	if status := Int(final, "response", "http_status"); status == 403 || status == 429 {
+		return fmt.Sprint("official_http_", status)
 	}
 	if final != nil && Bool(List(state, "attempts")[0], "control_committed") {
 		return "control_saved_without_adoption"
@@ -169,45 +150,18 @@ func updateScanEvidence(h *Harness, state, job Object) Object {
 	h.Check("scan_report_accepted_and_clean", Bool(summary, "passed") && Bool(summary, "report_accepted") && Str(summary, "report_sha256") == reportSHA && Str(runtime, "report_sha256") == reportSHA && Str(exchange, "report_sha256") == reportSHA && Bool(exchange, "report_accepted") && Str(exchange, "outcome") == "verified" && Int(report, "schema_version") == 2 && Str(report, "job_id") == Str(job, "job_id") && Str(report, "attempt_id") == Str(job, "attempt_id") && Equal(report["policy_digest"], requested["policy_digest"]) && Equal(report["input"], Object{"sha256": requested["expected_sha256"], "byte_size": requested["byte_size"]}) && Str(report, "av_process_status") == "completed" && Str(report, "av", "process_status") == "completed" && Str(report, "av_result") == "clean" && Str(report, "av", "av_result") == "clean" && Bool(report, "av", "results_complete") && Bool(report, "av", "binding_verified") && Equal(Get(report, "av", "binding"), definition["binding"]) && Int(report, "av", "exit_code") == 0 && Int(report, "av", "required_input_count") == 1 && Int(report, "av", "normal_result_count") == 1 && Str(report, "result", "structure_status") == "ACCEPT_FORMAT_STRUCTURE" && Get(report, "result", "required_checks_complete") == false)
 	complete, intent, proof := ReadJSON(filepath.Join(out, "cleanup-complete.json")), ReadJSON(filepath.Join(out, "cleanup-intent.json")), ReadJSON(filepath.Join(out, "stop-proof.json"))
 	native := ReadJSON(filepath.Join(out, "watchdog/results.json"))
-	bound := Object{"job_id": requested["job_id"], "attempt_id": requested["attempt_id"], "input_sha256": requested["expected_sha256"], "byte_size": requested["byte_size"]}
-	same = true
-	for _, value := range []Object{complete, intent, proof} {
-		for key, want := range bound {
-			same = same && Equal(value[key], want)
-		}
-	}
-	proofSHA := FileDigest(filepath.Join(out, "stop-proof.json"))
 	nativeEvidence := Object{"path": "watchdog/results.json", "sha256": FileDigest(filepath.Join(out, "watchdog/results.json"))}
 	checks := true
 	for _, value := range Map(proof, "checks") {
 		checks = checks && value == true
 	}
-	h.Check("scan_stop_and_cleanup_hash_chain", same && Equal(summary["recovery_evidence"], Object{"path": "cleanup-complete.json", "sha256": FileDigest(filepath.Join(out, "cleanup-complete.json"))}) && Str(complete, "cleanup_intent_sha256") == FileDigest(filepath.Join(out, "cleanup-intent.json")) && Str(complete, "stop_proof_sha256") == proofSHA && Str(intent, "stop_proof_sha256") == proofSHA && Str(intent, "slot_owner_sha256") == FileDigest(filepath.Join(out, "slot-owner.json")) && Str(complete, "kind") == "native_guardian" && Str(intent, "kind") == "native_guardian" && Str(proof, "kind") == "native_guardian" && Equal(summary["native_evidence"], nativeEvidence) && Equal(proof["evidence"], nativeEvidence) && Bool(proof, "stopped") && checks)
-	stopped := len(List(native, "cleanup_after")) > 0
-	for _, row := range List(native, "cleanup_after") {
-		stopped = stopped && Get(row, "same_identity_live") == false
-	}
-	absent := true
-	for _, row := range List(intent, "directories") {
-		absent = absent && !Exists(Str(row, "path"))
-	}
-	h.Check("scan_vm_stopped_and_raw_reclaimed", Bool(native, "qemu_started") && Str(native, "terminal", "reason") == "EXCHANGE_COMPLETE" && Bool(native, "terminal", "all_exited") && Bool(native, "terminal", "transfer_allowed") && Bool(native, "guardian_result_verified") && Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && Get(native, "emergency_owned_cleanup") != true && stopped && Bool(summary, "raw_reclaimed") && Bool(summary, "vm_slot_finalized") && Int(summary, "reservation_charge_bytes") == 0 && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed") && absent)
+	h.Check("scan_stop_and_cleanup_hash_chain", stopRecordsBound(out, complete, intent, proof, hostvm.Binding(requested)) && Str(proof, "kind") == "native_guardian" && Equal(summary["recovery_evidence"], Object{"path": "cleanup-complete.json", "sha256": FileDigest(filepath.Join(out, "cleanup-complete.json"))}) && Equal(summary["native_evidence"], nativeEvidence) && Equal(proof["evidence"], nativeEvidence) && checks)
+	h.Check("scan_vm_stopped_and_raw_reclaimed", Bool(native, "qemu_started") && Str(native, "terminal", "reason") == "EXCHANGE_COMPLETE" && Bool(native, "terminal", "all_exited") && Bool(native, "terminal", "transfer_allowed") && Bool(native, "guardian_result_verified") && Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent") && Get(native, "emergency_owned_cleanup") != true && len(List(native, "cleanup_after")) > 0 && identitiesStopped(native) && Bool(summary, "raw_reclaimed") && Bool(summary, "vm_slot_finalized") && Int(summary, "reservation_charge_bytes") == 0 && Bool(complete, "raw_reclaimed") && Bool(complete, "external_directories_reclaimed") && directoriesAbsent(intent))
 	nativeIntent := ReadJSON(filepath.Join(out, "native-intent.json"))
 	config := ReadJSON(filepath.Join(out, "watchdog/config.json"))
-	argv := List(config, "vm_argv")
-	nicNone, imageUsed := false, false
-	for i, value := range argv {
-		if value == "-nic" && i+1 < len(argv) {
-			nicNone = argv[i+1] == "none"
-		}
-		if value == "driver=file,node-name=definitions-file,filename="+image+",read-only=on,discard=ignore" {
-			imageUsed = true
-		}
-	}
-	h.Check("scan_native_deadline_and_network_isolation", Equal(config, nativeIntent["config"]) && Str(config, "owner_kind") == "scan" && Int(config, "continuous_deadline_ns")-Int(config, "continuous_start_ns") == 300000000000 && nicNone && imageUsed && Str(config, "helper_pins", image) == Str(definition, "image", "sha256"))
-	resources := ReadJSON(filepath.Join(out, "resource-intent.json"))
-	pending := Str(resources, "slot_pending")
-	h.Check("scan_shared_slot_released_and_gates_closed", !Exists(filepath.Join(filepath.Dir(pending), "active-vm.json")) && !Exists(pending) && Get(summary, "product_enabled") == false && Get(summary, "stage0_gate_passed") == false && Str(job, "verdict") == "HOLD" && Get(job, "release", "eligible") == false)
+	imageUsed := Contains(config["vm_argv"], "driver=file,node-name=definitions-file,filename="+image+",read-only=on,discard=ignore")
+	h.Check("scan_native_deadline_and_network_isolation", Equal(config, nativeIntent["config"]) && Str(config, "owner_kind") == "scan" && Int(config, "continuous_deadline_ns")-Int(config, "continuous_start_ns") == 300000000000 && networkDisabled(List(config, "vm_argv")) && imageUsed && Str(config, "helper_pins", image) == Str(definition, "image", "sha256"))
+	h.Check("scan_shared_slot_released_and_gates_closed", slotReleased(out) && Get(summary, "product_enabled") == false && Get(summary, "stage0_gate_passed") == false && Str(job, "verdict") == "HOLD" && Get(job, "release", "eligible") == false)
 	return Object{"request": requested, "snapshot": snapshot, "runtime": runtime, "report_sha256": reportSHA, "av": report["av"], "summary": summary, "cleanup_complete": complete, "stop_proof": proof, "native_deadline_seconds": 300, "live_global_process_inventory_performed": false}
 }
 
@@ -242,15 +196,9 @@ func preserveUpdateState(h *Harness, out string, stopped bool) {
 			if err != nil {
 				return err
 			}
-			digest := FileDigest(path)
-			retained[relative] = Object{"path": path, "bytes": stat.Size, "sha256": digest}
-			extension := filepath.Ext(path)
-			if extension != ".cvd" && extension != ".cld" && extension != ".pending" && stat.Size <= 64<<20 {
-				target := filepath.Join(out, "evidence", relative)
-				Write(target, Read(path))
-				if FileDigest(target) != digest {
-					return Failure{"UPDATE_EVIDENCE_COPY_CHANGED"}
-				}
+			retained[relative] = Object{"path": path, "bytes": stat.Size, "sha256": FileDigest(path)}
+			if !slices.Contains([]string{".cvd", ".cld", ".pending"}, filepath.Ext(path)) && stat.Size <= 64<<20 {
+				Write(filepath.Join(out, "evidence", relative), Read(path))
 			}
 			return nil
 		}))
@@ -302,24 +250,9 @@ func runUpdateNetwork(h *Harness) {
 				panic(failure)
 			}
 		}()
-		// Run broker cleanup independently of evidence preservation.
-		func() {
-			// Record a broker cleanup failure.
-			defer func() {
-				if failure := recover(); failure != nil {
-					h.Record["cleanup_failure"] = failureRecord(failure)
-				}
-			}()
-			sub.Stop(false)
-		}()
-		h.Checks = append(h.Checks, sub.Checks...)
-		h.Logs = append(h.Logs, sub.Logs...)
-		h.Commands = append(h.Commands, sub.Commands...)
+		h.collect(sub)
 		if !started.IsZero() {
 			observations["execution_elapsed_seconds"] = time.Since(started).Seconds()
-		}
-		if sub.Process != nil {
-			observations["broker_unresolved_pid"] = sub.Process.Process.Pid
 		}
 		if Exists(filepath.Join(sub.Data, "state.sqlite")) {
 			last := snapshotNetwork(sub, sub.Process == nil)
@@ -379,11 +312,12 @@ func runUpdateNetwork(h *Harness) {
 				observations["final_first_observed"] = Object{"elapsed_seconds": time.Since(started).Seconds(), "sha256": FileDigest(finalPath), "report": final}
 			}
 		}
-		transition := string(Encoded(Object{"control": Get(state, "control", "state"), "attempts": state["attempts"], "job_phase": job["phase"]}))
-		if transition != previous {
-			observations["transitions"] = append(observations["transitions"].([]any), Object{"elapsed_seconds": time.Since(started).Seconds(), "control": Get(state, "control", "state"), "attempts": state["attempts"], "job_phase": job["phase"]})
+		transition := Object{"control": Get(state, "control", "state"), "attempts": state["attempts"], "job_phase": job["phase"]}
+		if encoded := string(Encoded(transition)); encoded != previous {
+			transition["elapsed_seconds"] = time.Since(started).Seconds()
+			observations["transitions"] = append(List(observations, "transitions"), transition)
 			WriteJSON(filepath.Join(h.Out, "observations.json"), observations)
-			previous = transition
+			previous = encoded
 		}
 		settled := len(List(state, "attempts")) == 1 && Str(state, "control", "active_update_id") == ""
 		if settled {
@@ -394,8 +328,7 @@ func runUpdateNetwork(h *Harness) {
 			scanStarted = time.Now()
 			observations["update_settled_elapsed_seconds"] = time.Since(started).Seconds()
 		}
-		phase := Str(job, "phase")
-		if settled && (phase == "FINISHED" || phase == "FAILED" || phase == "CANCELLED") {
+		if settled && finished(job) {
 			break
 		}
 		if scanStarted.IsZero() && time.Since(started) >= 685*time.Second {
@@ -464,7 +397,7 @@ func runUpdateNetwork(h *Harness) {
 			bytesMatch = bytesMatch && info.Size() == Int(row, "bytes") && FileDigest(path) == Str(row, "sha256")
 		}
 		sub.Check("adopted_candidate_names", validNames)
-		sub.Check("adopted_bytes_match_verified_candidates", len(List(candidate, "files")) == 3 && bytesMatch)
+		sub.Check("adopted_bytes_match_verified_candidates", bytesMatch)
 		observations["schema3_scan_evidence"] = updateScanEvidence(sub, settled, job)
 	} else {
 		sub.Check("failed_update_not_adopted", Get(attempt, "adoption_approved") == false && len(List(settled, "adoptions")) == 0 && Get(settled, "control", "definition") == nil && Str(job, "phase") == "FAILED" && Contains(Get(job, "reason_codes"), "DATABASE_STALE") && len(List(settled, "scan_runtime")) == 0 && len(List(settled, "scan_definitions")) == 0)

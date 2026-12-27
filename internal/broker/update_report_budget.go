@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,65 +64,45 @@ func runEvidenceBudget(tx *sql.Tx, updateControl, reserve int64) error {
 // retainedUpdates returns the report bytes and the control bytes of the live update runtimes. Every entry of the updates root
 // must be a runtime directory that the database has not marked removed; anything else is unaccounted.
 func (b *Broker) retainedUpdates(tx *sql.Tx) (int64, int64, error) {
-	rows, err := tx.QueryContext(context.Background(), "SELECT r.update_id,r.directory,coalesce(t.runtime_removed,0) FROM update_runtime r LEFT JOIN update_retention t ON t.update_id=r.update_id")
-	if err != nil {
-		return 0, 0, storageError()
+	type runtimeRow struct {
+		id, directory string
+		removed       bool
 	}
-	live := map[string]bool{}
-	for rows.Next() {
-		var id, directory string
-		var removed int64
-		if err = rows.Scan(&id, &directory, &removed); err != nil {
-			break
-		}
-		if !identifier(id) || !strings.HasPrefix(id, "update_") || directory != filepath.Join(b.config.DataDir, "updates", id) || (removed != 0 && removed != 1) {
-			rows.Close()
-			return 0, 0, failure("RECOVERY_REQUIRED", 503)
-		}
-		live[id] = removed == 0
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return 0, 0, storageError()
-	}
-	data, err := openReportDirectory(unix.AT_FDCWD, b.config.DataDir, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, 0, storageError()
-	}
+	// Scan one runtime with its removal mark.
+	rows, err := queryRows(context.Background(), tx, func(row *sql.Rows) (runtimeRow, error) {
+		var r runtimeRow
+		err := row.Scan(&r.id, &r.directory, &r.removed)
+		return r, err
+	}, "SELECT r.update_id,r.directory,coalesce(t.runtime_removed,0) FROM update_runtime r LEFT JOIN update_retention t ON t.update_id=r.update_id")
 	if err != nil {
 		return 0, 0, err
 	}
-	defer unix.Close(data)
-	root, err := openReportDirectory(data, "updates", true)
+	live := map[string]bool{}
+	for _, r := range rows {
+		if !identifier(r.id) || !strings.HasPrefix(r.id, "update_") || r.directory != filepath.Join(b.config.DataDir, "updates", r.id) {
+			return 0, 0, failure("RECOVERY_REQUIRED", 503)
+		}
+		live[r.id] = !r.removed
+	}
+	path := filepath.Join(b.config.DataDir, "updates")
+	root, err := openReportDirectory(unix.AT_FDCWD, path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, 0, nil
 	}
 	if err != nil {
 		return 0, 0, err
 	}
-	directory := os.NewFile(uintptr(root), filepath.Join(b.config.DataDir, "updates"))
+	directory := os.NewFile(uintptr(root), path)
 	defer directory.Close()
-	var entries []string
-	for {
-		names, err := directory.Readdirnames(256)
-		for _, name := range names {
-			if !live[name] {
-				return 0, 0, failure("RECOVERY_REQUIRED", 503)
-			}
-			entries = append(entries, name)
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return 0, 0, storageError()
-		}
+	entries, err := directory.Readdirnames(-1)
+	if err != nil {
+		return 0, 0, storageError()
 	}
 	var reports, control int64
 	for _, id := range entries {
+		if !live[id] {
+			return 0, 0, failure("RECOVERY_REQUIRED", 503)
+		}
 		r, c, err := retainedRuntimeBytes(int(directory.Fd()), id)
 		if err != nil {
 			return 0, 0, err
@@ -134,9 +113,8 @@ func (b *Broker) retainedUpdates(tx *sql.Tx) (int64, int64, error) {
 	return reports, control, nil
 }
 
-// openReportDirectory opens one owned directory component without following a symlink; runtime directories must be mode 0700
-// and the data directory only needs no group or other access.
-func openReportDirectory(parent int, name string, runtime bool) (int, error) {
+// openReportDirectory opens one owned directory of mode 0700 without following a symlink.
+func openReportDirectory(parent int, name string) (int, error) {
 	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return -1, os.ErrNotExist
@@ -152,8 +130,7 @@ func openReportDirectory(parent int, name string, runtime bool) (int, error) {
 		unix.Close(fd)
 		return -1, storageError()
 	}
-	mode := uint32(st.Mode) & 0777
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != uint32(os.Geteuid()) || (runtime && mode != 0700) || mode&0077 != 0 {
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0700 {
 		unix.Close(fd)
 		return -1, failure("RECOVERY_REQUIRED", 503)
 	}
@@ -164,7 +141,7 @@ func openReportDirectory(parent int, name string, runtime bool) (int, error) {
 // the management bytes of its other control files for the run-evidence pool. A runtime or output directory that was never
 // created, or whose removal retention already finished, holds neither.
 func retainedRuntimeBytes(root int, id string) (int64, int64, error) {
-	runtime, err := openReportDirectory(root, id, true)
+	runtime, err := openReportDirectory(root, id)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, 0, nil
 	}
@@ -179,7 +156,7 @@ func retainedRuntimeBytes(root int, id string) (int64, int64, error) {
 	if err != nil {
 		return 0, 0, storageError()
 	}
-	output, err := openReportDirectory(runtime, "output", true)
+	output, err := openReportDirectory(runtime, "output")
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, control, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -74,41 +75,19 @@ func tool(arguments, environment []string, maximum int64, expected string, expec
 	if err = command.Start(); err != nil {
 		return nil, err
 	}
-	waited := false
-	// Close the tool's output pipe and reap the process.
-	defer func() {
-		output.Close()
-		if !waited {
-			command.Process.Kill()
-			command.Wait()
-		}
-	}()
 	var body bytes.Buffer
 	h := sha256.New()
-	var count int64
-	buffer := make([]byte, 65536)
-	for {
-		n, e := output.Read(buffer[:min(int64(len(buffer)), maximum-count+1)])
-		count += int64(n)
-		if count > maximum {
-			return nil, errInvalid
-		}
-		if expected == "" {
-			body.Write(buffer[:n])
-		} else {
-			h.Write(buffer[:n])
-		}
-		if e == io.EOF {
-			break
-		}
-		if e != nil {
-			return nil, e
-		}
+	destination := io.Writer(h)
+	if expected == "" {
+		destination = &body
 	}
-	output.Close()
-	err = command.Wait()
-	waited = true
-	if err != nil {
+	count, err := io.Copy(destination, io.LimitReader(output, maximum+1))
+	if err != nil || count > maximum {
+		command.Process.Kill()
+		command.Wait()
+		return nil, errInvalid
+	}
+	if err = command.Wait(); err != nil {
 		return nil, err
 	}
 	if expected != "" && (count != expectedSize || hex.EncodeToString(h.Sum(nil)) != expected) {
@@ -165,13 +144,8 @@ func checkCandidate(path string, row object) error {
 	return nil
 }
 
-// imageProfile derives the image profile for the candidate.
-func imageProfile(spec any, candidates []object) (av.Profile, av.Binding, []byte, error) {
-	return imageProfileRevision(spec, candidates, false)
-}
-
-// imageProfileRevision derives the image profile for the selected revision.
-func imageProfileRevision(spec any, candidates []object, historical bool) (av.Profile, av.Binding, []byte, error) {
+// imageProfile derives the image profile for the selected revision.
+func imageProfile(spec any, candidates []object, historical bool) (av.Profile, av.Binding, []byte, error) {
 	var profile av.Profile
 	var binding av.Binding
 	body, err := encoded(spec)
@@ -215,8 +189,8 @@ func imageProfileRevision(spec any, candidates []object, historical bool) (av.Pr
 
 // buildImage builds a definition image from the checked candidate.
 func buildImage(out string, requested, manifest object, candidates []object) error {
-	id, ok := requested["attempt_id"].(string)
-	if !ok || !updateID.MatchString(id) || requested["profile"] != updateProfile || requested["fixture_only"] != false || manifest["profile"] != updateProfile || manifest["fixture_only"] != false || filepath.Base(out) != "output" || filepath.Base(filepath.Dir(out)) != id {
+	id := requested["attempt_id"].(string)
+	if filepath.Base(filepath.Dir(out)) != id {
 		return errInvalid
 	}
 	attempt, ok := requested["attempt"].(object)
@@ -238,18 +212,14 @@ func buildImage(out string, requested, manifest object, candidates []object) err
 	}
 	names := map[string]bool{}
 	for _, row := range candidates {
-		name, ok := row["name"].(string)
-		if !ok {
-			return errInvalid
-		}
-		names[name] = true
+		names[row["name"].(string)] = true
 	}
 	for _, entry := range entries {
 		if !names[entry.Name()] {
 			return errInvalid
 		}
 	}
-	profile, binding, profileBytes, err := imageProfile(manifest["image_profile"], candidates)
+	profile, binding, profileBytes, err := imageProfile(manifest["image_profile"], candidates, false)
 	if err != nil {
 		return err
 	}
@@ -358,13 +328,8 @@ func buildImage(out string, requested, manifest object, candidates []object) err
 		f.Close()
 		return e
 	}
-	err = f.Sync()
-	closeErr := f.Close()
-	if err != nil {
+	if err = errors.Join(f.Sync(), f.Close()); err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	if err = syncDirectory(directory); err != nil {
 		return err

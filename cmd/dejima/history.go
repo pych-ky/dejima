@@ -661,10 +661,6 @@ func (t trial) report() error {
 	}
 	path := filepath.Join(t.dir, "dejima.html")
 	temp := path + ".tmp"
-	// Only the collector holds the directory lock, so a leftover file is stale.
-	if err = os.Remove(temp); err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	now := time.Now()
 	view := struct {
 		Rows    []entry
@@ -686,18 +682,9 @@ func (t trial) report() error {
 	if err = page.Execute(&data, view); err != nil {
 		return err
 	}
-	temporary, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
+	// Only the collector holds the directory lock, so a leftover file is stale.
+	if err = os.WriteFile(temp, data.Bytes(), 0600); err != nil {
 		return err
-	}
-	defer os.Remove(temp)
-	_, err = data.WriteTo(temporary)
-	closeErr := temporary.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return os.Rename(temp, path)
 }

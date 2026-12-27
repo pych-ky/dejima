@@ -72,6 +72,30 @@ func (b *Broker) configureUpdates() error {
 	return nil
 }
 
+// readControl reads the persisted update control at the current clock.
+func (u *updateCoordinator) readControl() (updatecontrol.Control, error) {
+	now, err := updatecontrol.ReadClock()
+	if err != nil {
+		return updatecontrol.Control{}, updateFailure(err)
+	}
+	control, err := u.store.Read(now)
+	if err != nil {
+		return control, updateFailure(err)
+	}
+	return control, nil
+}
+
+// updateFailure reports an update-control error under its own code and any other error as a storage failure.
+func updateFailure(err error) error {
+	if code, ok := errors.AsType[updatecontrol.Error](err); ok {
+		return failure(string(code), 503)
+	}
+	if _, ok := errors.AsType[*Error](err); ok {
+		return err
+	}
+	return storageError()
+}
+
 // recoverUpdates reconciles pending update runtimes and waiting jobs at startup.
 func (b *Broker) recoverUpdates() error {
 	if b.updates == nil || !b.updates.initialized {
@@ -79,10 +103,10 @@ func (b *Broker) recoverUpdates() error {
 	}
 	now, err := updatecontrol.ReadClock()
 	if err != nil {
-		return failure(err.Error(), 503)
+		return updateFailure(err)
 	}
 	if _, err := b.updates.store.Recover(now); err != nil {
-		return failure(err.Error(), 503)
+		return updateFailure(err)
 	}
 	pending, err := b.queryIDs(context.Background(), "SELECT update_id FROM update_runtime WHERE state!='FINISHED' ORDER BY rowid")
 	if err != nil {
@@ -94,13 +118,9 @@ func (b *Broker) recoverUpdates() error {
 			b.recoveryBlocked = true
 		}
 	}
-	now, err = updatecontrol.ReadClock()
+	control, err := b.updates.readControl()
 	if err != nil {
-		return failure(err.Error(), 503)
-	}
-	control, err := b.updates.store.Read(now)
-	if err != nil {
-		return failure(err.Error(), 503)
+		return err
 	}
 	if control.ActiveUpdateID != "" {
 		b.recoveryBlocked = true
@@ -131,24 +151,20 @@ func (b *Broker) updateStateLocked(view *releaseView) (UpdateStatus, error) {
 		return status, failure(err.Error(), 503)
 	}
 	// Status display is optional, so its control writes stay within the management database start budget.
-	admit := func(tx *sql.Tx) error { return b.databaseBudget(tx) }
 	var control updatecontrol.Control
 	var definition updatecontrol.ScanDefinitionState
 	if view == nil {
-		control, err = b.updates.store.ReadAdmitted(now, admit)
+		control, err = b.updates.store.ReadAdmitted(now, b.databaseBudget)
 	} else {
-		definition, err = view.readDefinition(b, now, admit)
+		definition, err = view.readDefinition(b, now, b.databaseBudget)
 		control = definition.Control
 	}
 	if err != nil {
-		if _, ok := errors.AsType[*Error](err); ok {
-			return status, err
-		}
-		return status, failure(err.Error(), 503)
+		return status, updateFailure(err)
 	}
 	status.ControlState, status.ActiveUpdateID, status.LastUpdateID = control.State, control.ActiveUpdateID, control.LastUpdateID
 	if view == nil {
-		status.DefinitionFresh, err = b.freshScanDefinition(control, admit)
+		status.DefinitionFresh, err = b.freshScanDefinition(control, b.databaseBudget)
 	} else if updatecontrol.Fresh(control, control.Clock) {
 		status.DefinitionFresh, err = currentDefinitionAvailable(definition.DefinitionError)
 	}
@@ -172,19 +188,15 @@ func (b *Broker) closeUpdates() error {
 	if err := b.stopUpdateRun(); err != nil {
 		return err
 	}
-	now, err := updatecontrol.ReadClock()
+	control, err := b.updates.readControl()
 	if err != nil {
-		return failure(err.Error(), 503)
-	}
-	control, err := b.updates.store.Read(now)
-	if err != nil {
-		return failure(err.Error(), 503)
+		return err
 	}
 	if control.ActiveUpdateID == "" {
 		return nil
 	}
-	if _, err := b.updates.store.Stop(control.ActiveUpdateID, "INTERRUPTED", now); err != nil {
-		return failure(err.Error(), 503)
+	if _, err := b.updates.store.Stop(control.ActiveUpdateID, "INTERRUPTED", control.Clock); err != nil {
+		return updateFailure(err)
 	}
 	return failure("VM_STOP_FAILED", 503)
 }

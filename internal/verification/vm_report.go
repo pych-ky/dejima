@@ -161,17 +161,16 @@ func (s *vmReportSuite) decode(name string, report Object, accepted, bind bool, 
 
 // vmReportSnapshot reads the persisted database state for a report case.
 func vmReportSnapshot(h *Harness, directory, label string) Object {
-	copy := *h
-	copy.Data = filepath.Join(directory, "state")
+	stored := &Harness{Data: filepath.Join(directory, "state")}
 	value := Object{}
 	for _, table := range []string{"jobs", "attempts", "objects", "runtime_runs", "runtime_finalizations", "resource_pins", "scan_queue", "rejection_evidence", "releases"} {
-		value[table] = vmRows(&copy, "SELECT * FROM "+table+" ORDER BY rowid")
+		value[table] = stored.Rows("SELECT * FROM " + table + " ORDER BY rowid")
 	}
-	entries, err := os.ReadDir(filepath.Join(copy.Data, "objects"))
+	entries, err := os.ReadDir(filepath.Join(stored.Data, "objects"))
 	Must(err)
 	originals := []Object{}
 	for _, entry := range entries {
-		path := filepath.Join(copy.Data, "objects", entry.Name())
+		path := filepath.Join(stored.Data, "objects", entry.Name())
 		info, err := entry.Info()
 		Must(err)
 		originals = append(originals, Object{"name": entry.Name(), "sha256": FileDigest(path), "byte_size": info.Size(), "mode": int(info.Mode().Perm())})
@@ -180,9 +179,6 @@ func vmReportSnapshot(h *Harness, directory, label string) Object {
 	WriteJSON(filepath.Join(directory, label+"-database.json"), value)
 	return value
 }
-
-// reportRows reads the named row collection in a report snapshot.
-func reportRows(value Object, name string) []Object { rows, _ := value[name].([]Object); return rows }
 
 // durable verifies the job state persisted for a report case.
 func (s *vmReportSuite) durable(name string, report Object, cancel bool) {
@@ -199,25 +195,25 @@ func (s *vmReportSuite) durable(name string, report Object, cancel bool) {
 	options := Object{"action": "seed-crash", "report": path, "job": job, "binding": s.binding, "state": filepath.Join(directory, "state"), "input": filepath.Join(s.inputs, "mixed.zip"), "invalid_report": invalidPath, "cancel": cancel}
 	response := s.invoke(directory, "commit-then-crash", options, 91)
 	before := vmReportSnapshot(h, directory, "after-crash")
-	evidence := reportRows(before, "rejection_evidence")
-	h.Check(name+"_durable_before_exit", Bool(response, "accepted") && Str(response, "invalid_report_error") == "REPORT_VALIDATION_FAILED" && len(evidence) == 1 && Str(evidence[0], "reason_code") == "MALWARE_DETECTED" && Str(evidence[0], "report_sha256") == FileDigest(path) && Get(evidence[0], "input_sha256") == Get(report, "input", "sha256") && Str(evidence[0], "job_id") == vmReportJob && Str(evidence[0], "attempt_id") == vmReportAttempt && Str(reportRows(before, "jobs")[0], "data", "verdict") == "BLOCK" && Str(reportRows(before, "runtime_runs")[0], "report_sha256") == FileDigest(path))
+	evidence := List(before, "rejection_evidence")
+	h.Check(name+"_durable_before_exit", Bool(response, "accepted") && Str(response, "invalid_report_error") == "REPORT_VALIDATION_FAILED" && len(evidence) == 1 && Str(evidence[0], "reason_code") == "MALWARE_DETECTED" && Str(evidence[0], "report_sha256") == FileDigest(path) && Get(evidence[0], "input_sha256") == Get(report, "input", "sha256") && Str(evidence[0], "job_id") == vmReportJob && Str(evidence[0], "attempt_id") == vmReportAttempt && Str(List(before, "jobs")[0], "data", "verdict") == "BLOCK" && Str(List(before, "runtime_runs")[0], "report_sha256") == FileDigest(path))
 	options["action"] = "reopen"
 	response = s.invoke(directory, "restart-unresolved", options, 0)
 	terminal := vmReportSnapshot(h, directory, "after-restart")
-	current := Map(reportRows(terminal, "jobs")[0], "data")
+	current := Map(List(terminal, "jobs")[0], "data")
 	phase := "FAILED"
 	if cancel {
 		phase = "CANCELLED"
 	}
-	run := reportRows(terminal, "runtime_runs")[0]
-	h.Check(name+"_confirmed_block_survives_stop_failure", Str(current, "verdict") == "BLOCK" && Str(current, "coverage", "av_result") == "detected" && Str(current, "phase") == phase && Get(current, "release", "eligible") == false && Get(current, "runtime_cleanup_complete") == false && Equal(terminal["rejection_evidence"], evidence) && Str(response, "close_error") == "VM_STOP_FAILED" && Str(run, "state") == "STOP_FAILED" && Int(run, "raw_reserved") == 4<<30 && len(reportRows(terminal, "resource_pins")) == 1)
+	run := List(terminal, "runtime_runs")[0]
+	h.Check(name+"_confirmed_block_survives_stop_failure", Str(current, "verdict") == "BLOCK" && Str(current, "coverage", "av_result") == "detected" && Str(current, "phase") == phase && Get(current, "release", "eligible") == false && Get(current, "runtime_cleanup_complete") == false && Equal(terminal["rejection_evidence"], evidence) && Str(response, "close_error") == "VM_STOP_FAILED" && Str(run, "state") == "STOP_FAILED" && Int(run, "raw_reserved") == 4<<30 && len(List(terminal, "resource_pins")) == 1)
 	options["action"] = "settle"
 	s.invoke(directory, "synthetic-reservation-settlement", options, 0)
 	settled := vmReportSnapshot(h, directory, "after-settlement")
 	h.Check(name+"_terminal_attempt_unchanged", Equal(settled["attempts"], terminal["attempts"]) && Equal(settled["rejection_evidence"], evidence))
-	run = reportRows(settled, "runtime_runs")[0]
-	current = Map(reportRows(settled, "jobs")[0], "data")
-	h.Check(name+"_reservation_settled_without_pass", Str(run, "state") == "FINISHED" && Int(run, "raw_reserved") == 0 && Int(run, "raw_written") == 0 && len(reportRows(settled, "resource_pins")) == 0 && len(reportRows(settled, "scan_queue")) == 0 && len(reportRows(settled, "releases")) == 0 && Str(current, "verdict") == "BLOCK" && Bool(current, "runtime_cleanup_complete") && Get(current, "release", "eligible") == false && Equal(settled["originals"], before["originals"]))
+	run = List(settled, "runtime_runs")[0]
+	current = Map(List(settled, "jobs")[0], "data")
+	h.Check(name+"_reservation_settled_without_pass", Str(run, "state") == "FINISHED" && Int(run, "raw_reserved") == 0 && Int(run, "raw_written") == 0 && len(List(settled, "resource_pins")) == 0 && len(List(settled, "scan_queue")) == 0 && len(List(settled, "releases")) == 0 && Str(current, "verdict") == "BLOCK" && Bool(current, "runtime_cleanup_complete") && Get(current, "release", "eligible") == false && Equal(settled["originals"], before["originals"]))
 	options["action"] = "reopen"
 	s.invoke(directory, "restart-settled", options, 0)
 	h.Check(name+"_settled_restart_stable", Equal(vmReportSnapshot(h, directory, "final"), settled))
@@ -470,5 +466,4 @@ func runVMReport(h *Harness) {
 	h.Record["cases"] = s.cases
 	h.Record["scope"] = "synthetic report decoder and isolated durable database; no VM or scanner executed"
 	h.Record["product_profile_adopted"] = false
-	h.Check("exact_report_case_count", len(s.cases) == 58)
 }

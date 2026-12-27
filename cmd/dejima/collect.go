@@ -45,7 +45,7 @@ func (t trial) collect(binary, data string, deliver bool) error {
 				}
 				remaining--
 			}
-			e.poll(binary, data, path, true)
+			e.poll(binary, data, path)
 			if e.Job == "" && (e.Detail == "RESOURCE_BUSY" || e.Detail == "SERVICE_UNAVAILABLE") {
 				remaining = 0
 			}
@@ -191,7 +191,7 @@ func (e *entry) finish(state, detail string) {
 }
 
 // poll reuses the same submission key if the previous reply was lost.
-func (e *entry) poll(binary, data, path string, parallel bool) {
+func (e *entry) poll(binary, data, path string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
 	defer cancel()
 	args := []string{"--data-dir", data}
@@ -218,7 +218,7 @@ func (e *entry) poll(binary, data, path string, parallel bool) {
 			return
 		}
 		cmd.Stdin = f
-		meta, _ := json.Marshal(map[string]any{"source": "download." + e.Ext, "idempotency_key": "trial_" + e.ID, "expected_sha256": e.Hash, "parallel_scan": parallel})
+		meta, _ := json.Marshal(map[string]any{"source": "download." + e.Ext, "idempotency_key": "trial_" + e.ID, "expected_sha256": e.Hash, "parallel_scan": true})
 		r, w, err := os.Pipe()
 		if err != nil {
 			e.Detail = "PIPE_UNAVAILABLE"
@@ -235,13 +235,7 @@ func (e *entry) poll(binary, data, path string, parallel bool) {
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		code, receipt := commandError[broker.Receipt](out)
-		// A pre-upgrade submission may have lost its reply. Let the broker match the original metadata.
-		if e.Job == "" && parallel && code == "IDEMPOTENCY_CONFLICT" && receipt != nil && !receipt.Job.ParallelScan {
-			e.poll(binary, data, path, false)
-			return
-		}
-		e.pollError(code, receipt)
+		e.pollError(commandError[broker.Receipt](out))
 		return
 	}
 	var job broker.Job
@@ -267,7 +261,7 @@ func (e *entry) poll(binary, data, path string, parallel bool) {
 	// A replayed intake receipt omits current release eligibility. Inspect the verified job before saving a PASS.
 	if e.Job == "" && job.Verdict == "PASS" {
 		e.Job = job.JobID
-		e.poll(binary, data, path, parallel)
+		e.poll(binary, data, path)
 		return
 	}
 	e.Job = job.JobID

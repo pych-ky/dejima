@@ -4,6 +4,8 @@ package update
 /*
 #include <mach/mach_time.h>
 #include <stdint.h>
+
+// Convert the continuous clock to nanoseconds, including time asleep.
 static int filegate_continuous_ns(uint64_t *out) {
     mach_timebase_info_data_t tb;
     if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom) return -1;

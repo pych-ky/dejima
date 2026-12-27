@@ -3,6 +3,7 @@ package api
 
 import (
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -39,13 +40,11 @@ func (body *uploadBody) Close() error {
 	// Apply the read deadline and close the upload once across callers.
 	body.closeOnce.Do(func() {
 		// キャンセル時にBody.Closeが停止中のReadを待ち続けることを防ぐ。
+		var deadlineErr error
 		if !body.complete.Load() {
-			body.closeErr = body.controller.SetReadDeadline(time.Now())
+			deadlineErr = body.controller.SetReadDeadline(time.Now())
 		}
-		closeErr := body.ReadCloser.Close()
-		if body.closeErr == nil {
-			body.closeErr = closeErr
-		}
+		body.closeErr = errors.Join(deadlineErr, body.ReadCloser.Close())
 	})
 	return body.closeErr
 }

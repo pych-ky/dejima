@@ -9,7 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -143,7 +143,7 @@ func imageDigests(ctx context.Context, debugfs, image, staging, root string) (di
 	for i, record := range records {
 		local := filepath.Join(root, filepath.FromSlash(record.Path))
 		names := aliases[record.Inode]
-		sort.Strings(names)
+		slices.Sort(names)
 		entry := imageDigest{Path: record.Path, Mode: record.Mode, UID: record.UID, GID: record.GID, Size: record.Size, Links: links[record.Inode], Aliases: strings.Join(names, "\n")}
 		switch record.Mode & 0170000 {
 		case 0040000:
@@ -182,8 +182,8 @@ func compareImages(ctx context.Context, debugfs, parent, derived, staging string
 	kinds := map[string]int{}
 	for i := range before {
 		a, b := before[i], after[i]
-		original, changed := replaced[b.Path]
-		if !changed && a.Path != b.Path || changed && original != a.Path {
+		_, changed := replaced[b.Path]
+		if a.Path != b.Path {
 			return nil, fmt.Errorf("derived image inode set differs at %s", a.Path)
 		}
 		if changed {

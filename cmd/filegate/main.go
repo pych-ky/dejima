@@ -78,6 +78,14 @@ func failure(code string) int {
 	return 2
 }
 
+// emitOffline writes an offline maintenance result and reports output errors.
+func emitOffline(result any) int {
+	if json.NewEncoder(os.Stdout).Encode(result) != nil {
+		return failure("OUTPUT_FAILED")
+	}
+	return 0
+}
+
 // emit prints an API reply and maps its status to a CLI exit code.
 func emit(raw json.RawMessage, status int, err error) int {
 	if err != nil {

@@ -1,10 +1,7 @@
 // Validation and projection of active scan progress.
 package broker
 
-import (
-	"bytes"
-	"encoding/json"
-)
+import "encoding/json"
 
 type ScanProgress struct {
 	SchemaVersion        int    `json:"schema_version"`
@@ -20,20 +17,7 @@ type ScanProgress struct {
 // scanProgress decodes and validates one scan progress event.
 func (b *Broker) scanProgress(run *scanRun, body json.RawMessage) error {
 	var value ScanProgress
-	if len(body) > 1024 || strictJSON(body, &value) != nil {
-		return failure("REPORT_VALIDATION_FAILED", 503)
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || len(fields) != 8 {
-		return failure("REPORT_VALIDATION_FAILED", 503)
-	}
-	for index, name := range []string{"schema_version", "sequence", "stage", "manifest_complete", "format_target_count", "format_completed_count", "av_input_count", "av_normal_result_count"} {
-		raw, exists := fields[name]
-		if !exists || index < 4 && bytes.Equal(raw, []byte("null")) {
-			return failure("REPORT_VALIDATION_FAILED", 503)
-		}
-	}
-	if value.SchemaVersion != 1 || value.Sequence < 1 || value.Sequence > 3 {
+	if len(body) > 1024 || strictObject(body, &value) != nil || value.SchemaVersion != 1 || value.Sequence < 1 || value.Sequence > 3 {
 		return failure("REPORT_VALIDATION_FAILED", 503)
 	}
 	if value.Sequence == 1 {

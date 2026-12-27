@@ -4,93 +4,30 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
 
 	"filegate.local/filegate/internal/av"
+	"filegate.local/filegate/internal/inspect"
 )
 
 type avReportValidation struct {
 	NormalResultCount   int
-	ConfirmedRejections []formatRejection
-}
-
-// validateAVFields checks the required fields of the antivirus result.
-func validateAVFields(body json.RawMessage) error {
-	names := []string{"schema_version", "profile_id", "process_status", "av_result", "results_complete", "binding_verified", "binding", "definition_versions", "required_input_count", "normal_result_count", "exit_code", "stdout_bytes", "stdout_sha256", "stderr_bytes", "stderr_sha256", "reason_codes", "objects", "confirmed_detections"}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil {
-		return failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	if raw, ok := fields["tiff_warnings"]; ok {
-		var warnings []json.RawMessage
-		if json.Unmarshal(raw, &warnings) != nil || len(warnings) == 0 || len(warnings) > 10001 {
-			return failure("REPORT_VALIDATION_FAILED", 409)
-		}
-		for _, warning := range warnings {
-			if _, err := requiredFields(warning, "field", "end", "size"); err != nil {
-				return failure("REPORT_VALIDATION_FAILED", 409)
-			}
-		}
-		delete(fields, "tiff_warnings")
-	}
-	if len(fields) != len(names) {
-		return failure("REPORT_VALIDATION_FAILED", 409)
-	}
-	for _, name := range names {
-		value, ok := fields[name]
-		if !ok || (bytes.Equal(value, []byte("null")) && name != "binding" && name != "exit_code" && name != "definition_versions") {
-			return failure("REPORT_VALIDATION_FAILED", 409)
-		}
-	}
-	if !bytes.Equal(fields["definition_versions"], []byte("null")) {
-		if _, err := requiredFields(fields["definition_versions"], "main", "daily", "bytecode"); err != nil {
-			return failure("REPORT_VALIDATION_FAILED", 409)
-		}
-	}
-	if !bytes.Equal(fields["binding"], []byte("null")) {
-		if _, err := requiredFields(fields["binding"], "profile_sha256", "scanner_manifest_sha256", "binary_sha256", "configuration_sha256", "definition_set_sha256", "observation_sha256", "fixture_definitions_only"); err != nil {
-			return failure("REPORT_VALIDATION_FAILED", 409)
-		}
-	}
-	for _, name := range []string{"reason_codes", "objects", "confirmed_detections"} {
-		var values []json.RawMessage
-		if json.Unmarshal(fields[name], &values) != nil || values == nil {
-			return failure("REPORT_VALIDATION_FAILED", 409)
-		}
-		for _, value := range values {
-			var err error
-			switch name {
-			case "reason_codes":
-				var reason string
-				if bytes.Equal(value, []byte("null")) || json.Unmarshal(value, &reason) != nil {
-					return failure("REPORT_VALIDATION_FAILED", 409)
-				}
-			case "objects":
-				_, err = requiredFields(value, "object_id", "sha256", "byte_size", "status", "reason_code", "signature_sha256", "signature_name", "input_verified", "normal_result_present")
-			case "confirmed_detections":
-				_, err = requiredFields(value, "object_id", "sha256", "byte_size", "reason_code", "signature_sha256")
-			}
-			if err != nil {
-				return failure("REPORT_VALIDATION_FAILED", 409)
-			}
-		}
-	}
-	return nil
+	ConfirmedRejections []inspect.Rejection
 }
 
 // validateAVReport checks the antivirus result against the format report and expected runtime binding.
-func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avReportValidation, error) {
+func validateAVReport(r inspect.Result, a av.Result, expected *av.Binding) (avReportValidation, error) {
 	// Return the standard unusable-report result.
 	invalid := func() (avReportValidation, error) {
 		return avReportValidation{}, failure("REPORT_VALIDATION_FAILED", 409)
 	}
-	validated := avReportValidation{ConfirmedRejections: []formatRejection{}}
+	validated := avReportValidation{ConfirmedRejections: []inspect.Rejection{}}
 	if v := a.DefinitionVersions; v != nil && (!a.BindingVerified || a.Binding == nil || a.Binding.FixtureDefinitionsOnly || v.Main == 0 || v.Daily == 0 || v.Bytecode == 0) {
 		return invalid()
 	}
-	if a.SchemaVersion != 1 || a.ProfileID != av.ProfileID || a.ReasonCodes == nil || a.Objects == nil || a.ConfirmedDetections == nil {
-		return invalid()
-	}
-	if len(a.TIFFWarnings) != 0 && !a.ValidTIFFWarnings() {
+	if a.SchemaVersion != 1 || a.ProfileID != av.ProfileID || a.TIFFWarnings != nil && !a.ValidTIFFWarnings() {
 		return invalid()
 	}
 	if a.ProcessStatus == "not_started" {
@@ -111,17 +48,11 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 	if r.RequiredAVInputCount < 1 || r.RequiredAVInputCount > 10001 || a.RequiredInputCount != r.RequiredAVInputCount || len(a.Objects) != a.RequiredInputCount {
 		return invalid()
 	}
-	required := make(map[string]formatObject, r.RequiredAVInputCount)
+	required := make(map[string]inspect.Object, r.RequiredAVInputCount)
 	for _, object := range r.Manifest {
 		if object.AVRequired {
-			if _, duplicate := required[object.ID]; duplicate {
-				return invalid()
-			}
 			required[object.ID] = object
 		}
-	}
-	if len(required) != a.RequiredInputCount {
-		return invalid()
 	}
 	if a.ExitCode == nil {
 		if a.BindingVerified || a.StdoutBytes != 0 || a.StdoutSHA256 != "" || a.StderrBytes != 0 || a.StderrSHA256 != "" {
@@ -227,7 +158,7 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 			return invalid()
 		}
 		delete(detections, detection.ObjectID)
-		validated.ConfirmedRejections = append(validated.ConfirmedRejections, formatRejection{ObjectID: detection.ObjectID, ReasonCode: detection.ReasonCode})
+		validated.ConfirmedRejections = append(validated.ConfirmedRejections, inspect.Rejection{ObjectID: detection.ObjectID, ReasonCode: detection.ReasonCode})
 	}
 	if len(a.ReasonCodes) != len(reasons) {
 		return invalid()
@@ -255,4 +186,66 @@ func validateAVReport(r formatResult, a av.Result, expected *av.Binding) (avRepo
 func avStream(size int64, digest string, limit int64) bool {
 	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	return size >= 0 && size <= limit && validDigest(digest) && (size != 0 || digest == emptySHA256)
+}
+
+// strictObject decodes a JSON object whose fields match the struct exactly.
+func strictObject(body []byte, value any) error {
+	if err := strictJSON(body, value); err != nil {
+		return err
+	}
+	return completeFields(body, reflect.TypeOf(value).Elem())
+}
+
+// completeFields rejects absent or null values that decoding would accept as zero. Only plain pointers may be null, and only omitempty fields may be absent.
+func completeFields(body json.RawMessage, kind reflect.Type) error {
+	null := bytes.Equal(body, []byte("null"))
+	if kind.Kind() == reflect.Pointer {
+		if null {
+			return nil
+		}
+		kind = kind.Elem()
+	}
+	invalid := errors.New("missing JSON field")
+	if null {
+		return invalid
+	}
+	switch kind.Kind() {
+	case reflect.Struct:
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(body, &fields) != nil {
+			return invalid
+		}
+		for _, field := range reflect.VisibleFields(kind) {
+			if field.Anonymous || !field.IsExported() {
+				continue
+			}
+			name, option, _ := strings.Cut(field.Tag.Get("json"), ",")
+			value, ok := fields[name]
+			optional := option == "omitempty"
+			if !ok && optional {
+				continue
+			}
+			if !ok || optional && bytes.Equal(value, []byte("null")) || completeFields(value, field.Type) != nil {
+				return invalid
+			}
+			delete(fields, name)
+		}
+		if len(fields) != 0 {
+			return invalid
+		}
+	case reflect.Slice:
+		if kind.Elem().Kind() == reflect.Uint8 {
+			return nil
+		}
+		var values []json.RawMessage
+		if json.Unmarshal(body, &values) != nil {
+			return invalid
+		}
+		for _, value := range values {
+			if err := completeFields(value, kind.Elem()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

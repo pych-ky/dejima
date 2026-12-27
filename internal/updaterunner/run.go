@@ -4,6 +4,7 @@ package updaterunner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"os"
@@ -171,11 +172,7 @@ func (c *controller) stopping() bool {
 func (c *controller) event(name string) error {
 	body, err := hostvm.Encoded(object{"event": name})
 	if err == nil {
-		var n int
-		n, err = c.output.Write(body)
-		if err == nil && n != len(body) {
-			err = io.ErrShortWrite
-		}
+		_, err = c.output.Write(body)
 	}
 	if err != nil {
 		c.cancel()
@@ -471,12 +468,8 @@ func execute(ctx context.Context, options options, r Request, requested object, 
 		if err == nil {
 			_, err = hostvm.WriteNew(filepath.Join(out, "network-intent.json"), object{"schema": 1, "update_id": r.AttemptID, "request_sha256": requestSHA, "device": uint64(network.Dev), "inode": network.Ino})
 		}
-		closeErr := file.Close()
-		if err != nil {
+		if err = errors.Join(err, file.Close()); err != nil {
 			return err
-		}
-		if closeErr != nil {
-			return closeErr
 		}
 		config, err = PreparedConfig(runtime, filepath.Join(run, "prepared.json"), options.manifest, options.request, m, r, requestSHA)
 		if err != nil {
@@ -586,14 +579,7 @@ func Run(args []string) error {
 	if o.run != "" || !filepath.IsAbs(o.out) || filepath.Clean(o.out) != o.out || o.out != filepath.Join(filepath.Dir(o.request), "output") {
 		return invalid("UPDATE_OUTPUT_SCOPE_INVALID")
 	}
-	loader := load
-	if o.recover {
-		// Load the runtime bound to the recovery digest.
-		loader = func(manifest, request string) (Manifest, Request, object, string, error) {
-			return loadRecovery(manifest, request, o.recoverySHA)
-		}
-	}
-	m, r, requested, requestSHA, err := loader(o.manifest, o.request)
+	m, r, requested, requestSHA, err := load(o.manifest, o.request, o.recover, o.recoverySHA)
 	if err != nil {
 		return err
 	}

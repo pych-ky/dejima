@@ -37,8 +37,7 @@ func (b *Broker) configureReleaseDestinations() error {
 			}
 			continue
 		}
-		var e *Error
-		if !errors.As(err, &e) || e.Code != "DESTINATION_NOT_FOUND" {
+		if e, ok := errors.AsType[*Error](err); !ok || e.Code != "DESTINATION_NOT_FOUND" {
 			return err
 		}
 		d := releaseDestinationRecord{ID: id, Path: path}
@@ -82,7 +81,7 @@ func (b *Broker) ReleaseDestinations(ctx context.Context) ([]ReleaseDestination,
 		if rows.Scan(&body) != nil || json.Unmarshal(body, &d) != nil {
 			return nil, storageError()
 		}
-		result = append(result, ReleaseDestination{ID: d.ID, Enabled: !d.Disabled, RegistrationSHA256: hash(string(body))})
+		result = append(result, ReleaseDestination{ID: d.ID, Enabled: !d.Disabled, RegistrationSHA256: hashBytes(body)})
 	}
 	if rows.Err() != nil {
 		return nil, storageError()
@@ -105,30 +104,25 @@ func (b *Broker) DisableReleaseDestination(ctx context.Context, id string) (Rele
 	if err != nil {
 		return ReleaseDestination{}, err
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ReleaseDestination{}, storageError()
-	}
-	defer tx.Rollback()
 	d.Disabled = true
-	if _, err = tx.ExecContext(ctx, "UPDATE release_destinations SET data=? WHERE id=?", encode(d), id); err != nil {
-		return ReleaseDestination{}, storageError()
-	}
-	for _, releaseID := range ids {
-		r, err := readRelease(ctx, tx, releaseID)
-		if err != nil {
-			return ReleaseDestination{}, err
+	// Disable the destination and request an abort of its open releases together.
+	if err = b.inTx(ctx, func(tx *sql.Tx) error {
+		for _, releaseID := range ids {
+			r, err := readRelease(ctx, tx, releaseID)
+			if err != nil {
+				return err
+			}
+			if r.Receipt.DestinationID != id {
+				continue
+			}
+			requestReleaseAbort(&r)
+			if err = writeRelease(ctx, tx, r); err != nil {
+				return err
+			}
 		}
-		if r.Receipt.DestinationID != id || r.terminal() {
-			continue
-		}
-		requestReleaseAbort(&r)
-		if err = writeRelease(ctx, tx, r); err != nil {
-			return ReleaseDestination{}, err
-		}
-	}
-	if tx.Commit() != nil {
-		return ReleaseDestination{}, storageError()
+		return execAll(ctx, tx, statement{"UPDATE release_destinations SET data=? WHERE id=?", []any{encode(d), id}})
+	}); err != nil {
+		return ReleaseDestination{}, err
 	}
 	for _, releaseID := range ids {
 		r, err := readRelease(ctx, b.db, releaseID)
@@ -160,84 +154,69 @@ func (b *Broker) RebindReleaseDestination(ctx context.Context, id, path, expecte
 	if b.releaseActive != nil {
 		return ReleaseDestination{}, failure("RESOURCE_BUSY", 409)
 	}
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return ReleaseDestination{}, storageError()
-	}
-	defer tx.Rollback()
-	if err = b.admission(tx, 0); err != nil {
-		return ReleaseDestination{}, err
-	}
-	for _, query := range []string{
-		"SELECT count(*) FROM releases WHERE finalized_at=0 OR state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED')",
-		"SELECT count(*) FROM release_reservations",
-		"SELECT count(*) FROM release_publication_attempts WHERE state='INTENT'",
-	} {
+	var d releaseDestinationRecord
+	// Replace the registration only while no release is unsettled and only the device number differs.
+	if err := b.inTx(ctx, func(tx *sql.Tx) error {
+		if err := b.admission(tx, 0); err != nil {
+			return err
+		}
 		var pending int
-		if tx.QueryRowContext(ctx, query).Scan(&pending) != nil {
-			return ReleaseDestination{}, storageError()
+		if tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM releases WHERE finalized_at=0 OR state NOT IN ('COMMITTED','ABORTED','PUBLISHED_UNVERIFIED'))"+
+			"+(SELECT count(*) FROM release_reservations)+(SELECT count(*) FROM release_publication_attempts WHERE state='INTENT')").Scan(&pending) != nil {
+			return storageError()
 		}
 		if pending != 0 {
-			return ReleaseDestination{}, failure("RESOURCE_BUSY", 409)
+			return failure("RESOURCE_BUSY", 409)
 		}
-	}
-	var body []byte
-	if err = tx.QueryRowContext(ctx, "SELECT data FROM release_destinations WHERE id=?", id).Scan(&body); errors.Is(err, sql.ErrNoRows) {
-		return ReleaseDestination{}, failure("DESTINATION_NOT_FOUND", 404)
-	} else if err != nil {
-		return ReleaseDestination{}, storageError()
-	}
-	var d releaseDestinationRecord
-	if strictJSON(body, &d) != nil || d.ID != id || d.Identity == nil || d.Staging == nil {
-		return ReleaseDestination{}, failure("RECOVERY_REQUIRED", 409)
-	}
-	if hash(string(body)) != expected {
-		return ReleaseDestination{}, failure("DESTINATION_REGISTRATION_CHANGED", 409)
-	}
-	if path != d.Path {
-		return ReleaseDestination{}, failure("DESTINATION_CONFIGURATION_CHANGED", 409)
-	}
-	if d.Disabled {
-		return ReleaseDestination{}, failure("DESTINATION_DISABLED", 409)
-	}
-	root, err := openReleaseDirectory(path)
-	if err != nil {
+		var body []byte
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM release_destinations WHERE id=?", id).Scan(&body); errors.Is(err, sql.ErrNoRows) {
+			return failure("DESTINATION_NOT_FOUND", 404)
+		} else if err != nil {
+			return storageError()
+		}
+		if strictJSON(body, &d) != nil || d.ID != id || d.Identity == nil || d.Staging == nil {
+			return failure("RECOVERY_REQUIRED", 409)
+		}
+		if hashBytes(body) != expected {
+			return failure("DESTINATION_REGISTRATION_CHANGED", 409)
+		}
+		if path != d.Path {
+			return failure("DESTINATION_CONFIGURATION_CHANGED", 409)
+		}
+		if d.Disabled {
+			return failure("DESTINATION_DISABLED", 409)
+		}
+		root, err := openReleaseDirectory(path)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		identity, err := releaseDirectoryIdentity(root)
+		if err != nil || identity.Inode != d.Identity.Inode || identity.Birth != d.Identity.Birth {
+			return failure("DESTINATION_IDENTITY_CHANGED", 409)
+		}
+		staging, stage, err := openReleaseStaging(root)
+		if err != nil {
+			return err
+		}
+		defer staging.Close()
+		var st unix.Stat_t
+		if unix.Fstat(int(staging.Fd()), &st) != nil || st.Mode&0777 != 0700 ||
+			stage.Device != identity.Device || stage.Inode != d.Staging.Inode || stage.Birth != d.Staging.Birth {
+			return failure("DESTINATION_IDENTITY_CHANGED", 409)
+		}
+		if names, err := staging.Readdirnames(1); len(names) != 0 || !errors.Is(err, io.EOF) {
+			return failure("DESTINATION_STAGING_NOT_EMPTY", 409)
+		}
+		if root.Sync() != nil || staging.Sync() != nil {
+			return failure("RECOVERY_REQUIRED", 409)
+		}
+		d.Identity, d.Staging = &identity, &stage
+		return execAll(ctx, tx, statement{"UPDATE release_destinations SET data=? WHERE id=?", []any{encode(d), id}})
+	}); err != nil {
 		return ReleaseDestination{}, err
 	}
-	defer root.Close()
-	identity, err := releaseDirectoryIdentity(root)
-	if err != nil || identity.Inode != d.Identity.Inode || identity.Birth != d.Identity.Birth {
-		return ReleaseDestination{}, failure("DESTINATION_IDENTITY_CHANGED", 409)
-	}
-	fd, err := unix.Openat(int(root.Fd()), releaseStagingName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return ReleaseDestination{}, failure("RECOVERY_REQUIRED", 409)
-	}
-	staging := os.NewFile(uintptr(fd), "release-staging")
-	defer staging.Close()
-	stage, err := releaseDirectoryIdentity(staging)
-	var st unix.Stat_t
-	if err != nil || unix.Fstat(fd, &st) != nil || st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0700 ||
-		stage.Device != identity.Device || stage.Inode != d.Staging.Inode || stage.Birth != d.Staging.Birth {
-		return ReleaseDestination{}, failure("DESTINATION_IDENTITY_CHANGED", 409)
-	}
-	d.Identity, d.Staging = &identity, &stage
-	verifiedRoot, verifiedStage, err := openReleaseDirectories(d)
-	if err != nil {
-		return ReleaseDestination{}, err
-	}
-	defer verifiedRoot.Close()
-	defer verifiedStage.Close()
-	if names, err := verifiedStage.Readdirnames(1); len(names) != 0 || !errors.Is(err, io.EOF) {
-		return ReleaseDestination{}, failure("DESTINATION_STAGING_NOT_EMPTY", 409)
-	}
-	if root.Sync() != nil || staging.Sync() != nil {
-		return ReleaseDestination{}, failure("RECOVERY_REQUIRED", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE release_destinations SET data=? WHERE id=?", encode(d), id); err != nil || tx.Commit() != nil {
-		return ReleaseDestination{}, storageError()
-	}
-	return ReleaseDestination{ID: id, Enabled: true, RegistrationSHA256: hash(string(encode(d)))}, nil
+	return ReleaseDestination{ID: id, Enabled: true, RegistrationSHA256: hashBytes(encode(d))}, nil
 }
 
 // 各path要素をfdから辿り、出力先へ到達する途中のsymlinkも追従しない。
@@ -278,6 +257,21 @@ func releaseDirectoryIdentity(f *os.File) (releaseIdentity, error) {
 	return releaseStatIdentity(st), nil
 }
 
+// openReleaseStaging opens the private staging directory inside a destination.
+func openReleaseStaging(root *os.File) (*os.File, releaseIdentity, error) {
+	fd, err := unix.Openat(int(root.Fd()), releaseStagingName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, releaseIdentity{}, failure("RECOVERY_REQUIRED", 409)
+	}
+	staging := os.NewFile(uintptr(fd), "release-staging")
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Uid != uint32(os.Geteuid()) || st.Mode&0077 != 0 {
+		staging.Close()
+		return nil, releaseIdentity{}, failure("DESTINATION_IDENTITY_CHANGED", 409)
+	}
+	return staging, releaseStatIdentity(st), nil
+}
+
 // openReleaseDirectories opens and checks the destination and staging directories.
 func openReleaseDirectories(d releaseDestinationRecord) (*os.File, *os.File, error) {
 	root, err := openReleaseDirectory(d.Path)
@@ -289,14 +283,12 @@ func openReleaseDirectories(d releaseDestinationRecord) (*os.File, *os.File, err
 		root.Close()
 		return nil, nil, failure("DESTINATION_IDENTITY_CHANGED", 409)
 	}
-	fd, err := unix.Openat(int(root.Fd()), releaseStagingName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	staging, stage, err := openReleaseStaging(root)
 	if err != nil {
 		root.Close()
-		return nil, nil, failure("RECOVERY_REQUIRED", 409)
+		return nil, nil, err
 	}
-	staging := os.NewFile(uintptr(fd), "release-staging")
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Uid != uint32(os.Geteuid()) || st.Mode&0077 != 0 || d.Staging == nil || releaseStatIdentity(st) != *d.Staging || d.Staging.Device != d.Identity.Device {
+	if d.Staging == nil || stage != *d.Staging || stage.Device != identity.Device {
 		staging.Close()
 		root.Close()
 		return nil, nil, failure("DESTINATION_IDENTITY_CHANGED", 409)

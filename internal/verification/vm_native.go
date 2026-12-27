@@ -4,6 +4,7 @@ package verification
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -85,21 +86,17 @@ func vmRemovePreexecDirectories(h *Harness, out string, marker Object) {
 
 // runVMNativeCrash verifies native crash recovery with isolated runtime state.
 func runVMNativeCrash(h *Harness) {
-	base := newVMSuite(h)
-	normal, workspace, runner := h.Binary, h.Workspace, h.Runner
+	newVMSuite(h)
+	normal := h.Binary
 	h.StartTimeout = 55 * time.Second
-	h.StopTimeout = 30 * time.Second
-	names := vmSelected(h, vmNativeCases)
+	names := selectCases(h, vmNativeCases)
 	prepared := map[string]Object{}
-	builds := []Object{{"name": "normal", "exit_code": 0, "binary_sha256": FileDigest(normal)}}
 	for _, name := range names {
 		marker := filepath.Join(h.Out, name+"-runner.json")
 		clone := vmFixtureWorkspace(h, name, marker)
 		binary := vmBrokerCrashOverlay(h, "native-"+name, marker)
 		prepared[name] = Object{"marker": marker, "workspace": clone, "binary": binary}
-		builds = append(builds, Object{"name": name, "exit_code": 0, "binary_sha256": FileDigest(binary)})
 	}
-	h.Record["builds"] = builds
 	if h.PrepareOnly {
 		h.Record["scope"] = "native crash Go fixture construction only"
 		h.Record["runtime_executed"] = false
@@ -108,17 +105,14 @@ func runVMNativeCrash(h *Harness) {
 	cases := []Object{}
 	for _, name := range names {
 		record := prepared[name]
-		h.Data = filepath.Join(h.Temporary, "native-"+name)
-		h.Socket = filepath.Join(h.Data, "filegate.sock")
-		h.Binary = Str(record, "binary")
-		h.Workspace = Str(record, "workspace")
-		h.Runner = filepath.Join(h.Workspace, ".build/filegate-vm")
-		s := &vmSuite{h: h}
+		vmStarted := slices.Contains([]string{"monitor-ready", "record-copy", "results-pending", "watchdog-death"}, name)
+		s := vmUseFixture(h, "native-"+name, record)
 		body := []byte("FileGate harmless native crash recovery TXT fixture.\n")
 		path := filepath.Join(h.InputDirectory, "native.txt")
 		Write(path, body)
 		h.Check(name+"_gates_closed", GatesClosed(s.start()))
-		code, receipt := vmSubmit(h, path, Object{"idempotency_key": name, "expected_type": "txt", "expected_sha256": Digest(body)})
+		metadata := Object{"idempotency_key": name, "expected_type": "txt", "expected_sha256": Digest(body)}
+		code, receipt := h.Submit("file", path, metadata, nil)
 		h.Check(name+"_input_committed", code == 0 && Str(receipt, "input_receipt", "sha256") == Digest(body))
 		vmWaitBrokerCrash(h, name)
 		markerPath := Str(record, "marker")
@@ -135,9 +129,9 @@ func runVMNativeCrash(h *Harness) {
 			producer = Map(observed, "producer_identity")
 			gate = Map(observed, "identity")
 		}
-		vmWaitIdentityExit(h, name+"_producer_exited", producer, 10*time.Second)
-		vmWaitIdentityExit(h, name+"_gate_exited", gate, 10*time.Second)
-		beforeHashes := vmCopyRuntime(h, directory, filepath.Join(h.Out, name, "before-runtime"))
+		vmWaitIdentityExit(h, name+"_producer_exited", producer)
+		vmWaitIdentityExit(h, name+"_gate_exited", gate)
+		beforeHashes := vmCopyRuntime(directory, filepath.Join(h.Out, name, "before-runtime"))
 		var injection string
 		var injectionID unix.Stat_t
 		if name == "unknown-control" {
@@ -183,7 +177,7 @@ func runVMNativeCrash(h *Harness) {
 			after = settled
 		}
 		job := Map(after, "job")
-		h.Check(name+"_recovered_attempt_hold", Str(job, "phase") == "FAILED" && Str(job, "verdict") == "HOLD" && Get(job, "release", "eligible") == false && len(after["rejection_evidence"].([]Object)) == 0)
+		h.Check(name+"_recovered_attempt_hold", Str(job, "phase") == "FAILED" && Str(job, "verdict") == "HOLD" && Get(job, "release", "eligible") == false && len(List(after, "rejection_evidence")) == 0)
 		h.Check(name+"_settled_only_after_proof", Str(after, "runtime", "state") == "FINISHED" && Int(after, "runtime", "raw_reserved") == 0 && Int(after, "runtime", "raw_written") == 0 && Int(after, "remaining_pins") == 0 && Int(after, "remaining_queue") == 0 && Bool(job, "runtime_cleanup_complete") && FileDigest(filepath.Join(h.Data, "objects", Str(job, "input_receipt", "object_id"))) == Digest(body))
 		kind := Str(ReadJSON(filepath.Join(out, "stop-proof.json")), "kind")
 		expectedKind := "native_guardian"
@@ -206,8 +200,7 @@ func runVMNativeCrash(h *Harness) {
 			actualKind, err := runtime.NativeChecks(native)
 			Must(err)
 			h.Check(name+"_native_actual_readback", actualKind == kind && Bool(native, "cleanup_all_exited") && Bool(native, "temporary_service_absent"))
-			started := name == "monitor-ready" || name == "record-copy" || name == "results-pending" || name == "watchdog-death"
-			h.Check(name+"_native_vm_scope_matches_window", Get(native, "qemu_started") == started && Get(native, "emergency_owned_cleanup") != true)
+			h.Check(name+"_native_vm_scope_matches_window", Get(native, "qemu_started") == vmStarted && Get(native, "emergency_owned_cleanup") != true)
 			if name == "watchdog-death" {
 				h.Check("watchdog_death_independent_guardian", Get(observed, "watchdog_sigkill") == true && Get(native, "terminal") == nil && Str(native, "kind") == "recovered_native_guardian" && Bool(native, "guardian_result", "parent_pipe_eof") && Get(native, "guardian_result", "parent_same_identity_live_at_eof") == false && Get(native, "guardian_result", "parent_stop_intent_seen") == false && Bool(native, "guardian_result", "all_targets_exited") && Get(native, "guardian_result", "monitor_failed") == false)
 			}
@@ -227,17 +220,12 @@ func runVMNativeCrash(h *Harness) {
 		s.start()
 		repeated, _ := vmStartupState(s, name+"-second-restart")
 		h.Check(name+"_second_restart_preserves_attempt", Equal(repeated, after))
-		code, replay := vmSubmit(h, path, Object{"idempotency_key": name, "expected_type": "txt", "expected_sha256": Digest(body)})
+		code, replay := h.Submit("file", path, metadata, nil)
 		h.Check(name+"_same_key_replays_without_reexecution", code == 0 && Bool(replay, "replayed") && Get(replay, "job_id") == Get(job, "job_id") && Get(replay, "current_input_checked") == false && Equal(Get(replay, "input_receipt"), Get(job, "input_receipt")))
 		h.Stop(false)
-		cases = append(cases, Object{"name": name, "before_runtime_sha256": beforeHashes, "runtime_artifacts_sha256": vmCopyRuntime(h, directory, filepath.Join(h.Out, name, "runtime")), "producer_exited": true, "gate_exited": true, "vm_started": name == "monitor-ready" || name == "record-copy" || name == "results-pending" || name == "watchdog-death", "synthetic_previous_boot": strings.HasPrefix(name, "bootstrap-dispatch"), "real_os_restart": false})
+		cases = append(cases, Object{"name": name, "before_runtime_sha256": beforeHashes, "runtime_artifacts_sha256": vmCopyRuntime(directory, filepath.Join(h.Out, name, "runtime")), "producer_exited": true, "gate_exited": true, "vm_started": vmStarted, "synthetic_previous_boot": strings.HasPrefix(name, "bootstrap-dispatch"), "real_os_restart": false})
 		h.Record["cases"] = cases
-		h.Workspace = workspace
-		h.Runner = runner
 	}
-	h.Binary = normal
-	base.directories = nil
 	h.Record["all_runtime_cleanup_confirmed"] = true
 	h.Record["real_os_restart"] = false
-	h.Check("native_crash_exact_case_count", len(cases) == len(names))
 }

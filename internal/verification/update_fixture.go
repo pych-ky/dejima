@@ -3,11 +3,11 @@ package verification
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,75 +25,52 @@ func selectedCase(h *Harness, fallback string) string {
 	return h.Cases[0]
 }
 
-// SnapshotUpdate reads the update database and hash its recorded state.
+// updateDatabase locates an update database for reading and returns a check that a stopped database stays unchanged.
+func updateDatabase(path string, stopped bool) (string, func()) {
+	source := "file:" + path + "?mode=ro"
+	// Look for the files that a live writer keeps beside the database.
+	active := func() bool { return Exists(path+"-wal") || Exists(path+"-shm") }
+	if !stopped || active() {
+		// A live database may change while it is read.
+		return source, func() {}
+	}
+	before := FileDigest(path)
+	// Compare the database with its state before reading.
+	return source + "&immutable=1", func() {
+		if active() || FileDigest(path) != before {
+			panic(Failure{"UPDATE_DATABASE_CHANGED_AFTER_STOP"})
+		}
+	}
+}
+
+// SnapshotUpdate reads the recorded state of the update database.
 func SnapshotUpdate(path string, normal, stopped bool) Object {
-	immutable := stopped && !Exists(path+"-wal") && !Exists(path+"-shm")
-	before := ""
-	dsn := "file:" + path + "?mode=ro"
-	if immutable {
-		before = FileDigest(path)
-		dsn += "&immutable=1"
+	source, unchanged := updateDatabase(path, stopped)
+	// Read the single value that a query returns.
+	value := func(query string) any { _, rows := readRows(source, query); return rows[0][0] }
+	result := Object{
+		"control":        dataRows(source, "SELECT data FROM update_control")[0],
+		"attempts":       dataRows(source, "SELECT data FROM update_attempts ORDER BY rowid"),
+		"reserved_bytes": value("SELECT coalesce(sum(reserved_bytes),0) FROM update_attempts"),
+		"integrity":      value("PRAGMA integrity_check"),
 	}
-	db, err := sql.Open("sqlite3", dsn)
-	Must(err)
-	defer db.Close()
-	result := Object{}
-	var body []byte
-	Must(db.QueryRow("SELECT data FROM update_control").Scan(&body))
-	result["control"] = Decode(body)
-	// Read the requested rows as JSON values.
-	jsonRows := func(query string) []any {
-		rows, err := db.Query(query)
-		Must(err)
-		defer rows.Close()
-		values := []any{}
-		for rows.Next() {
-			var body []byte
-			Must(rows.Scan(&body))
-			values = append(values, Decode(body))
-		}
-		Must(rows.Err())
-		return values
-	}
-	result["attempts"] = jsonRows("SELECT data FROM update_attempts ORDER BY rowid")
-	var reserved int64
-	var integrity string
-	Must(db.QueryRow("SELECT coalesce(sum(reserved_bytes),0) FROM update_attempts").Scan(&reserved))
-	Must(db.QueryRow("PRAGMA integrity_check").Scan(&integrity))
-	result["reserved_bytes"] = reserved
-	result["integrity"] = integrity
 	if normal {
-		rows, err := db.Query("SELECT update_id,directory,manifest_sha256,state FROM update_runtime ORDER BY rowid")
-		Must(err)
-		runtime := []any{}
-		for rows.Next() {
-			var id, directory, manifest, state string
-			Must(rows.Scan(&id, &directory, &manifest, &state))
-			runtime = append(runtime, Object{"update_id": id, "directory": directory, "manifest_sha256": manifest, "state": state})
-		}
-		Must(rows.Err())
-		Must(rows.Close())
-		result["runtime"] = runtime
-		rows, err = db.Query("SELECT job_id,attempt_id,update_id FROM update_waiters ORDER BY rowid")
-		Must(err)
+		result["runtime"] = namedRows(source, "SELECT update_id,directory,manifest_sha256,state FROM update_runtime ORDER BY rowid")
 		waiters := []any{}
-		for rows.Next() {
-			var job, attempt, id string
-			Must(rows.Scan(&job, &attempt, &id))
-			waiters = append(waiters, []string{job, attempt, id})
+		_, rows := readRows(source, "SELECT job_id,attempt_id,update_id FROM update_waiters ORDER BY rowid")
+		for _, row := range rows {
+			waiters = append(waiters, row)
 		}
-		Must(rows.Err())
-		Must(rows.Close())
 		result["waiters"] = waiters
-		var pins int64
-		Must(db.QueryRow("SELECT count(*) FROM resource_pins").Scan(&pins))
-		result["pins"] = pins
+		result["pins"] = value("SELECT count(*) FROM resource_pins")
 	}
-	Must(db.Close())
-	if immutable && (FileDigest(path) != before || Exists(path+"-wal") || Exists(path+"-shm")) {
-		panic(Failure{"UPDATE_DATABASE_CHANGED_AFTER_STOP"})
-	}
+	unchanged()
 	return result
+}
+
+// updateState reads the update records of the test broker's database.
+func (h *Harness) updateState(stopped bool) Object {
+	return SnapshotUpdate(filepath.Join(h.Data, "state.sqlite"), true, stopped)
 }
 
 // FixtureRegistration loads and check the registered update fixture.
@@ -114,13 +91,12 @@ func FixtureRegistration(h *Harness) Object {
 	Must(err)
 	library := h.Paths["library-sha256"]
 	h.Check("fixture_library_digest", len(library) == 64 && strings.Trim(library, "0123456789abcdef") == "")
-	vm := filepath.Join(workspace, "experiments/vm")
-	receiptPath := filepath.Join(vm, "evidence/build.json")
+	receiptPath := filepath.Join(workspace, "experiments/vm/evidence/build.json")
 	receipt := ReadJSON(receiptPath)
 	pins := Object{receiptPath: FileDigest(receiptPath), proof: FileDigest(proof)}
-	for _, group := range []struct{ name, base string }{{"artifacts", vm}, {"sources_sha256", vm}, {"external_sources_sha256", filepath.Join(workspace, "experiments")}, {"product_sources_sha256", workspace}} {
-		for name, want := range Map(receipt, group.name) {
-			path := filepath.Join(group.base, name)
+	for group, directory := range receiptGroups(workspace) {
+		for name, want := range Map(receipt, group) {
+			path := filepath.Join(directory, name)
 			h.Check("fixture_source_"+name, FileDigest(path) == want)
 			pins[path] = want
 		}
@@ -157,9 +133,7 @@ func fixtureHelperOverlay(h *Harness, manifest Object, mode string) {
 	overlay := filepath.Join(h.Out, "fixture-overlay.json")
 	WriteJSON(overlay, Object{"Replace": Object{source: target}})
 	helper := filepath.Join(h.Out, "fixture-helper")
-	result := Execute(workspace, []string{"go", "build", "-trimpath", "-buildvcs=false", "-overlay", overlay, "-o", helper, "./cmd/filegate-fixture-bridge"}, nil, 3*time.Minute)
-	Write(filepath.Join(h.Out, "fixture-helper-build.log"), append(result.Stdout, result.Stderr...))
-	h.Check("fixture_helper_overlay_build", result.ExitCode == 0)
+	h.goBuild(workspace, helper, "./cmd/filegate-fixture-bridge", "fixture-helper-build.log", "fixture_helper_overlay_build", 3*time.Minute, "-overlay", overlay)
 	Must(os.Chmod(helper, 0500))
 	pins := Map(manifest, "sha256")
 	delete(pins, Str(manifest, "helper"))
@@ -171,7 +145,8 @@ func fixtureHelperOverlay(h *Harness, manifest Object, mode string) {
 // runUpdateFixture runs the selected VM update fixture and record its results.
 func runUpdateFixture(h *Harness) {
 	name := selectedCase(h, "bridge")
-	h.Check("fixture_case", name == "bridge" || name == "preparation-cancel" || name == "driver-death" || name == "deadline" || name == "invalid-final")
+	h.Check("fixture_case", slices.Contains([]string{"bridge", "preparation-cancel", "driver-death", "deadline", "invalid-final"}, name))
+	interrupted := name == "preparation-cancel" || name == "driver-death"
 	h.Record["case"] = name
 	h.Record["kind"] = "go-update-nic-free-fixed-bridge"
 	h.Record["fixture_only"] = true
@@ -188,9 +163,7 @@ func runUpdateFixture(h *Harness) {
 	driver := h.Driver
 	if driver == "" {
 		driver = filepath.Join(h.Out, "update-driver")
-		result := Execute(h.Root, []string{"go", "build", "-trimpath", "-buildvcs=false", "-o", driver, "./experiments/productupdate/driver"}, nil, 90*time.Second)
-		Write(filepath.Join(h.Out, "build-driver.log"), append(result.Stdout, result.Stderr...))
-		h.Check("driver_build", result.ExitCode == 0)
+		h.goBuild(h.Root, driver, "./experiments/productupdate/driver", "build-driver.log", "driver_build", 90*time.Second)
 	}
 	h.Record["driver_sha256"] = FileDigest(driver)
 	if h.PrepareOnly {
@@ -206,15 +179,21 @@ func runUpdateFixture(h *Harness) {
 	state := filepath.Join(h.Out, "state")
 	runtime := filepath.Join(state, "runtime-"+id)
 	arguments := []string{driver, "--state", state, "--manifest", path, "--update-id", id}
-	stdout, err := os.OpenFile(filepath.Join(h.Out, "driver.stdout"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Reconcile the stored attempt after its driver has exited and keep the output.
+	recovered := func(label string) int {
+		result := Execute(h.Root, append(slices.Clone(arguments), "--recover"), nil, 45*time.Second)
+		Write(filepath.Join(h.Out, label+".stdout"), result.Stdout)
+		Write(filepath.Join(h.Out, label+".stderr"), result.Stderr)
+		return result.ExitCode
+	}
+	stdout, err := os.Create(filepath.Join(h.Out, "driver.stdout"))
 	Must(err)
 	defer stdout.Close()
-	stderr, err := os.OpenFile(filepath.Join(h.Out, "driver.stderr"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	stderr, err := os.Create(filepath.Join(h.Out, "driver.stderr"))
 	Must(err)
 	defer stderr.Close()
 	cmd := exec.Command(arguments[0], arguments[1:]...)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	Must(cmd.Start())
 	done := make(chan error, 1)
 	// Collect the fixture driver's exit status.
@@ -233,10 +212,7 @@ func runUpdateFixture(h *Harness) {
 			}
 		}
 		if exited && Exists(filepath.Join(state, "fixture.sqlite")) {
-			recovery := Execute(h.Root, append(append([]string{}, arguments...), "--recover"), nil, 45*time.Second)
-			observations["final_recovery_exit"] = recovery.ExitCode
-			Write(filepath.Join(h.Out, "final-recovery.stdout"), recovery.Stdout)
-			Write(filepath.Join(h.Out, "final-recovery.stderr"), recovery.Stderr)
+			observations["final_recovery_exit"] = recovered("final-recovery")
 		}
 		WriteJSON(filepath.Join(h.Out, "observations.json"), observations)
 	}()
@@ -267,18 +243,10 @@ func runUpdateFixture(h *Harness) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	if !exited {
-		Must(cmd.Process.Signal(syscall.SIGTERM))
-		select {
-		case <-done:
-			exited = true
-		case <-time.After(45 * time.Second):
-			panic(Failure{"driver_total_deadline"})
-		}
-	}
+	h.Check("driver_total_deadline", exited)
 	observations["driver_exit"] = cmd.ProcessState.ExitCode()
 	observations["elapsed_seconds"] = time.Since(started).Seconds()
-	if name == "preparation-cancel" || name == "driver-death" {
+	if interrupted {
 		h.Check("requested_interruption_boundary_observed", signaled)
 	}
 	pending := Map(observations, "pending")
@@ -286,10 +254,7 @@ func runUpdateFixture(h *Harness) {
 	h.Check("single_active_attempt", len(List(pending, "attempts")) == 1)
 	attempt := Map(List(pending, "attempts")[0])
 	h.Check("deadline_starts_at_reservation", Int(attempt, "deadline_continuous_ns")-Int(attempt, "started", "continuous_ns") == 600000000000)
-	recovery := Execute(h.Root, append(append([]string{}, arguments...), "--recover"), nil, 45*time.Second)
-	Write(filepath.Join(h.Out, "recover.stdout"), recovery.Stdout)
-	Write(filepath.Join(h.Out, "recover.stderr"), recovery.Stderr)
-	h.Check("recovery_process", recovery.ExitCode == 0)
+	h.Check("recovery_process", recovered("recover") == 0)
 	after := SnapshotUpdate(filepath.Join(state, "fixture.sqlite"), false, true)
 	observations["after"] = after
 	h.Check("sqlite_integrity", Str(after, "integrity") == "ok")
@@ -320,7 +285,7 @@ func runUpdateFixture(h *Harness) {
 			report := ReadJSON(filepath.Join(runtime, "output/final.json"))
 			h.Check("invalid_real_final_refused", report["all_network_requests_finished"] == false && Get(finished, "control_committed") == false && cmd.ProcessState.ExitCode() != 0)
 		}
-		if name == "preparation-cancel" || name == "driver-death" {
+		if interrupted {
 			h.Check("interruption_recorded", Str(finished, "reason") == "INTERRUPTED")
 		}
 	}
@@ -332,36 +297,18 @@ func runUpdateFixture(h *Harness) {
 		config := ReadJSON(filepath.Join(runtime, "output/watchdog/config.json"))
 		h.Check("native_update_profile", Str(config, "owner_kind") == "update")
 		h.Check("native_deadline_not_reset", Equal(Get(config, "continuous_start_ns"), Get(attempt, "started", "continuous_ns")) && Equal(config["continuous_deadline_ns"], attempt["deadline_continuous_ns"]))
-		argv := List(config, "vm_argv")
-		nicNone := false
-		for i, arg := range argv {
-			if arg == "-nic" && i+1 < len(argv) {
-				nicNone = argv[i+1] == "none"
-			}
-		}
-		h.Check("native_nic_none", nicNone)
+		h.Check("native_nic_none", networkDisabled(List(config, "vm_argv")))
 		native := ReadJSON(filepath.Join(runtime, "output/watchdog/results.json"))
 		h.Check("guardian_stop_verified", Bool(native, "guardian_result_verified"))
 		if name == "bridge" || name == "deadline" || name == "invalid-final" {
-			transfer := false
-			for _, event := range List(native, "broker_events") {
-				transfer = transfer || Str(event, "event") == "TRANSFER_ALLOWED"
-			}
-			h.Check("guest_preflight_before_transfer", Bool(native, "qemu_started") && transfer)
+			h.Check("guest_preflight_before_transfer", Bool(native, "qemu_started") && slices.Contains(column(List(native, "broker_events"), "event"), "TRANSFER_ALLOWED"))
 		}
 		if name == "deadline" {
 			h.Check("real_600_seconds_elapsed", time.Since(started) >= 600*time.Second)
 			h.Check("native_original_deadline_timeout", Str(native, "terminal", "reason") == "UPDATE_TIMEOUT" && !Exists(filepath.Join(runtime, "output/final.json")))
 		}
 	}
-	intent := ReadJSON(filepath.Join(runtime, "output/cleanup-intent.json"))
-	absent := true
-	for _, row := range List(intent, "directories") {
-		absent = absent && !Exists(Str(row, "path"))
-	}
-	h.Check("owned_external_directories_absent", absent)
-	stable := Encoded(finished)
-	recovery = Execute(h.Root, append(append([]string{}, arguments...), "--recover"), nil, 45*time.Second)
-	h.Check("repeat_recovery_process", recovery.ExitCode == 0)
-	h.Check("finished_attempt_not_rewritten", Equal(List(SnapshotUpdate(filepath.Join(state, "fixture.sqlite"), false, true), "attempts")[0], Decode(stable)))
+	h.Check("owned_external_directories_absent", directoriesAbsent(ReadJSON(filepath.Join(runtime, "output/cleanup-intent.json"))))
+	h.Check("repeat_recovery_process", recovered("repeat-recovery") == 0)
+	h.Check("finished_attempt_not_rewritten", Equal(List(SnapshotUpdate(filepath.Join(state, "fixture.sqlite"), false, true), "attempts")[0], finished))
 }

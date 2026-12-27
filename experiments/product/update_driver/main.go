@@ -23,7 +23,6 @@ type request struct {
 	Library   string               `json:"library_sha256,omitempty"`
 	UpdateID  string               `json:"update_id,omitempty"`
 	Report    json.RawMessage      `json:"report,omitempty"`
-	Reason    string               `json:"reason,omitempty"`
 	Cleaned   bool                 `json:"cleaned,omitempty"`
 }
 
@@ -120,8 +119,6 @@ func run() error {
 		output["restore_request"] = restored
 	case "final":
 		control, err = store.Final(r.UpdateID, r.Report, now)
-	case "stop":
-		control, err = store.Stop(r.UpdateID, r.Reason, now)
 	case "stopped":
 		control, err = store.Stopped(r.UpdateID, r.Cleaned, now)
 	case "recover":

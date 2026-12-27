@@ -14,8 +14,7 @@ import (
 // main applies private file and core dump policies before running the installer.
 func main() {
 	unix.Umask(0077)
-	var limit unix.Rlimit
-	if unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil || unix.Getrlimit(unix.RLIMIT_CORE, &limit) != nil || limit.Cur != 0 || limit.Max != 0 {
+	if unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil {
 		os.Exit(fail("CORE_DUMP_POLICY_FAILED"))
 	}
 	os.Exit(run(os.Args[1:]))

@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,14 +22,7 @@ func init() { Register("ingress-protocol", runIngress) }
 func VerifyBinaryProof(h *Harness) {
 	h.Check("binary_proof_supplied", h.BinaryProof != "")
 	proof := ReadJSON(h.BinaryProof)
-	var build Object
-	for _, row := range List(proof, "builds") {
-		if Str(row, "name") == "normal" {
-			build = Map(row)
-			break
-		}
-	}
-	h.Check("fixed_binary_proof", Bool(proof, "passed") && build != nil && Int(build, "exit_code") == 0 && FileDigest(h.Binary) == Str(build, "binary_sha256"))
+	h.Check("fixed_binary_proof", Bool(proof, "passed") && (Str(proof, "suite") == "startup" || Str(proof, "suite") == "native-crash") && FileDigest(h.Binary) == Str(proof, "binary_sha256"))
 	Write(filepath.Join(h.Out, "binary-proof.json"), Read(h.BinaryProof))
 	h.Record["binary_proof_sha256"] = FileDigest(h.BinaryProof)
 }
@@ -222,7 +214,7 @@ func runIngress(h *Harness) {
 		"transport.go":    FileDigest(filepath.Join(httpSource, "transport.go")),
 	}
 	health := h.Start()
-	h.Check("gates_closed", Get(health, "stage0_passed") == false && Get(health, "pass_enabled") == false && Get(health, "release_enabled") == false)
+	h.Check("gates_closed", GatesClosed(health))
 	status, bootstrap := h.Request("POST", "/v1/ui/bootstrap", Object{}, nil, nil)
 	h.Check("loopback_endpoint_obtained", status == 200)
 	endpoint, err := url.Parse(Str(bootstrap, "url"))
@@ -254,23 +246,9 @@ func runIngress(h *Harness) {
 	}
 	status, _ = h.Request("GET", "/v1/health", nil, nil, nil)
 	h.Check("http1_remains_available", status == 200)
-	counts := Object{}
-	empty := true
-	for _, name := range []string{"jobs", "objects", "reservations", "runtime_runs", "resource_pins", "scan_queue"} {
-		rows := h.Query("SELECT count(*) FROM " + name)
-		counts[name] = rows[0][0]
-		empty = empty && rows[0][0] == int64(0)
-	}
+	counts, empty := h.Counts("jobs", "objects", "reservations", "runtime_runs", "resource_pins", "scan_queue")
 	h.Record["ledger"] = counts
-	partial, err := os.ReadDir(filepath.Join(h.Data, "partial"))
-	Must(err)
-	objects, err := os.ReadDir(filepath.Join(h.Data, "objects"))
-	Must(err)
-	h.Check("no_intake_or_reservation", empty && len(partial) == 0 && len(objects) == 0)
+	h.Check("no_intake_or_reservation", empty && len(entryNames(filepath.Join(h.Data, "partial"))) == 0 && len(entryNames(filepath.Join(h.Data, "objects"))) == 0)
 	h.Stop(false)
-	logs := 0
-	for _, body := range h.Logs {
-		logs += len(body)
-	}
-	h.Check("raw_service_output_empty", logs == 0)
+	h.Check("raw_service_output_empty", len(bytes.Join(h.Logs, nil)) == 0)
 }

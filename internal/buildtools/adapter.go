@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -17,7 +18,6 @@ const adapterSourceID = "1.4.7:664452aed0a0e53f1c5cd9cdda0f4f4b5714c292:filegate
 const adapterBuildSHA256 = "9d77f0b3e492d285cae4de72d83a7023d238ee05bb5ca616a5514579d5480a96"
 const adapterManifestSHA256 = "af669a55003a494f487ce7ae14e7861cd8e28a8738ef2fbaa436d9e9bf821c05"
 const adapterInputsSHA256 = "e3687caac059522d58deb926400c1d7d4f5bd01f87a0fea8c661915f4049d7f6"
-const retiredAdapterBindings = "experiments/av/adopted-bindings.json"
 
 var libraryName = regexp.MustCompile(`^lib(?:clamav|freshclam|clamunrar|clamunrar_iface)\.so(?:\.[0-9]+)*$`)
 
@@ -90,16 +90,6 @@ func number(value map[string]any, name string) int64 {
 	return int64(result)
 }
 
-// contains checks whether an array includes the given string.
-func contains(values []any, value string) bool {
-	for _, entry := range values {
-		if entry == value {
-			return true
-		}
-	}
-	return false
-}
-
 // verifyLibraryELF reads dependency and soname metadata from an AArch64 library.
 func verifyLibraryELF(path string) (adapterELF, error) {
 	result := adapterELF{Machine: "AArch64", Needed: []string{}, SONAME: []string{}, RPath: []string{}}
@@ -161,7 +151,8 @@ func verifyLibraries(root string, manifest map[string]any) error {
 	families := map[string]bool{}
 	total := int64(0)
 	for _, row := range entries {
-		if !strings.HasPrefix(row.Path, "lib/") || !libraryName.MatchString(strings.TrimPrefix(row.Path, "lib/")) || names[row.Path] {
+		rel, ok := strings.CutPrefix(row.Path, "lib/")
+		if !ok || !libraryName.MatchString(rel) || names[row.Path] {
 			return errors.New("fixed library path rejected")
 		}
 		names[row.Path] = true
@@ -198,7 +189,8 @@ func verifyLibraries(root string, manifest map[string]any) error {
 			if err != nil || row.ELF == nil || !reflect.DeepEqual(actual, *row.ELF) || !reflect.DeepEqual(actual.RPath, []string{"$ORIGIN"}) || len(actual.SONAME) != 1 {
 				return errors.New("fixed library ELF binding mismatch")
 			}
-			families[strings.Split(filepath.Base(row.Path), ".so")[0]] = true
+			family, _, _ := strings.Cut(filepath.Base(row.Path), ".so")
+			families[family] = true
 		}
 	}
 	actual, err := os.ReadDir(filepath.Join(root, "lib"))
@@ -217,7 +209,7 @@ func verifyLibraries(root string, manifest map[string]any) error {
 			}
 			continue
 		}
-		for _, name := range append(append([]string{}, row.ELF.SONAME...), row.ELF.Needed...) {
+		for _, name := range slices.Concat(row.ELF.SONAME, row.ELF.Needed) {
 			if (strings.HasPrefix(name, "libclam") || strings.HasPrefix(name, "libfreshclam")) && !names["lib/"+name] {
 				return errors.New("fixed library family incomplete")
 			}
@@ -259,7 +251,7 @@ func VerifyAdapter(path, avRoot string) (AdapterBinding, error) {
 		return binding, errors.New("fixed adapter build identity mismatch")
 	}
 	tests, _ := manifest["upstream_tests_passed"].([]any)
-	if !contains(tests, "libclamav") || !contains(tests, "libclamav_rust") {
+	if !slices.Contains(tests, any("libclamav")) || !slices.Contains(tests, any("libclamav_rust")) {
 		return binding, errors.New("upstream library tests missing")
 	}
 	inputsHash, err := SHA(filepath.Join(path, "inputs/inputs.json"))
