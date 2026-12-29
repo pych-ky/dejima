@@ -230,7 +230,7 @@ func monitor(ctx context.Context, r *hostvm.Runtime, config, report object, cont
 	if hostvm.Int(boot, "exit_status") != 0 || boot["failure"] != nil || boot["start_acknowledged"] != true || boot["stop_verified"] != true {
 		return failure("NATIVE_PROOF_BOOTSTRAP_FAILED")
 	}
-	until := time.Now().Add(5 * time.Second)
+	until := time.Now().Add(30 * time.Second)
 	var client *net.UnixConn
 	for time.Now().Before(until) && ctx.Err() == nil {
 		disk, err := hostvm.NativeEvents(control)

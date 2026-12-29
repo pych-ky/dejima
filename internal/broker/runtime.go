@@ -21,7 +21,7 @@ var runtimeSummaryReasons = map[string]bool{
 	"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true,
 	"HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true,
 	"WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true,
-	"INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true,
+	"INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true, "VM_START_FAILED": true,
 }
 
 type runtimeSummary struct {
@@ -518,12 +518,16 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 		if reason != "" {
 			j.Phase = "FAILED"
 			j.ExecutionErrors = append(j.ExecutionErrors, reason)
-			j.ReasonCodes = append(j.ReasonCodes, reason)
+			if !slices.Contains(j.ReasonCodes, reason) {
+				j.ReasonCodes = append(j.ReasonCodes, reason)
+			}
 		}
 		if cancelled != 0 {
 			j.Phase = "CANCELLED"
 			j.ExecutionErrors = append(j.ExecutionErrors, "CANCELLED")
-			j.ReasonCodes = append(j.ReasonCodes, "CANCELLED")
+			if !slices.Contains(j.ReasonCodes, "CANCELLED") {
+				j.ReasonCodes = append(j.ReasonCodes, "CANCELLED")
+			}
 		}
 		if (report == nil || reason != "" || cancelled != 0) && j.Coverage.AVResult != "detected" {
 			j.Coverage.AVResult = "inconclusive"
@@ -550,13 +554,17 @@ func (b *Broker) finishScanLocked(run *scanRun, report *scanReport, reason strin
 			statement{"DELETE FROM scan_queue WHERE attempt_id=?", []any{j.AttemptID}}); err != nil {
 			return err
 		}
-		if retry := j.retryReason(); retry != "" && cancelled == 0 && b.config.VM != nil && b.admission(tx, 0) == nil {
-			j.Retry = &ScanRetry{AttemptID: j.AttemptID, Reason: retry, StopFailure: j.StopFailure, VMUnstarted: !run.scanPossible && j.ScanDetails == nil}
-			if j.ScanDetails != nil {
-				j.Retry.Diagnostics = j.ScanDetails.Diagnostics
-			}
-			if _, err = b.queueAttempt(ctx, tx, j); err != nil {
-				return err
+		if retry := j.retryReason(); retry != "" && !b.closed && cancelled == 0 && b.config.VM != nil {
+			// Allow requeueing during transient memory pressure; scanLoop still waits for pressure recovery before starting.
+			admitErr := b.admission(tx, 0)
+			if admitErr == nil || errorReason(admitErr) == "HOST_RESOURCE_PRESSURE" && b.storageAdmission(tx, 0) == nil {
+				j.Retry = &ScanRetry{AttemptID: j.AttemptID, Reason: retry, StopFailure: j.StopFailure, VMUnstarted: !run.scanPossible && j.ScanDetails == nil}
+				if j.ScanDetails != nil {
+					j.Retry.Diagnostics = j.ScanDetails.Diagnostics
+				}
+				if _, err = b.queueAttempt(ctx, tx, j); err != nil {
+					return err
+				}
 			}
 		}
 	} else if _, err = tx.Exec("UPDATE runtime_runs SET state='STOP_FAILED' WHERE attempt_id=?", j.AttemptID); err != nil {
@@ -583,6 +591,15 @@ func (j Job) retryReason() string {
 	}
 	if slices.Contains(j.ExecutionErrors, "VM_STOP_FAILED") {
 		return "VM_STOP_FAILED"
+	}
+	if slices.Contains(j.ExecutionErrors, "VM_START_FAILED") {
+		return "VM_START_FAILED"
+	}
+	if slices.Contains(j.ExecutionErrors, "HOST_RESOURCE_PRESSURE") {
+		return "HOST_RESOURCE_PRESSURE"
+	}
+	if slices.Contains(j.ExecutionErrors, "INTERRUPTED") {
+		return "INTERRUPTED"
 	}
 	if slices.Contains(j.ReasonCodes, "AV_TIME_LIMIT") {
 		return "AV_TIME_LIMIT"

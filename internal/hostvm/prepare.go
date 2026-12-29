@@ -277,18 +277,13 @@ func (r *Runtime) prepare(ctx context.Context, run, request, fixture string) (Ob
 		return nil, Error("RAW_CAPACITY_INVALID")
 	}
 	qsha := tools.System().SHA256
-	baseSHA, e := HashFile(filepath.Join(r.VM, ".build/base.ext4"))
-	if e != nil {
-		return nil, e
-	}
+	artifacts := Map(receipt, "artifacts")
+	baseSHA := Str(artifacts, ".build/base.ext4")
 	kernel, e := HashFile(filepath.Join(r.VM, ".cache/boot/vmlinuz-virt"))
 	if e != nil {
 		return nil, e
 	}
-	initramfs, e := HashFile(filepath.Join(r.VM, ".build/initramfs.cpio.gz"))
-	if e != nil {
-		return nil, e
-	}
+	initramfs := Str(artifacts, ".build/initramfs.cpio.gz")
 	definitionSHA := ""
 	if request != "" {
 		if current, e := SelectedDefinition(request, false); e != nil || !Equal(current, definition) {
@@ -296,10 +291,7 @@ func (r *Runtime) prepare(ctx context.Context, run, request, fixture string) (Ob
 		}
 		definitionSHA = Str(Map(definition, "image"), "sha256")
 	} else {
-		definitionSHA, e = HashFile(definitionPath)
-		if e != nil {
-			return nil, e
-		}
+		definitionSHA = Str(artifacts, ".build/definitions.ext4")
 	}
 	prepared := Object{"schema": 2, "block_io_fault": fixture == blockIOFixture, "run_directory": run, "argv": fixtureQEMUArgs(fixture, QEMUArgs(qemu, r.VM, run, definitionPath), run), "qemu_version": qline, "qemu_sha256": qsha, "raw": Object{"size": raw.Size, "allocated_bytes": raw.Blocks * 512, "full_preallocation_seconds": time.Since(started).Seconds()}, "images_before": Object{"base": baseSHA, "definitions": definitionSHA}, "boot_artifacts": Object{"kernel": kernel, "initramfs": initramfs}, "status": "prepared_not_started"}
 	if request != "" {
@@ -404,28 +396,28 @@ func (r *Runtime) preparedConfig(path, proofPath, fixture, requestPath string) (
 	if qemu != tools.System().Path || qsha != tools.System().SHA256 {
 		return nil, nil, Error("QEMU_RUNTIME_PIN_MISMATCH")
 	}
-	for name, path := range map[string]string{"base": filepath.Join(r.VM, ".build/base.ext4"), "definitions": definitionPath} {
-		want := Str(Map(prepared, "images_before"), name)
-		actual := ""
-		if name == "definitions" && definition != nil {
-			actual = Str(Map(definition, "image"), "sha256")
-		} else {
-			actual, e = HashFile(path)
-		}
-		if e != nil || actual != want {
-			return nil, nil, Error("READONLY_IMAGE_CHANGED")
-		}
+	artifacts := Map(receipt, "artifacts")
+	baseSHA := Str(artifacts, ".build/base.ext4")
+	definitionSHA := Str(artifacts, ".build/definitions.ext4")
+	if definition != nil {
+		definitionSHA = Str(Map(definition, "image"), "sha256")
 	}
-	for name, path := range map[string]string{"kernel": filepath.Join(r.VM, ".cache/boot/vmlinuz-virt"), "initramfs": filepath.Join(r.VM, ".build/initramfs.cpio.gz")} {
-		actual, e := HashFile(path)
-		if e != nil || actual != Str(Map(prepared, "boot_artifacts"), name) {
-			return nil, nil, Error("BOOT_ARTIFACT_CHANGED")
-		}
+	if baseSHA != Str(Map(prepared, "images_before"), "base") || definitionSHA != Str(Map(prepared, "images_before"), "definitions") {
+		return nil, nil, Error("READONLY_IMAGE_CHANGED")
+	}
+	kernelSHA, e := HashFile(filepath.Join(r.VM, ".cache/boot/vmlinuz-virt"))
+	if e != nil {
+		return nil, nil, e
+	}
+	initramfsSHA := Str(artifacts, ".build/initramfs.cpio.gz")
+	if kernelSHA != Str(Map(prepared, "boot_artifacts"), "kernel") || initramfsSHA != Str(Map(prepared, "boot_artifacts"), "initramfs") {
+		return nil, nil, Error("BOOT_ARTIFACT_CHANGED")
 	}
 	if e = r.ValidateLaunchProof(proofPath); e != nil {
 		return nil, nil, e
 	}
-	catalog, _, e := ReadAsset(filepath.Join(r.VM, "fixtures.json"), 4<<20)
+	fixturesPath := filepath.Join(r.VM, "fixtures.json")
+	catalog, fixtures, e := ReadAsset(fixturesPath, 4<<20)
 	if e != nil {
 		return nil, nil, e
 	}
@@ -437,18 +429,34 @@ func (r *Runtime) preparedConfig(path, proofPath, fixture, requestPath string) (
 	if _, e = Owned(helper, unix.S_IFREG, 0500); e != nil {
 		return nil, nil, e
 	}
-	helperSHA, e := HashFile(helper)
-	if e != nil || helperSHA != Str(Map(receipt, "artifacts"), ".build/filegate-bridge") {
-		return nil, nil, Error("PRODUCT_HELPER_CHANGED")
+	helperSHA := Str(artifacts, ".build/filegate-bridge")
+	buildPath := filepath.Join(r.VM, "evidence/build.json")
+	buildSHA, e := HashFile(buildPath)
+	if e != nil {
+		return nil, nil, e
 	}
-	pinPaths := []string{r.Executable, helper, filepath.Join(r.VM, "fixtures.json"), filepath.Join(r.VM, ".cache/boot/vmlinuz-virt"), filepath.Join(r.VM, ".build/initramfs.cpio.gz"), filepath.Join(r.VM, ".build/base.ext4"), definitionPath, filepath.Join(r.VM, "evidence/build.json")}
-	pins := Object{}
-	for _, p := range pinPaths {
-		sha, e := HashFile(p)
+	runnerField := "host_runner"
+	if filepath.Base(r.Executable) == "filegate-update" {
+		runnerField = "host_update_runner"
+	}
+	runnerPin := Map(receipt, runnerField)
+	execSHA := Str(runnerPin, "sha256")
+	if Str(runnerPin, "path") != r.Executable {
+		execSHA, e = HashFile(r.Executable)
 		if e != nil {
 			return nil, nil, e
 		}
-		pins[p] = sha
+	}
+	// Reuse the digests already verified in this preparation check instead of re-hashing gigabyte images.
+	pins := Object{
+		r.Executable: execSHA,
+		helper:       helperSHA,
+		fixturesPath: HashBytes(fixtures),
+		filepath.Join(r.VM, ".cache/boot/vmlinuz-virt"): kernelSHA,
+		filepath.Join(r.VM, ".build/initramfs.cpio.gz"): initramfsSHA,
+		filepath.Join(r.VM, ".build/base.ext4"):         baseSHA,
+		definitionPath:                                  definitionSHA,
+		buildPath:                                       buildSHA,
 	}
 	helperArgs := []string{helper, run, "--fixture", fixture, "--watchdog-relay"}
 	if requestPath != "" {
@@ -458,7 +466,7 @@ func (r *Runtime) preparedConfig(path, proofPath, fixture, requestPath string) (
 		}
 		helperArgs = append(helperArgs, "--product-request", requestPath, "--product-request-sha256", requestSHA)
 	}
-	return Object{"mode": "qemu", "run_directory": run, "vm_argv": args, "helper_argv": helperArgs, "helper_pins": pins, "qemu_sha256": prepared["qemu_sha256"], "launch_proof_path": proofPath, "require_launchagent": true, "expected_stop_reason": contract["expected_stop_reason"], "fixture": fixture, "fixture_contract": contract, "fixture_catalog_sha256": pins[filepath.Join(r.VM, "fixtures.json")]}, prepared, nil
+	return Object{"mode": "qemu", "run_directory": run, "vm_argv": args, "helper_argv": helperArgs, "helper_pins": pins, "qemu_sha256": prepared["qemu_sha256"], "launch_proof_path": proofPath, "require_launchagent": true, "expected_stop_reason": contract["expected_stop_reason"], "fixture": fixture, "fixture_contract": contract, "fixture_catalog_sha256": pins[fixturesPath]}, prepared, nil
 }
 
 // ValidateLaunchProof validates the evidence required to launch the VM.

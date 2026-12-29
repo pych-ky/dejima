@@ -503,6 +503,11 @@ func (b *Broker) admission(tx *sql.Tx, newOriginalBytes int64) error {
 	if err := b.pressureGateLocked(); err != nil {
 		return err
 	}
+	return b.storageAdmission(tx, newOriginalBytes)
+}
+
+// storageAdmission checks recovery state, database budgets and free space without rejecting transient memory pressure.
+func (b *Broker) storageAdmission(tx *sql.Tx, newOriginalBytes int64) error {
 	if b.recoveryBlocked {
 		return failure("RECOVERY_REQUIRED", 503)
 	}

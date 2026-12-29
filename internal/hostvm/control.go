@@ -21,7 +21,7 @@ import (
 func PlistBytes(control, binary string) []byte {
 	// Escape a value for the launch agent property list.
 	escape := func(s string) string { var b bytes.Buffer; _ = xml.EscapeText(&b, []byte(s)); return b.String() }
-	return []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>AbandonProcessGroup</key><false/><key>KeepAlive</key><false/><key>Label</key><string>com.filegate.stage0.integrated." + escape(filepath.Base(control)) + "</string><key>ProcessType</key><string>Background</string><key>ProgramArguments</key><array><string>" + escape(binary) + "</string><string>" + escape(filepath.Join(control, "config.json")) + "</string></array><key>RunAtLoad</key><true/><key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer></dict></dict></plist>\n")
+	return []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>AbandonProcessGroup</key><false/><key>KeepAlive</key><false/><key>Label</key><string>com.filegate.stage0.integrated." + escape(filepath.Base(control)) + "</string><key>ProcessType</key><string>Standard</string><key>ProgramArguments</key><array><string>" + escape(binary) + "</string><string>" + escape(filepath.Join(control, "config.json")) + "</string></array><key>RunAtLoad</key><true/><key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer></dict></dict></plist>\n")
 }
 
 type Control struct {
@@ -126,17 +126,15 @@ func (c *Control) Bootstrap(ctx context.Context) (Object, error) {
 }
 
 // AuthorizeStart checks the startup evidence before authorizing the watchdog.
-func (c *Control) AuthorizeStart(events []Object) (bool, error) {
+func (c *Control) AuthorizeStart() (bool, error) {
 	if c.StartRecorded {
 		return true, nil
 	}
-	var first Object
-	for _, v := range events {
-		if Str(v, "event") == "WATCHDOG_STARTED" {
-			first = v
-			break
-		}
+	events, e := NativeEvents(c.Directory)
+	if e != nil {
+		return false, e
 	}
+	first := firstEvent(events, "WATCHDOG_STARTED")
 	if first == nil {
 		return false, nil
 	}
@@ -278,7 +276,7 @@ func ServiceAbsent(target string) (bool, error) {
 	if !regexpService(target) {
 		return false, Error("NATIVE_SERVICE_SCOPE_INVALID")
 	}
-	result := CommandResult(context.Background(), []string{"/bin/launchctl", "print", target}, 5*time.Second)
+	result := CommandResult(context.Background(), []string{"/bin/launchctl", "print", target}, 15*time.Second)
 	return Int(result, "exit_status") == 113 && strings.Contains(Str(result, "stderr"), "Could not find service"), nil
 }
 

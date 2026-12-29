@@ -11,7 +11,7 @@ import (
 
 // HostVersion obtains the operating system version.
 func (r *Runtime) HostVersion() (Object, error) {
-	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, c := context.WithTimeout(context.Background(), 15*time.Second)
 	defer c()
 	b, e := exec.CommandContext(ctx, "/usr/bin/sw_vers").Output()
 	if e != nil {

@@ -24,7 +24,7 @@ var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Clock reads the host clock used by the runtime.
 func (r *Runtime) Clock() (uint64, error) {
-	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, c := context.WithTimeout(context.Background(), 15*time.Second)
 	defer c()
 	b, e := exec.CommandContext(ctx, r.NativeBinary, "clock").Output()
 	if e != nil {
@@ -39,7 +39,7 @@ func (r *Runtime) Clock() (uint64, error) {
 
 // NativePlatform collects the native host platform details.
 func (r *Runtime) NativePlatform() (Object, error) {
-	ctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, c := context.WithTimeout(context.Background(), 15*time.Second)
 	defer c()
 	b, e := exec.CommandContext(ctx, r.NativeBinary, "platform").Output()
 	if e != nil {

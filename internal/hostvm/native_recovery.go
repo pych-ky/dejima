@@ -246,7 +246,8 @@ func (r *Runtime) RecoverNative(out string, req Object, profile Profile) (Object
 	if e != nil || !bytes.Equal(body, PlistBytes(control, r.NativeBinary)) {
 		return nil, Error("NATIVE_LAUNCH_FILES_CHANGED")
 	}
-	until := time.Now().Add(16 * time.Second)
+	// The watchdog verifies the launch files before its 15-second heartbeat timeout starts.
+	until := time.Now().Add(26 * time.Second)
 	var events []Object
 	var first, terminal Object
 	for {

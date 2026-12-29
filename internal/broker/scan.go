@@ -362,7 +362,7 @@ func (b *Broker) acceptReport(run *scanRun) (scanReport, string, error) {
 			j.Coverage.AVResult = "inconclusive"
 		}
 		switch report.Result.Reasons[0] {
-		case "LIMIT_EXCEEDED", "SCAN_TIMEOUT", "WORKSPACE_IO_ERROR", "INVALID_JSON", "ARCHIVE_CORRUPT", "ARCHIVE_PROFILE_UNSUPPORTED", "ENCRYPTED_ARCHIVE",
+		case "LIMIT_EXCEEDED", "SCAN_TIMEOUT", "WORKSPACE_IO_ERROR", "ARCHIVE_CORRUPT", "ARCHIVE_PROFILE_UNSUPPORTED", "ENCRYPTED_ARCHIVE",
 			"ENCRYPTED_PDF", "PDF_STRUCTURE_UNVERIFIED", "PDF_ACTIVE_CONTENT", "PDF_ATTACHMENTS":
 			j.Coverage.AVResult = "inconclusive"
 		}

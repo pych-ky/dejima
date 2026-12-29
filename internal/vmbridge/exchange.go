@@ -15,6 +15,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Give the watchdog's 15-second workspace timeout priority when the guest stops responding.
+const transferTimeout = 20 * time.Second
+
 type exchange struct {
 	run          string
 	request      object
@@ -104,8 +107,8 @@ func boundedLine(r *bufio.Reader, limit int) ([]byte, error) {
 }
 
 // receive receives a bounded guest message.
-func (x *exchange) receive(connection net.Conn, reader *bufio.Reader) (object, error) {
-	if err := connection.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+func (x *exchange) receive(connection net.Conn, reader *bufio.Reader, timeout time.Duration) (object, error) {
+	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
 	body, err := boundedLine(reader, reportLimit)
@@ -127,7 +130,7 @@ func (x *exchange) receive(connection net.Conn, reader *bufio.Reader) (object, e
 // transfer transfers the scan input and reads the guest's response.
 func (x *exchange) transfer(source *os.File, before unix.Stat_t, header []byte, input io.Reader) error {
 	channel := filepath.Join(x.run, "channel.sock")
-	until := time.Now().Add(10 * time.Second)
+	until := time.Now().Add(30 * time.Second)
 	for time.Now().Before(until) {
 		if _, err := os.Stat(channel); err == nil {
 			break
@@ -137,17 +140,18 @@ func (x *exchange) transfer(source *os.File, before unix.Stat_t, header []byte, 
 	if err := os.Chmod(channel, 0600); err != nil {
 		return err
 	}
-	connection, err := net.DialTimeout("unix", channel, 10*time.Second)
+	connection, err := net.DialTimeout("unix", channel, 15*time.Second)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
 	reader := bufio.NewReader(connection)
-	ready, err := x.receive(connection, reader)
+	// Allow the guest boot budget before the first preflight and workspace messages arrive.
+	ready, err := x.receive(connection, reader, 55*time.Second)
 	if err != nil || !preflight(ready, x.request) {
 		return errInvalid
 	}
-	first, err := x.receive(connection, reader)
+	first, err := x.receive(connection, reader, 55*time.Second)
 	if err != nil {
 		return err
 	}
@@ -201,7 +205,7 @@ func (x *exchange) transfer(source *os.File, before unix.Stat_t, header []byte, 
 		if !time.Now().Before(until) {
 			return errInvalid
 		}
-		record, err := x.receive(connection, reader)
+		record, err := x.receive(connection, reader, transferTimeout)
 		if err != nil {
 			return err
 		}
@@ -278,7 +282,7 @@ func (x *exchange) workspaceError(m object) bool {
 func sendInput(connection net.Conn, source *os.File, before unix.Stat_t, header []byte, expected string) error {
 	// Send bytes before the connection's write deadline.
 	write := func(body []byte) error {
-		if err := connection.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		if err := connection.SetWriteDeadline(time.Now().Add(transferTimeout)); err != nil {
 			return err
 		}
 		for len(body) > 0 {
