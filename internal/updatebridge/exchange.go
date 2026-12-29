@@ -34,9 +34,8 @@ type exchange struct {
 
 // Run handles the bridge invocation for an update.
 func Run(directory, requestPath, requestSHA string, input io.Reader, output io.Writer) error {
-	v, body, err := readControl(requestPath, 16384)
-	r, ok := v.(object)
-	if err != nil || !ok || !fields(r, "schema profile fixture_only attempt restore library_sha256 manifest_sha256 job_id attempt_id expected_sha256 byte_size definition_cache") ||
+	r, body, err := readControl(requestPath, 16384)
+	if err != nil || !fields(r, "schema profile fixture_only attempt restore library_sha256 manifest_sha256 job_id attempt_id expected_sha256 byte_size definition_cache") ||
 		!integer(r["schema"], 2, 2) || !validDigest(requestSHA) || digest(body) != requestSHA || r["profile"] != updateProfile || r["fixture_only"] != false {
 		return errInvalid
 	}
@@ -51,9 +50,8 @@ func Run(directory, requestPath, requestSHA string, input io.Reader, output io.W
 		return errInvalid
 	}
 	registration := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(requestPath))), "update-runtime.json")
-	v, body, err = readControl(registration, 1<<20)
-	m, ok := v.(object)
-	if err != nil || !ok || digest(body) != r["manifest_sha256"] || m["profile"] != updateProfile || m["fixture_only"] != false {
+	m, body, err := readControl(registration, 1<<20)
+	if err != nil || digest(body) != r["manifest_sha256"] || m["profile"] != updateProfile || m["fixture_only"] != false {
 		return errInvalid
 	}
 	attempt, ok := r["attempt"].(object)

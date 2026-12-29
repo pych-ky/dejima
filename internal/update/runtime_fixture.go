@@ -4,8 +4,6 @@ package update
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -112,13 +110,12 @@ func (s *Store) RunFixture(ctx context.Context, manifestPath, directory, id stri
 		return result, err
 	}
 	payload := encoded(restore)
-	digest := sha256.Sum256(payload)
 	manifestSHA, err := runtimeFileSHA(manifestPath)
 	if err != nil {
 		return result, err
 	}
 	r := runtimeRequest{1, fixtureRuntimeProfile, true, attempt, restore, m.LibrarySHA256, manifestSHA,
-		"update_" + id, id, hex.EncodeToString(digest[:]), int64(len(payload))}
+		"update_" + id, id, sha256Text(payload), int64(len(payload))}
 	if err = runtimeWrite(filepath.Join(directory, "request.json"), r); err != nil {
 		return result, err
 	}
@@ -127,15 +124,7 @@ func (s *Store) RunFixture(ctx context.Context, manifestPath, directory, id stri
 		return result, err
 	}
 	defer lock.Close()
-	var identity unix.Stat_t
-	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil || unix.Fstat(int(lock.Fd()), &identity) != nil || runtimeSyncFile(lock) != nil {
-		return result, Invalid
-	}
-	requestSHA, err := runtimeFileSHA(filepath.Join(directory, "request.json"))
-	if err != nil {
-		return result, err
-	}
-	if err = runtimeWrite(filepath.Join(directory, "launch-intent.json"), runtimeLaunch{1, id, requestSHA, uint64(identity.Dev), identity.Ino}); err != nil {
+	if err = recordRuntimeLaunch(lock, directory, id); err != nil {
 		return result, err
 	}
 	if _, err = s.db.Exec("UPDATE update_fixture_runtime SET state='STARTING' WHERE update_id=? AND state='RESERVED'", id); err != nil {
@@ -155,6 +144,19 @@ func (s *Store) RunFixture(ctx context.Context, manifestPath, directory, id stri
 	}
 	settled.Reason = result.Reason
 	return settled, err
+}
+
+// recordRuntimeLaunch binds the request and producer lock before starting an update.
+func recordRuntimeLaunch(lock *os.File, directory, id string) error {
+	var identity unix.Stat_t
+	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil || unix.Fstat(int(lock.Fd()), &identity) != nil || runtimeSyncFile(lock) != nil {
+		return Invalid
+	}
+	requestSHA, err := runtimeFileSHA(filepath.Join(directory, "request.json"))
+	if err != nil {
+		return err
+	}
+	return runtimeWrite(filepath.Join(directory, "launch-intent.json"), runtimeLaunch{1, id, requestSHA, uint64(identity.Dev), identity.Ino})
 }
 
 // runtimeCapacity checks that the update has sufficient unreserved storage.

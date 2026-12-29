@@ -255,7 +255,7 @@ func workspaceInputs(ctx context.Context, options WorkspaceOptions) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	for _, encoded := range bytes.Split(listed, []byte{0}) {
+	for encoded := range bytes.SplitSeq(listed, []byte{0}) {
 		if name := string(encoded); name != "" && managed(name) {
 			inputs[name] = ""
 		}

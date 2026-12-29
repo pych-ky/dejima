@@ -168,7 +168,7 @@ func (r *Runtime) fixtureMain(o scanOptions) (int, error) {
 			return 2, e
 		}
 		defer slot.Close()
-		evidence, kind, e := r.cleanFixture(o.out, req)
+		evidence, kind, e := r.cleanScan(o.out, req, fixtureFiles(o.fixture))
 		if e != nil {
 			return 1, e
 		}
@@ -177,64 +177,6 @@ func (r *Runtime) fixtureMain(o scanOptions) (int, error) {
 		return 0, e
 	}
 	return r.executeFixture(ctx, o, req)
-}
-
-// cleanFixture validates and reclaims a completed fixture run.
-func (r *Runtime) cleanFixture(out string, req Object) (Object, string, error) {
-	var native Object
-	var e error
-	if !missing(filepath.Join(out, "native-previous-boot.json")) {
-		native, _, e = Read(filepath.Join(out, "native-previous-boot.json"), ControlLimit)
-		if e == nil {
-			e = r.ValidatePreviousBoot(out, req, native, ScanProfile)
-		}
-	} else if !missing(filepath.Join(out, "native-intent.json")) && missing(filepath.Join(out, "watchdog/results.json")) && missing(filepath.Join(out, "stop-proof.json")) {
-		native, e = r.RecoverNative(out, req, ScanProfile)
-		if e == nil {
-			name := ""
-			if Str(native, "kind") == "native_prelaunch" {
-				name = "native-recovery.json"
-			}
-			if Str(native, "kind") == "native_previous_boot" {
-				name = "native-previous-boot.json"
-			}
-			if name != "" {
-				_, e = WriteOnce(filepath.Join(out, name), native)
-			}
-		}
-	}
-	if e != nil {
-		return nil, "", e
-	}
-	if !missing(filepath.Join(out, "watchdog/results.json")) && Str(native, "kind") != "native_previous_boot" {
-		native, _, e = Read(filepath.Join(out, "watchdog/results.json"), 16<<20)
-		if e != nil {
-			return nil, "", e
-		}
-		if missing(filepath.Join(out, "stop-proof.json")) {
-			if _, e = r.NativeChecks(native); e != nil {
-				return nil, "", e
-			}
-			prep, _, e := Read(filepath.Join(out, "preparation-intent.json"), ControlLimit)
-			if e != nil {
-				return nil, "", e
-			}
-			if e = r.SyncStopProof(out, Str(prep, "run_directory"), native); e != nil {
-				return nil, "", e
-			}
-		}
-	}
-	var evidence Object
-	if missing(filepath.Join(out, "preparation-owner.json")) && native == nil {
-		evidence, e = r.CleanupUnstartedResources(out, req)
-	} else {
-		evidence, e = r.Cleanup(out, req, native, ScanProfile, fixtureFiles(Str(req, "fixture")))
-	}
-	if e != nil {
-		return nil, "", e
-	}
-	proof, _, e := Read(filepath.Join(out, "stop-proof.json"), ControlLimit)
-	return evidence, Str(proof, "kind"), e
 }
 
 // executeFixture prepares and executes a monitored fixture.

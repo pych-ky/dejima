@@ -19,7 +19,7 @@ type imageEntry struct {
 
 // pythonPath recognizes Python-related packages and paths excluded from the runtime image.
 func pythonPath(name string) bool {
-	for _, part := range strings.Split(strings.ToLower(name), "/") {
+	for part := range strings.SplitSeq(strings.ToLower(name), "/") {
 		if strings.Contains(part, "python") || strings.HasPrefix(part, "py3-") || strings.HasPrefix(part, "pydoc") || strings.HasPrefix(part, "idle3") || strings.HasPrefix(part, "2to3") {
 			return true
 		}
@@ -77,7 +77,7 @@ func imageRecords(ctx context.Context, debugfs, image string) ([]imageRecord, er
 			return nil, fmt.Errorf("image inventory failed: %s", directory)
 		}
 		self, parent := false, false
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 			if strings.TrimSpace(line) == "" {
 				continue
 			}

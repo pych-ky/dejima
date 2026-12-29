@@ -67,7 +67,7 @@ func parseStatLinks(out string, inodes []string, byInode map[string]imageRecord)
 		inode := inodes[i]
 		record := byInode[inode]
 		number, mode, uid, gid, count := "", "", "", "", ""
-		for _, line := range strings.Split(block, "\n") {
+		for line := range strings.SplitSeq(block, "\n") {
 			fields := strings.Fields(line)
 			switch {
 			case len(fields) >= 6 && fields[0] == "Inode:" && fields[2] == "Type:" && fields[4] == "Mode:":
@@ -134,7 +134,7 @@ func imageDigests(ctx context.Context, debugfs, image, staging, root string) (di
 		return nil, err
 	}
 	// Unprivileged rdump cannot chown; any other diagnostic means the extracted tree is incomplete.
-	for _, line := range strings.Split(strings.TrimSpace(string(diagnostic)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(diagnostic)), "\n") {
 		if line != "" && !strings.HasPrefix(line, "debugfs ") && !strings.Contains(line, "while changing ownership") {
 			return nil, fmt.Errorf("image extraction diagnostic: %s", line)
 		}

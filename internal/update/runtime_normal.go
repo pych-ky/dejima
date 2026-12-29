@@ -7,8 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-
-	"golang.org/x/sys/unix"
 )
 
 // runtimeRecord loads the persisted runtime request and checks its digest binding.
@@ -70,15 +68,7 @@ func (s *Store) ExecuteRuntime(ctx context.Context, runtime *Runtime, id string,
 		return result, err
 	}
 	defer lock.Close()
-	var identity unix.Stat_t
-	if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil || unix.Fstat(int(lock.Fd()), &identity) != nil || runtimeSyncFile(lock) != nil {
-		return result, Invalid
-	}
-	requestSHA, err := runtimeFileSHA(filepath.Join(directory, "request.json"))
-	if err != nil {
-		return result, err
-	}
-	if err = runtimeWrite(filepath.Join(directory, "launch-intent.json"), runtimeLaunch{1, id, requestSHA, uint64(identity.Dev), identity.Ino}); err != nil {
+	if err = recordRuntimeLaunch(lock, directory, id); err != nil {
 		return result, err
 	}
 	if err = runtime.current(); err != nil {

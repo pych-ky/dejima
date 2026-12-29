@@ -194,8 +194,8 @@ func validateOutput(out string) error {
 	return nil
 }
 
-// cleanScan reclaims a scan's resources and records the result.
-func (r *Runtime) cleanScan(out string, req Object) (Object, string, error) {
+// cleanScan reclaims resources for a fixture run or, with nil fixturePaths, a regular scan.
+func (r *Runtime) cleanScan(out string, req Object, fixturePaths []string) (Object, string, error) {
 	var native Object
 	var e error
 	if !missing(filepath.Join(out, "native-previous-boot.json")) {
@@ -240,10 +240,10 @@ func (r *Runtime) cleanScan(out string, req Object) (Object, string, error) {
 		}
 	}
 	var evidence Object
-	if !missing(filepath.Join(out, "resource-intent.json")) && missing(filepath.Join(out, "preparation-owner.json")) && native == nil {
+	if (fixturePaths != nil || !missing(filepath.Join(out, "resource-intent.json"))) && missing(filepath.Join(out, "preparation-owner.json")) && native == nil {
 		evidence, e = r.CleanupUnstartedResources(out, req)
 	} else {
-		evidence, e = r.Cleanup(out, req, native, ScanProfile, nil)
+		evidence, e = r.Cleanup(out, req, native, ScanProfile, fixturePaths)
 	}
 	if e != nil {
 		return nil, "", e
@@ -271,7 +271,7 @@ func (r *Runtime) recoverScan(out string, req, summary Object) error {
 		return e
 	}
 	defer slot.Close()
-	evidence, kind, e := r.cleanScan(out, req)
+	evidence, kind, e := r.cleanScan(out, req, nil)
 	if e != nil {
 		return e
 	}

@@ -15,9 +15,8 @@ import (
 
 // networkLock locks access to the update network resource.
 func networkLock(request, expected string) (*os.File, string, object, error) {
-	value, body, err := readControl(request, 16384)
-	r, ok := value.(object)
-	if err != nil || !ok || !validDigest(expected) || digest(body) != expected || r["profile"] != updateProfile || r["fixture_only"] != false {
+	r, body, err := readControl(request, 16384)
+	if err != nil || !validDigest(expected) || digest(body) != expected || r["profile"] != updateProfile || r["fixture_only"] != false {
 		return nil, "", nil, errInvalid
 	}
 	out := filepath.Join(filepath.Dir(request), "output")
