@@ -1,45 +1,7 @@
 // Verification of the update guest's mount and device configuration.
 package updatebridge
 
-import (
-	"slices"
-	"strings"
-)
-
-// mounts checks the mount report against the update profile.
-func mounts(value any) bool {
-	text, ok := value.(string)
-	if !ok {
-		return false
-	}
-	expected := map[string]string{"/": "overlay", "/.base": "ext4", "/.definitions": "ext4", "/.work": "ext4", "/job": "ext4", "/dev": "devtmpfs", "/proc": "proc", "/sys": "sysfs", "/dev/shm": "tmpfs"}
-	found := map[string]bool{}
-	for line := range strings.SplitSeq(strings.TrimSuffix(text, "\n"), "\n") {
-		frontPart, backPart, ok := strings.Cut(line, " - ")
-		if !ok {
-			return false
-		}
-		front, back := strings.Fields(frontPart), strings.Fields(backPart)
-		if len(front) < 6 || len(back) < 3 {
-			return false
-		}
-		path := front[4]
-		if expected[path] != back[0] || found[path] {
-			return false
-		}
-		if (path == "/.base" || path == "/.definitions") && !slices.Contains(strings.Split(front[5], ","), "ro") {
-			return false
-		}
-		if (path == "/.work" || path == "/job") && back[1] != "/dev/vdc" {
-			return false
-		}
-		if path == "/dev/shm" && (!slices.Contains(strings.Split(back[2], ","), "size=65536k") || !slices.Contains(strings.Split(back[2], ","), "nr_inodes=4096")) {
-			return false
-		}
-		found[path] = true
-	}
-	return len(found) == len(expected)
-}
+import "filegate.local/filegate/internal/vmbridge"
 
 // preflight checks the guest's readiness report.
 func preflight(ready object) bool {
@@ -55,5 +17,5 @@ func preflight(ready object) bool {
 	if !ok {
 		return false
 	}
-	return ready["event"] == "ready" && vda["read_only"] == "1" && vdb["read_only"] == "1" && same(blocks["vdc"], object{"sectors": "8388608", "read_only": "0"}) && same(ready["net_devices"], []string{"/sys/class/net/eth0", "/sys/class/net/lo"}) && ready["loopback_up"] == true && mounts(ready["mountinfo"])
+	return ready["event"] == "ready" && vda["read_only"] == "1" && vdb["read_only"] == "1" && same(blocks["vdc"], object{"sectors": "8388608", "read_only": "0"}) && same(ready["net_devices"], []string{"/sys/class/net/eth0", "/sys/class/net/lo"}) && ready["loopback_up"] == true && vmbridge.ValidateMounts(ready["mountinfo"])
 }

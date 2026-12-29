@@ -20,8 +20,8 @@ func workspace(value any) (object, error) {
 	return object{"event": "workspace", "free_bytes": m["free_bytes"], "free_inodes": m["free_inodes"], "reason": reason}, nil
 }
 
-// mounts checks the reported mounts against the scan profile.
-func mounts(value any) bool {
+// ValidateMounts checks the mount layout shared by scan and update guests.
+func ValidateMounts(value any) bool {
 	text, ok := value.(string)
 	if !ok {
 		return false
@@ -29,11 +29,11 @@ func mounts(value any) bool {
 	expected := map[string]string{"/": "overlay", "/.base": "ext4", "/.definitions": "ext4", "/.work": "ext4", "/job": "ext4", "/dev": "devtmpfs", "/proc": "proc", "/sys": "sysfs", "/dev/shm": "tmpfs"}
 	found := map[string]bool{}
 	for line := range strings.SplitSeq(strings.TrimSuffix(text, "\n"), "\n") {
-		parts := strings.SplitN(line, " - ", 2)
-		if len(parts) != 2 {
+		frontPart, backPart, ok := strings.Cut(line, " - ")
+		if !ok {
 			return false
 		}
-		front, back := strings.Fields(parts[0]), strings.Fields(parts[1])
+		front, back := strings.Fields(frontPart), strings.Fields(backPart)
 		if len(front) < 6 || len(back) < 3 {
 			return false
 		}
@@ -70,7 +70,7 @@ func preflight(ready, req object) bool {
 	if hasDefinition {
 		definitionBytes = number(definition["image"].(object)["bytes"])
 	}
-	if ready["event"] != "ready" || vda["read_only"] != "1" || !same(blocks["vdb"], object{"sectors": strconv.FormatInt(definitionBytes/512, 10), "read_only": "1"}) || !same(blocks["vdc"], object{"sectors": "8388608", "read_only": "0"}) || !same(ready["net_devices"], []string{"/sys/class/net/lo"}) || ready["loopback_up"] != true || !mounts(ready["mountinfo"]) {
+	if ready["event"] != "ready" || vda["read_only"] != "1" || !same(blocks["vdb"], object{"sectors": strconv.FormatInt(definitionBytes/512, 10), "read_only": "1"}) || !same(blocks["vdc"], object{"sectors": "8388608", "read_only": "0"}) || !same(ready["net_devices"], []string{"/sys/class/net/lo"}) || ready["loopback_up"] != true || !ValidateMounts(ready["mountinfo"]) {
 		return false
 	}
 	if hasDefinition {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -86,13 +87,11 @@ func checked(base, name string) (string, error) {
 	if filepath.IsAbs(name) || name == "" {
 		return "", errors.New("relative path required")
 	}
-	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
-		if part == ".." {
-			return "", errors.New("relative path escaped")
-		}
+	if slices.Contains(strings.Split(filepath.ToSlash(name), "/"), "..") {
+		return "", errors.New("relative path escaped")
 	}
 	path := base
-	for _, part := range strings.Split(filepath.Clean(name), string(filepath.Separator)) {
+	for part := range strings.SplitSeq(filepath.Clean(name), string(filepath.Separator)) {
 		path = filepath.Join(path, part)
 		info, err := os.Lstat(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {

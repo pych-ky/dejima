@@ -413,9 +413,8 @@ func buildImage(out string, requested, manifest object, candidates []object) err
 	if err = phase(); err != nil {
 		return err
 	}
-	v, finalBytes, err := readControl(filepath.Join(out, "final.json"), 1<<20)
-	final, ok := v.(object)
-	if err != nil || !ok || final["fixture_only"] != false || final["all_required_origin_confirmations"] != true || final["all_required_artifacts_verified"] != true {
+	final, finalBytes, err := readControl(filepath.Join(out, "final.json"), 1<<20)
+	if err != nil || final["fixture_only"] != false || final["all_required_origin_confirmations"] != true || final["all_required_artifacts_verified"] != true {
 		return errInvalid
 	}
 	_, err = writeControl(filepath.Join(out, "definition-image.json"), object{"schema": 1, "update_id": id, "base_generation": attempt["base_generation"], "final_sha256": digest(finalBytes), "image": object{"name": "definitions.ext4", "sha256": imageSHA, "bytes": imageBytes, "device": after.Dev, "inode": after.Ino, "modified_ns": after.Mtim.Nano(), "changed_ns": after.Ctim.Nano()}, "profile": profile, "binding": binding})

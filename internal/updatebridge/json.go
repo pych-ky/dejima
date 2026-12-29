@@ -127,7 +127,7 @@ func openOwned(path string, mode uint32) (*os.File, unix.Stat_t, error) {
 }
 
 // readControl reads and validates a bounded control record.
-func readControl(path string, limit int64) (any, []byte, error) {
+func readControl(path string, limit int64) (object, []byte, error) {
 	f, before, err := openOwned(path, 0600)
 	if err != nil {
 		return nil, nil, err

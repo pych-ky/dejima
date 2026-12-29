@@ -45,7 +45,7 @@ func compilerSubset(ctx context.Context, directory string, rows []any) ([]string
 		}
 		entry := metadata{archive: archive, version: version, controlSHA: digest(body)}
 		gotName, gotVersion, architecture := "", "", ""
-		for _, line := range strings.Split(string(body), "\n") {
+		for line := range strings.SplitSeq(string(body), "\n") {
 			key, value, exists := strings.Cut(line, " = ")
 			if !exists {
 				continue
