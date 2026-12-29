@@ -260,7 +260,7 @@ function renderInspection(body, job) {
     if (scope.pdf_bookmarks_recounted) items.push(["PDFのしおり", "件数が未記入か0のため、数え直しました"]);
     if (scope.pdf_bookmarks_forward_only) items.push(["しおりの注意点", "一部のしおりは前の項目や親の項目に戻れない可能性があります"]);
     if (scope.pdf_legacy_tabs) items.push(["PDFのTabキー", "PDFのバージョンが古いため、移動順を個別に確認しました"]);
-    if (scope.pdf_image_size_verified) items.push(["展開すると100倍を超えるPDF内の画像", "寸法とデータ量が一致し、合計1 MiB以内でした"]);
+    if (scope.pdf_image_size_verified) items.push(["展開すると100倍を超えるPDF内の画像", "寸法とデータ量が一致し、合計32 MiB以内でした"]);
     if (scope.pdf_javascript_action) items.push(["PDFのJavaScript", "実行設定があります。検査中にコードは実行していません"]);
     if (scope.extracted_files) items.push(["展開分の判定が確定", scope.checked_files + " / " + scope.extracted_files + " 件"]);
     if (scope.responded_files > scope.checked_files) items.push(["展開分の応答", scope.responded_files + " 件"]);

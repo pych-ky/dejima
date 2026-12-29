@@ -19,6 +19,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Give the watchdog's 15-second workspace timeout priority when the guest stops responding.
+const transferTimeout = 20 * time.Second
+
 var updateID = regexp.MustCompile(`^update_[0-9a-f]{32}$`)
 var definitionName = regexp.MustCompile(`^(main|daily|bytecode)\.(cvd|cld)$`)
 
@@ -112,8 +115,8 @@ func boundedLine(r *bufio.Reader, limit int) ([]byte, error) {
 }
 
 // receive receives and decodes a guest message.
-func receive(connection net.Conn, reader *bufio.Reader) (object, error) {
-	if err := connection.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+func receive(connection net.Conn, reader *bufio.Reader, timeout time.Duration) (object, error) {
+	if err := connection.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
 	body, err := boundedLine(reader, 1<<20)
@@ -129,7 +132,7 @@ func send(connection net.Conn, value any) error {
 	if err != nil {
 		return err
 	}
-	if err = connection.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err = connection.SetWriteDeadline(time.Now().Add(transferTimeout)); err != nil {
 		return err
 	}
 	_, err = connection.Write(body)
@@ -147,24 +150,24 @@ type candidate struct {
 // transfer runs the candidate transfer over the monitored connection.
 func (x *exchange) transfer(input io.Reader) error {
 	channel := filepath.Join(x.run, "channel.sock")
-	until := time.Now().Add(10 * time.Second)
+	until := time.Now().Add(30 * time.Second)
 	for absent(channel) && time.Now().Before(until) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if err := os.Chmod(channel, 0600); err != nil {
 		return err
 	}
-	connection, err := net.DialTimeout("unix", channel, 10*time.Second)
+	connection, err := net.DialTimeout("unix", channel, 15*time.Second)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
 	reader := bufio.NewReader(connection)
-	ready, err := receive(connection, reader)
+	ready, err := receive(connection, reader, 55*time.Second)
 	if err != nil || !preflight(ready) || !cachePreflight(ready, x.requested["definition_cache"]) {
 		return errInvalid
 	}
-	first, err := receive(connection, reader)
+	first, err := receive(connection, reader, 55*time.Second)
 	if err != nil {
 		return err
 	}
@@ -190,7 +193,7 @@ func (x *exchange) transfer(input io.Reader) error {
 	go func() {
 		defer close(stopped)
 		for {
-			value, e := receive(connection, reader)
+			value, e := receive(connection, reader, transferTimeout)
 			if e != nil {
 				failure <- e
 				return

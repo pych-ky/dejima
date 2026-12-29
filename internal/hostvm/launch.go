@@ -191,17 +191,6 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 	if deathTest && !deathFixtureConfig(r, config) {
 		return nil, Error("DEATH_FIXTURE_CONFIGURATION_INVALID")
 	}
-	directory, e := control.Prepare(config, started)
-	if e != nil {
-		return nil, e
-	}
-	if e = os.Mkdir(out, 0700); e != nil {
-		return nil, e
-	}
-	info, e := Owned(directory, unix.S_IFDIR, 0700)
-	if e != nil {
-		return nil, e
-	}
 	host, e := r.HostVersion()
 	if e != nil {
 		return nil, e
@@ -215,6 +204,17 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 		return nil, e
 	}
 	source, e := HashFile(r.NativeSource)
+	if e != nil {
+		return nil, e
+	}
+	directory, e := control.Prepare(config, started)
+	if e != nil {
+		return nil, e
+	}
+	if e = os.Mkdir(out, 0700); e != nil {
+		return nil, e
+	}
+	info, e := Owned(directory, unix.S_IFDIR, 0700)
 	if e != nil {
 		return nil, e
 	}
@@ -391,7 +391,8 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 		return report, nil
 	}
 	registered = true
-	connectUntil := time.Now().Add(5 * time.Second)
+	connectUntil := time.Now().Add(30 * time.Second)
+	// Even on cancellation, connect to request a stop and collect the terminal event.
 	for time.Now().Before(connectUntil) {
 		disk, e := NativeEvents(directory)
 		if e != nil {
@@ -428,7 +429,7 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 	nextHeartbeat := time.Time{}
 	cancelSent := false
 	heartbeatClosed := false
-	end := connectUntil.Add(time.Duration(control.Profile.TimeoutSeconds+10) * time.Second)
+	end := time.Now().Add(time.Duration(control.Profile.TimeoutSeconds+15) * time.Second)
 	for time.Now().Before(end) {
 		if progress != nil {
 			if e = progress(report); e != nil {
@@ -443,11 +444,7 @@ func (r *Runtime) Launch(ctx context.Context, config Object, out string, started
 			cancelSent = true
 		}
 		if !cancelSent && !heartbeatClosed && !time.Now().Before(nextHeartbeat) {
-			disk, e := NativeEvents(directory)
-			if e != nil {
-				return fail(e)
-			}
-			allowed, e := control.AuthorizeStart(disk)
+			allowed, e := control.AuthorizeStart()
 			if e != nil {
 				return fail(e)
 			}

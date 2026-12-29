@@ -25,14 +25,13 @@ func formatErrorPriority(err error) int {
 		return 1
 	case fail("SCAN_ONLY_FORMAT"):
 		return 2
-	case fail("DOCX_FIELD_REQUIRES_REVIEW"), fail("XLSX_FORMULA_OR_CONNECTION"), fail("ACTIVE_CONTENT_REQUIRES_REVIEW"):
+	case fail("DOCX_FIELD_REQUIRES_REVIEW"), fail("XLSX_FORMULA_OR_CONNECTION"), fail("ACTIVE_CONTENT_REQUIRES_REVIEW"), fail("INVALID_JSON"):
 		return 3
 	case fail("ARCHIVE_ENTRY_TYPE_CONFLICT"):
 		return 4
 	case fail("ARCHIVE_SPECIAL_ENTRY"):
 		return 5
-	case fail("INVALID_JSON"),
-		fail("ENCRYPTED_PDF"), fail("PDF_STRUCTURE_UNVERIFIED"), fail("PDF_ACTIVE_CONTENT"), fail("PDF_ATTACHMENTS"),
+	case fail("ENCRYPTED_PDF"), fail("PDF_STRUCTURE_UNVERIFIED"), fail("PDF_ACTIVE_CONTENT"), fail("PDF_ATTACHMENTS"),
 		fail("ARCHIVE_CORRUPT"), fail("ARCHIVE_PROFILE_UNSUPPORTED"), fail("ENCRYPTED_ARCHIVE"):
 		return 6
 	case fail("LIMIT_EXCEEDED"):

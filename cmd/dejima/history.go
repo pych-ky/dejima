@@ -98,6 +98,13 @@ var explanationLabels = map[string]string{
 	"VM_STOP_FAILED":                 "検査用の仮想マシンの停止を確認できませんでした",
 	"SLOT_ACQUISITION_FAILED":        "仮想マシンの利用枠を確保できませんでした",
 	"NATIVE_IPC_UNAVAILABLE":         "仮想マシンの監視プロセスに接続できませんでした",
+	"EXIT_UNCONFIRMED":               "仮想マシンの終了を確認できませんでした",
+	"IDENTITY_UNCONFIRMED":           "終了したプロセスの同一性を確認できませんでした",
+	"CLEANUP_UNCONFIRMED":            "作業領域の解放を確認できませんでした",
+	"SLOT_UNCONFIRMED":               "仮想マシンの利用枠の解放を確認できませんでした",
+	"INVALID_STOP_EVIDENCE":          "停止の記録を確認できませんでした",
+	"RUNNER_STOP_TIMEOUT":            "仮想マシンの終了待ちが制限時間を超えました",
+	"RUNTIME_ACCOUNTING_FAILED":      "検査用ファイルの容量記録を確認できませんでした",
 	"INTERRUPTED":                    "検査が中断されました",
 	"CANCELLED":                      "検査が中止されました",
 	"REPORT_VALIDATION_FAILED":       "検査結果を確認できませんでした",
@@ -285,7 +292,7 @@ func (e entry) Additional() string {
 		format += "。PDFのバージョンが古いため、Tabキーの移動順を個別に確認しました"
 	}
 	if s.PDFImageSizeVerified {
-		format += "。展開すると100倍を超えるPDF内の画像は、寸法とデータ量が一致し、合計1 MiB以内でした"
+		format += "。展開すると100倍を超えるPDF内の画像は、寸法とデータ量が一致し、合計32 MiB以内でした"
 	}
 	if s.PDFJavaScriptAction {
 		format += "。PDFにJavaScriptの実行設定があります。検査中にコードは実行していません"

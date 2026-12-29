@@ -80,7 +80,7 @@ func guardedManifest(h *Harness, candidate string) Object {
 		} else {
 			body = ReplaceOnce(body, "func Run(directory, requestPath, requestSHA string, input io.Reader, output io.Writer) error {", `func Run(directory, requestPath, requestSHA string, input io.Reader, output io.Writer) (resultErr error) {
 defer func(){if resultErr!=nil{message:=[]byte(resultErr.Error());_,_=writeControl(`+string(Encoded(filepath.Join(h.Out, "helper-failure.json")))+`,object{"error_code":"UPDATE_HELPER_FAILED","message_sha256":digest(message),"message_bytes":len(message)})}}()`)
-			body = ReplaceOnce(body, "ready, err := receive(connection, reader)", "ready, err := receive(connection, reader)\nfixturePreflight(ready,err)")
+			body = ReplaceOnce(body, "ready, err := receive(connection, reader, 55*time.Second)", "ready, err := receive(connection, reader, 55*time.Second)\nfixturePreflight(ready,err)")
 			marker := `reply = object{"event": "freshclam_control_request", "request": x.requested["restore"], "definition_cache": x.requested["definition_cache"]}`
 			body = ReplaceOnce(body, marker, "if err=fixtureReadyHold(id,value[\"library_sha256\"]);err!=nil{return err}\n"+marker)
 			body += `

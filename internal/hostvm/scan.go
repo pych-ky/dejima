@@ -50,7 +50,7 @@ func newScanBroker(parent context.Context) *scanBroker {
 				return
 			case <-ticker.C:
 				b.mu.Lock()
-				late := time.Since(b.last) >= 5*time.Second
+				late := time.Since(b.last) >= 15*time.Second
 				b.mu.Unlock()
 				if late {
 					cancel()
@@ -330,16 +330,15 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	if _, e = WriteNew(filepath.Join(o.out, "preparation-intent.json"), Object{"schema": 1, "job_id": req["job_id"], "attempt_id": req["attempt_id"], "run_directory": run, "run_directory_identity": DirectoryIdentity(runInfo), "reservation_charge_bytes": RawBytes}); e != nil {
 		return e
 	}
-	launched := false
 	// Recover an interrupted scan preparation.
 	defer func() {
-		if !launched && !missing(filepath.Join(o.out, "preparation-owner.json")) {
+		if missing(filepath.Join(o.out, "native-intent.json")) && missing(filepath.Join(o.out, "watchdog")) && !missing(filepath.Join(o.out, "preparation-owner.json")) {
 			evidence, e := r.Cleanup(o.out, req, nil, ScanProfile, nil)
 			if e != nil {
 				returned = e
 				return
 			}
-			reason := "INCOMPLETE_REQUIRED_CHECKS"
+			reason := "VM_START_FAILED"
 			if Str(Map(summary, "termination"), "reason_code") == "DATABASE_STALE" {
 				reason = "DATABASE_STALE"
 			} else if broker.ctx.Err() != nil {
@@ -472,7 +471,6 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 		return e
 	}
 	control.scanBroker = broker
-	launched = true
 	native, e := r.Launch(broker.ctx, config, filepath.Join(o.out, "watchdog"), started, control, progress)
 	if e != nil {
 		return e
@@ -483,7 +481,7 @@ func (r *Runtime) executeScan(ctx context.Context, o scanOptions, req, summary O
 	if Str(native, "start_denied_reason") == "DATABASE_STALE" && !Bool(native, "qemu_started") {
 		reason = "DATABASE_STALE"
 	}
-	allowed := map[string]bool{"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true, "HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true, "WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true, "INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true}
+	allowed := map[string]bool{"EXCHANGE_COMPLETE": true, "INTERRUPTED": true, "SCAN_TIMEOUT": true, "RESOURCE_MONITOR_FAILED": true, "HOST_RESOURCE_PRESSURE": true, "WORKSPACE_LIMIT": true, "WORKSPACE_IO_ERROR": true, "WORKSPACE_CONFIGURATION_ERROR": true, "REPORT_VALIDATION_FAILED": true, "INCOMPLETE_REQUIRED_CHECKS": true, "DATABASE_STALE": true, "VM_START_FAILED": true}
 	if !allowed[reason] {
 		reason = "INCOMPLETE_REQUIRED_CHECKS"
 	}

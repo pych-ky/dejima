@@ -468,6 +468,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (listener<0 || bind(listener,(struct sockaddr *)&address,sizeof(address))!=0 || chmod(address.sun_path,0600)!=0 || listen(listener,1)!=0) reason=@"RESOURCE_MONITOR_FAILED";
     fcntl(listener,F_SETFL,O_NONBLOCK);
     emit(@{@"event":@"WATCHDOG_STARTED",@"pid":@(getpid()),@"start_abstime":@(self.ri_proc_start_abstime),@"process_group":@(getpgrp()),@"continuous_start_ns":@(start),@"continuous_deadline_ns":@(deadline),@"mode":mode},YES);
+    const uint64_t heartbeat_timeout_ns=15000000000ULL;
     uint64_t broker_heartbeat=clock_ns(), workspace_heartbeat=0, next_sample=0, vm_started_at=0;
     BOOL started=NO, ready=NO, exchange_done=NO, helper_closed=NO, broker_closed=NO, transfer_allowed=NO, resource_fixture_applied=NO;
     int output_pipe[2]={-1,-1}, input_pipe[2]={-1,-1};
@@ -505,12 +506,15 @@ int main(int argc, char **argv) { @autoreleasepool {
             reason=@"HOST_RESOURCE_PRESSURE";
             stop_resource_evidence=@{@"trigger":@"os_pressure_warning",@"pressure_flags":@(memory_pressure),@"warning_since_ns":@(warning),@"warning_elapsed_ns":@(now-warning),@"continuous_ns":@(now),@"last_memory_sample":last_memory_sample?:NSNull.null};
         }
-        if ((broker_closed || now-broker_heartbeat>=5000000000ULL) && !reason) reason=@"INTERRUPTED";
         NSMutableArray *messages=[NSMutableArray array];
         if (broker_fd>=0 && !read_lines(broker_fd,broker_pending,messages,&broker_total,&broker_closed) && !reason) reason=@"RESOURCE_MONITOR_FAILED";
         for (NSDictionary *message in messages) {
+            if ([message[@"event"] isEqualToString:@"heartbeat"]) broker_heartbeat=now;
+        }
+        if ((broker_closed || now-broker_heartbeat>=heartbeat_timeout_ns) && !reason) reason=@"INTERRUPTED";
+        for (NSDictionary *message in messages) {
             NSString *event=message[@"event"];
-            if ([event isEqualToString:@"heartbeat"]) broker_heartbeat=now;
+            if ([event isEqualToString:@"heartbeat"]) continue;
             else if ([event isEqualToString:@"cancel"]) { if (!reason) reason=@"INTERRUPTED"; }
             else if ([event isEqualToString:@"start"] && !started && !reason) {
                 uint64_t normal=atomic_load(&normal_since);
@@ -598,7 +602,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                     workspace_heartbeat=now;
                     emit(@{@"event":@"WORKSPACE",@"free_bytes":message[@"free_bytes"]?:@0,@"free_inodes":message[@"free_inodes"]?:@0,@"reason":reason?:NSNull.null},NO);
                 } else if ([event isEqualToString:@"validated_ready"] && !ready && !reason) {
-                    if (!workspace_heartbeat || now-workspace_heartbeat>=5000000000ULL || clock_ns()>=deadline) reason=@"RESOURCE_MONITOR_FAILED";
+                    if (!workspace_heartbeat || now-workspace_heartbeat>=heartbeat_timeout_ns || clock_ns()>=deadline) reason=@"RESOURCE_MONITOR_FAILED";
                     else {
                         ready=YES;
                         emit(@{@"event":@"TRANSFER_ALLOWED",@"continuous_ns":@(now)},YES);
@@ -608,12 +612,14 @@ int main(int argc, char **argv) { @autoreleasepool {
                 } else if ([event isEqualToString:@"exchange_finished"] && transfer_allowed && !exchange_done) {
                     exchange_done=[message[@"outcome"] isEqualToString:@"verified"];
                     if (!reason) reason=clock_ns()>=deadline?(update?@"UPDATE_TIMEOUT":@"SCAN_TIMEOUT"):(exchange_done?@"EXCHANGE_COMPLETE":@"REPORT_VALIDATION_FAILED");
+                } else if ([event isEqualToString:@"exchange_finished"] && !transfer_allowed && !exchange_done) {
+                    if (!reason) reason=clock_ns()>=deadline?(update?@"UPDATE_TIMEOUT":@"SCAN_TIMEOUT"):@"VM_START_FAILED";
                 } else if (!reason) reason=@"REPORT_VALIDATION_FAILED";
             }
         }
         if (started && !ready && now>=vm_started_at && now-vm_started_at>=60000000000ULL && !reason) reason=@"VM_START_FAILED";
-        if (ready && !exchange_done && now-workspace_heartbeat>=5000000000ULL && !reason) reason=@"RESOURCE_MONITOR_FAILED";
-        if (helper_closed && !exchange_done && !reason) reason=@"REPORT_VALIDATION_FAILED";
+        if (ready && !exchange_done && now-workspace_heartbeat>=heartbeat_timeout_ns && !reason) reason=@"RESOURCE_MONITOR_FAILED";
+        if (helper_closed && !exchange_done && !reason) reason=transfer_allowed?@"REPORT_VALIDATION_FAILED":@"VM_START_FAILED";
         if (now>=next_sample || reason) {
             next_sample=now+1000000000ULL;
             uint64_t footprint=0,resident=0;
@@ -656,7 +662,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (NSMutableDictionary *item in tracked) if ([item[@"pid"] intValue]==exited) {
                 item[@"exited"]=@YES; item[@"wait_status"]=@(status);
                 if ([item[@"role"] isEqual:@"guardian"]) { guardian_reaped=YES; guardian_status=status; if (!guardian_closed && (!reason || [reason isEqual:@"EXCHANGE_COMPLETE"])) reason=@"RESOURCE_MONITOR_FAILED"; }
-                if ([item[@"role"] isEqualToString:@"vm"] && !exchange_done && !reason) reason=@"VM_START_FAILED";
+                if ([item[@"role"] isEqualToString:@"vm"] && !exchange_done && !reason) reason=transfer_allowed?@"INTERRUPTED":@"VM_START_FAILED";
             }
         }
         begin_stop(now,(memory_pressure&DISPATCH_MEMORYPRESSURE_CRITICAL)!=0);

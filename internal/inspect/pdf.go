@@ -290,7 +290,7 @@ func (v *inspector) checkPDFStreams(doc *model.Context) error {
 func (v *inspector) verifyPDFImage(sd types.StreamDict) error {
 	size := int64(len(sd.Content))
 	d := sd.Dict
-	if size+v.pdfImageBytes > 1<<20 || d["Subtype"] != types.Name("Image") ||
+	if size+v.pdfImageBytes > 32<<20 || d["Subtype"] != types.Name("Image") ||
 		d["Type"] != nil && d["Type"] != types.Name("XObject") ||
 		len(sd.FilterPipeline) != 1 || sd.FilterPipeline[0].Name != filter.Flate || d["DecodeParms"] != nil {
 		return fail("LIMIT_EXCEEDED")

@@ -161,7 +161,7 @@ func (c *controller) stopping() bool {
 	last := c.last
 	c.mu.Unlock()
 	now, err := c.runtime.Clock()
-	if time.Since(last) >= 5*time.Second || err != nil || now >= c.deadline {
+	if time.Since(last) >= 15*time.Second || err != nil || now >= c.deadline {
 		c.cancel()
 		return true
 	}
